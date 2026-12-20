@@ -704,9 +704,42 @@ void plain_expiry_leaves_nothing() {
     CHECK(s.read("s", "j", 20).status == missing);
 }
 
-// A local touch applies to the records that are live when it is issued. One
-// that has expired and not yet been swept stays gone, with or without a sweep
-// before the touch, and stays gone on a store that still holds it.
+// A touch on a store that lags does not delete what another store wrote. The
+// record expired here by the expiry it was created with, and another store
+// had lengthened it in time by an update this store has not merged. The touch
+// removes this store's expired copy and leaves no tombstone, so the update is
+// live on both stores after they exchange, as it is when this store only
+// sweeps.
+void touch_keeps_unseen_update() {
+    for (const bool touch : {false, true}) {
+        rs::Store a(cfg()), b(cfg());
+        CHECK(a.apply(op(C, "s", "k", "v1", 15, 1), 10) == ok);
+        CHECK(a.apply(op(C, "s", "m", "other", 900, 2), 10) == ok);
+        copy(a, b);
+        CHECK(b.apply(op(U, "s", "k", "v2", 900, 3), 12) == ok);
+        CHECK(a.read("s", "k", 20).status == missing);  // expired here, not yet swept
+        if (touch) CHECK(a.apply(op(T, "s", "", "", 900, 50), 20) == ok);
+        else a.sweep(20);
+        CHECK(a.read("s", "k", 20).status == missing && a.tombstone_count() == 0);
+        for (int round = 0; round < 2; ++round) {
+            copy(a, b, 21);
+            copy(b, a, 21);
+        }
+        for (const rs::Store* x : {&a, &b}) {
+            const rs::ReadResult r = x->read("s", "k", 21);
+            CHECK(r.status == ok && r.value == "v2" && r.version == 2 && r.expires == 900);
+            CHECK(x->tombstone_count() == 0);
+        }
+        CHECK(snapshot(a) == snapshot(b) && same_usage(a, b));
+    }
+}
+
+// A local touch applies to the records that are live on the issuing store
+// when it is issued. Its own copy of one that has expired and not yet been
+// swept is removed first, with or without a sweep before the touch. A record
+// whose expiry an update or an earlier touch had set leaves a tombstone, which
+// keeps it gone on a store that still holds it; one that expired by the
+// expiry it was created with leaves nothing and comes back.
 void touch_leaves_expired_records() {
     {
         // Expired by an update that shortened it.
@@ -762,36 +795,36 @@ void touch_leaves_expired_records() {
         CHECK(peer.read("s", "j", 25).status == missing && snapshot(peer) == snapshot(s));
     }
     {
-        // Expired by the expiry it was created with. Here the touch leaves a
-        // tombstone at the record's own stamp, which sweep does not: a store
-        // that still holds the record would otherwise take the touch for it.
-        rs::Store s(cfg()), peer(cfg());
-        CHECK(s.apply(op(C, "s", "j", "j1", 20, 1), 10) == ok);
-        CHECK(s.apply(op(C, "s", "k", "k1", 900, 2), 10) == ok);
-        copy(s, peer);
-        CHECK(s.apply(op(T, "s", "", "", 900, 50), 25) == ok);
-        CHECK(s.read("s", "j", 25).status == missing && s.read("s", "k", 25).expires == 900);
-        const std::vector<rs::Item> left = items(s);
-        CHECK(left.size() == 3 && left[1].kind == rs::Item::tombstone && left[1].key == "j");
-        CHECK(left[1].stamp.ms == 1 && left[1].keep_until == 125);
-        CHECK(s.usage(0).used == rs::record_cost(1, 1, 2) + rs::tombstone_cost(1, 1));
-        copy(s, peer, 25);
-        CHECK(peer.read("s", "j", 25).status == missing && snapshot(peer) == snapshot(s));
-    }
-    {
-        // A limit, pinned here as it is: the issuing store swept first, so
-        // the record left nothing there, and the touch alone reaches a store
-        // that still holds the record. merge does not look at expiry, and the
-        // record is readable again on that store only.
-        rs::Store s(cfg()), peer(cfg());
-        CHECK(s.apply(op(C, "s", "j", "j1", 20, 1), 10) == ok);
-        CHECK(s.apply(op(C, "s", "k", "k1", 900, 2), 10) == ok);
-        copy(s, peer);
-        s.sweep(25);
-        CHECK(s.apply(op(T, "s", "", "", 900, 50), 25) == ok && items(s).size() == 2);
-        CHECK(peer.read("s", "j", 25).status == missing);
-        copy(s, peer, 25);
-        CHECK(s.read("s", "j", 25).status == missing && peer.read("s", "j", 25).expires == 900);
+        // Expired by the expiry it was created with. The touch removes it and
+        // leaves nothing, as sweep does, with or without a sweep first.
+        //
+        // A limit follows, pinned here as it is. Every store reads the record
+        // as missing, and one of them has not swept it. merge does not look at
+        // expiry, so that store takes the touch for the record and reads it
+        // again, and once its copy is merged back the store that issued the
+        // touch reads it again too, whether it had swept before the touch or
+        // not. Sweeping after every merge does not change that.
+        for (const bool sweep_first : {false, true}) {
+            rs::Store s(cfg()), peer(cfg());
+            CHECK(s.apply(op(C, "s", "j", "j1", 20, 1), 10) == ok);
+            CHECK(s.apply(op(C, "s", "k", "k1", 900, 2), 10) == ok);
+            copy(s, peer);
+            CHECK(s.read("s", "j", 25).status == missing && peer.read("s", "j", 25).status == missing);
+            if (sweep_first) s.sweep(25);
+            CHECK(s.apply(op(T, "s", "", "", 900, 50), 25) == ok);
+            CHECK(s.read("s", "j", 25).status == missing && s.read("s", "k", 25).expires == 900);
+            const std::vector<rs::Item> left = items(s);
+            CHECK(left.size() == 2 && left[0].kind == rs::Item::touch && left[1].key == "k");
+            CHECK(s.usage(0).used == rs::record_cost(1, 1, 2) && s.tombstone_count() == 0);
+            copy(s, peer, 25);
+            peer.sweep(25);
+            CHECK(peer.read("s", "j", 25).value == "j1" && peer.read("s", "j", 25).expires == 900);
+            CHECK(s.read("s", "j", 25).status == missing);
+            copy(peer, s, 25);
+            s.sweep(25);
+            CHECK(s.read("s", "j", 25).value == "j1" && s.read("s", "j", 25).expires == 900);
+            CHECK(s.read("s", "j", 899).status == ok && snapshot(s) == snapshot(peer));
+        }
     }
     {
         // With no live record the touch stores nothing and changes nothing.
@@ -1391,6 +1424,7 @@ int main(int argc, char** argv) {
         {"shortened_update_stays", shortened_update_stays},
         {"shortened_touch_stays", shortened_touch_stays},
         {"plain_expiry_leaves_nothing", plain_expiry_leaves_nothing},
+        {"touch_keeps_unseen_update", touch_keeps_unseen_update},
         {"touch_leaves_expired_records", touch_leaves_expired_records},
         {"superseded_incarnation_leaves_nothing", superseded_incarnation_leaves_nothing},
         {"passed_tombstones_cover_nothing", passed_tombstones_cover_nothing},

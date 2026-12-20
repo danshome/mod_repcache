@@ -101,15 +101,19 @@ public:
     // then leaves the tombstone that sweep would have left for that record.
     //
     // A touch is stored only when the context holds a record that is live at
-    // now, and it applies only to the records that are live then. The records
-    // of the context that have expired and not yet been swept are removed
-    // first, with everything sweep would do for the context at now, so the
-    // touch never makes readable again what read already reported missing.
-    // Each record removed this way leaves a tombstone: the one sweep would
-    // leave, or for a record that expired by the expiry it was created with a
-    // tombstone at the record's own stamp. Without it, another store that
-    // still holds that record would take the touch's expiry for it when the
-    // touch arrives there.
+    // now. The records of the context that have expired and not yet been
+    // swept are removed first, with everything sweep would do for the context
+    // at now and nothing more, so what sweep says about the tombstones it
+    // leaves holds here too. The touch therefore does not lift the expiry of
+    // this store's copy of a record that read already reported missing. That
+    // is all it guarantees. A record that expired by the expiry it was
+    // created with leaves nothing, here as in sweep, because a tombstone at
+    // its stamp would also delete a later version written on a store this one
+    // has not heard from. Other stores merge the touch without regard to
+    // expiry, so a store that still holds such a record unswept reads it
+    // again with the touch's expiry, and once that store's copy is merged
+    // back here it is readable again on this store as well. See the second
+    // limit described on merge.
     Status apply(const Op&, int64_t now, int32_t* version = nullptr);
     // Frees every tombstone whose keep_until is <= now and every record whose
     // effective expiry is <= now.
@@ -200,12 +204,21 @@ public:
     //
     // A touch applies to every held record with an older value stamp, whether
     // or not that record has expired. When the store that issued the touch
-    // held the record live, that is the touch arriving late. When it did not
-    // hold the record, the record is readable again here with the touch's
-    // expiry and on the issuing store it is not. apply removes expired
-    // records before it stores a touch; merge cannot. This one concerns only
-    // a record that has expired and has not been swept when the touch
-    // arrives; a store that swept in between is not affected.
+    // held the record live, that is the touch arriving late. Otherwise a
+    // record that had expired, and that every store read as missing, comes
+    // back with the touch's expiry: first on each store that still holds it
+    // unswept when the touch arrives, and then, as those stores' copies are
+    // exchanged, on every store, including the one that issued the touch and
+    // the ones that had already swept the record. apply removes this store's
+    // expired records before it stores a touch; merge cannot, and nothing
+    // marks a record that was swept. Only a tombstone stops it: the one that
+    // sweep or apply left for a record whose expiry an update or an earlier
+    // touch had set, on a store that held the record then. A record that
+    // expired by the expiry it was created with leaves none anywhere, so for
+    // it this happens whenever one store has not yet swept it when a later
+    // touch of its context arrives, however many others have. Given the
+    // touch, whether it happens depends only on the order of sweeps and
+    // merges.
     //
     // A deleted record stays deleted only while its tombstone is held. The
     // caller must not deliver an item that has been in flight longer than the
@@ -383,9 +396,8 @@ private:
     // releases the charge when it holds some. Called after the context's
     // records change.
     void settle_touch(Context&, std::string_view context, Ledger&);
-    // What sweep does for one context. With cover_all, an expired record that
-    // would leave nothing leaves a tombstone at its own stamp.
-    void sweep_context(Context&, const std::string& context, int64_t now, Ledger&, bool cover_all);
+    // What sweep does for one context.
+    void sweep_context(Context&, const std::string& context, int64_t now, Ledger&);
     Decision decide(const Stripe&, const Op&, int64_t now) const;
     uint64_t tag_of(std::string_view context, std::string_view key, const Record&) const;
 
