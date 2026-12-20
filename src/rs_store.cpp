@@ -282,12 +282,14 @@ Status Store::validate_item(const Item& item, int64_t now) const {
     if (item.context.empty() || item.context.size() > config_.max_context) return Status::invalid;
     if (keyed ? item.key.empty() || item.key.size() > config_.max_key : !item.key.empty())
         return Status::invalid;
-    // No stamp lies further ahead than clocks are allowed to differ.
+    // No stamp lies further ahead than clocks are allowed to differ. now is in
+    // whole seconds and a stamp is issued anywhere inside its second, so the
+    // stamp's second is what is compared: the whole of the last second counts.
     const int64_t ahead = saturating_add(now, config_.clock_tolerance);
-    constexpr uint64_t most = std::numeric_limits<uint64_t>::max();
-    uint64_t latest_ms = 0;
-    if (ahead > 0) latest_ms = static_cast<uint64_t>(ahead) > most / 1000 ? most : static_cast<uint64_t>(ahead) * 1000;
-    if (item.stamp.ms > latest_ms || item.incarnation.ms > latest_ms) return Status::invalid;
+    const auto too_late = [ahead](const Stamp& stamp) {
+        return ahead < 0 || stamp.ms / 1000 > static_cast<uint64_t>(ahead);
+    };
+    if (too_late(item.stamp) || too_late(item.incarnation)) return Status::invalid;
     // An expiry was at most max_lifetime ahead on the clock of the store that set it.
     const int64_t lifetime =
         saturating_add(saturating_add(now, config_.max_lifetime), config_.clock_tolerance);

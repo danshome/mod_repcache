@@ -52,7 +52,7 @@ struct Config {
     unsigned default_class = 0;                              // every other context
     uint32_t max_context = 255, max_key = 1024;
     int64_t tombstone_seconds = 0;                           // required, > 0
-    int64_t clock_tolerance = 5;                             // seconds, >= 0
+    int64_t clock_tolerance = 5;                             // whole seconds, >= 0
     uint32_t max_lifetime = 86400;                           // seconds, > 0: how far ahead an expiry may lie
 };
 

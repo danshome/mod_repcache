@@ -155,7 +155,11 @@ public:
     // - a record whose version is below 1, or whose version, incarnation and
     //   value stamp do not fit together: the value stamp equals the incarnation
     //   exactly at version 1 and is after it at every later version;
-    // - a stamp or incarnation later than now + clock_tolerance;
+    // - a stamp or incarnation later than now + clock_tolerance. The second
+    //   the stamp was issued in is what is compared, so a stamp from anywhere
+    //   inside second now + clock_tolerance is taken, and with a
+    //   clock_tolerance of 0 a store still takes what was written in the
+    //   second it is in;
     // - a record or touch expiry after now + max_lifetime + clock_tolerance;
     // - a keep_until after now + tombstone_seconds + max_lifetime + twice the
     //   clock_tolerance;
@@ -177,26 +181,31 @@ public:
     // never decides between items: it bounds what is accepted, and it makes a
     // tombstone whose keep_until is <= now have no effect at all.
     //
-    // Two limits follow from that. Both concern a held record that has
-    // expired and has not been swept when the item arrives; a store that
-    // swept in between is not affected.
+    // Two limits follow from that.
     //
     // A record of a later incarnation takes the place of the held record
-    // without leaving a tombstone, whatever the held record's expiry, where
-    // sweep, or a local create over the same record, would have left one for
-    // a record that had been updated. A tombstone left here would be there
-    // only when the earlier record arrived first, and now would have decided
-    // it. So if the earlier record's expiry had been shortened by an update,
-    // and the later record then expires by the expiry it was created with and
-    // is swept, nothing covers the earlier incarnation, and a copy of it from
-    // before the update, arriving late, is readable again.
+    // without leaving a tombstone, whether the held record is live or has
+    // expired, and whatever its expiry. Nothing of the earlier incarnation
+    // remains: not an expiry that an update had shortened, which sweep, or a
+    // local create over the same record once it had expired, would have kept
+    // as a tombstone. A tombstone left here would be there only when the
+    // earlier record arrived first. So once the later record expires by the
+    // expiry it was created with and is swept, the key holds nothing, and a
+    // copy of the earlier incarnation from before the update, arriving late,
+    // is readable again until the expiry it carries. Sweeping before and
+    // after every merge does not avoid this, because the shortened record
+    // may still be live when it is replaced. Only a store that swept the
+    // shortened record after it expired and before the later incarnation
+    // arrived holds the tombstone.
     //
     // A touch applies to every held record with an older value stamp, whether
     // or not that record has expired. When the store that issued the touch
     // held the record live, that is the touch arriving late. When it did not
     // hold the record, the record is readable again here with the touch's
     // expiry and on the issuing store it is not. apply removes expired
-    // records before it stores a touch; merge cannot.
+    // records before it stores a touch; merge cannot. This one concerns only
+    // a record that has expired and has not been swept when the touch
+    // arrives; a store that swept in between is not affected.
     //
     // A deleted record stays deleted only while its tombstone is held. The
     // caller must not deliver an item that has been in flight longer than the

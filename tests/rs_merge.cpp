@@ -807,10 +807,12 @@ void touch_leaves_expired_records() {
 // merged over an updated record leaves no tombstone, in either order of
 // arrival. Once the later record has expired by the expiry it was created
 // with and has been swept, the first version of the earlier incarnation,
-// arriving late, is readable again, although the update had shortened it. A
-// store that swept the shortened record before the later incarnation arrived,
-// or that put the later incarnation there by a create of its own, holds a
-// tombstone and is not affected.
+// arriving late, is readable again, although the update had shortened it.
+// That holds whether the shortened record had expired or was still live when
+// it was replaced, so sweeping around every merge does not avoid it. A store
+// that swept the shortened record after it expired and before the later
+// incarnation arrived, or that put the later incarnation there by a create of
+// its own over the expired record, holds a tombstone and is not affected.
 void superseded_incarnation_leaves_nothing() {
     const rs::Item v1 = record_item("s", "k", "long", 1, 1, 900);
     const rs::Item v2 = record_item("s", "k", "short", 2, 2, 20);  // incarnation 1, updated at 2
@@ -837,6 +839,30 @@ void superseded_incarnation_leaves_nothing() {
         s.sweep(40);
         CHECK(s.tombstone_count() == 0);
         CHECK(s.merge(v1, 40) == ok && s.read("s", "k", 40).value == "long");
+    }
+    {
+        // The shortened record is still live when it is replaced, on the store
+        // that shortened it, with a sweep before and after every merge and a
+        // retention far longer than the whole sequence.
+        rs::Config c = cfg();
+        c.tombstone_seconds = 100000;
+        rs::Store s(c);
+        CHECK(s.apply(op(C, "s", "k", "long", 900, 1), 10) == ok);
+        const std::vector<rs::Item> first = items(s);  // the copy another store is late with
+        CHECK(first.size() == 1);
+        CHECK(s.apply(op(U, "s", "k", "short", 20, 2), 10) == ok);
+        s.sweep(15);
+        CHECK(s.read("s", "k", 15).value == "short" && s.read("s", "k", 15).expires == 20);
+        CHECK(s.merge(again, 15) == ok);  // created on a store that never held the key
+        s.sweep(15);
+        CHECK(s.read("s", "k", 15).value == "again" && s.tombstone_count() == 0);
+        s.sweep(25);
+        CHECK(s.read("s", "k", 25).value == "again");
+        s.sweep(40);
+        CHECK(items(s).empty() && s.usage(0).used == 0);
+        CHECK(s.merge(first[0], 40) == ok);
+        s.sweep(40);
+        CHECK(s.read("s", "k", 40).value == "long" && s.read("s", "k", 40).expires == 900);
     }
     {
         // Swept before the later incarnation arrives.
@@ -946,12 +972,12 @@ void bounds() {
     // keep_until: now + tombstone_seconds + max_lifetime + twice the tolerance.
     bad(tomb_item("m", "k", 1, 1121));
     bad(context_tomb_item("m", 1, 1121));
-    // A stamp later than now plus the tolerance, in milliseconds.
-    bad(record_item("m", "k", "v", 1, 15001));
-    bad(record_item("m", "k", "v", 2, 15001));
-    bad(touch_item("m", 900, 15001));
-    bad(tomb_item("m", "k", 15001, 500));
-    bad(context_tomb_item("m", 15001, 500));
+    // A stamp from a second later than now plus the tolerance.
+    bad(record_item("m", "k", "v", 1, 16000));
+    bad(record_item("m", "k", "v", 2, 16000));  // created at 15999: the value stamp alone is too late
+    bad(touch_item("m", 900, 16000));
+    bad(tomb_item("m", "k", 16000, 500));
+    bad(context_tomb_item("m", 16000, 500));
     // A field the kind does not use.
     const rs::Stamp some{0, 0, 1};
     rs::Item i = record_item("m", "k", "v", 1, 1);
@@ -1000,12 +1026,37 @@ void bounds() {
     i = record_item("m", "k", "v", 1, 5);
     i.incarnation = rs::Stamp{4, 0, 1};  // an update never leaves version 1
     bad(i);
-    // Each of them at its limit is taken.
-    CHECK(s.merge(record_item("m", "a", "v", 1, 15000, 1015), 10) == ok);
-    CHECK(s.merge(touch_item("m", 1015, 15000), 10) == ok);
-    CHECK(s.merge(tomb_item("m", "b", 15000, 1120), 10) == ok);
-    CHECK(s.merge(context_tomb_item("n", 15000, 1120), 10) == ok);
+    // Each of them at its limit is taken; for a stamp that is the last
+    // millisecond of second now plus the tolerance.
+    CHECK(s.merge(record_item("m", "a", "v", 1, 15999, 1015), 10) == ok);
+    CHECK(s.merge(touch_item("m", 1015, 15999), 10) == ok);
+    CHECK(s.merge(tomb_item("m", "b", 15999, 1120), 10) == ok);
+    CHECK(s.merge(context_tomb_item("n", 15999, 1120), 10) == ok);
     CHECK(s.merge_invalid() == refused && snapshot(s).size() == before.size() + 4);
+
+    // With no tolerance a store still takes what was written in the second it
+    // is in: its own export, and that of a store whose clock agrees. The next
+    // second is refused.
+    c.clock_tolerance = 0;
+    CHECK(rs::Store::validate(c) == ok);
+    rs::Store writer(c), reader(c);
+    CHECK(writer.apply(op(C, "z", "k", "v", 1060, 1000100), 1000) == ok);
+    CHECK(writer.apply(op(U, "z", "k", "w", 1060, 1000200), 1000) == ok);
+    CHECK(writer.apply(op(C, "z", "j", "v", 1060, 1000300), 1000) == ok);
+    CHECK(writer.apply(op(D, "z", "j", "", 0, 1000400), 1000) == ok);
+    CHECK(writer.apply(op(T, "z", "", "", 1050, 1000500), 1000) == ok);
+    CHECK(writer.apply(op(C, "y", "k", "v", 1060, 1000500), 1000) == ok);
+    CHECK(writer.apply(op(X, "y", "", "", 0, 1000999), 1000) == ok);
+    const auto written = snapshot(writer);
+    CHECK(written.size() == 4);
+    for (const rs::Item& item : items(writer))
+        CHECK(writer.merge(item, 1000) == ok && reader.merge(item, 1000) == ok);
+    CHECK(snapshot(writer) == written && snapshot(reader) == written);
+    CHECK(reader.read("z", "k", 1000).value == "w" && reader.read("z", "k", 1000).expires == 1050);
+    CHECK(writer.merge_invalid() == 0 && reader.merge_invalid() == 0);
+    CHECK(reader.merge(record_item("z", "n", "v", 1, 1001000, 1060), 1000) == invalid);
+    CHECK(reader.merge(record_item("z", "n", "v", 1, 1001000, 1060), 1001) == ok);
+    CHECK(reader.merge_invalid() == 1);
 
     // The limits saturate instead of wrapping.
     rs::Store edge(c);
