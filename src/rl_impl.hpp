@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 // The engine's state, shared by its source files. Nothing outside the engine
-// includes this.
+// includes this, except a test that has to set that state up directly.
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +23,9 @@ constexpr size_t max_answers = 64;
 constexpr uint64_t fixed_per_peer = 69632;
 constexpr uint64_t min_frame_limit = 1024;
 constexpr uint32_t default_tolerance_s = 5;
+// Clocks are compared as a store compares a stamp with its own time: in whole
+// seconds, so the part of a second past the tolerance is not counted.
+constexpr uint64_t clock_slack_ms = 999;
 constexpr int no_store = -1;
 
 // Where the link to one peer stands.
@@ -125,7 +128,10 @@ struct Impl {
     // the peer is owed a store_refuse.
     void refuse_store(size_t store, Peer&, Cause, bool tell, Now);
 
-    // Whether the peer's clock is within the smaller of the two tolerances.
+    // Whether the peer's clock is within the smaller of the two tolerances,
+    // which holds for any difference under one second more than it. A store
+    // with a tolerance of 0 can therefore still link, as it can still take
+    // what was written in the present second.
     bool clock_ok(const Peer&, uint64_t peer_wall_ms, Now) const;
     void on_hello(Peer&, const Msg&, Now);
     void on_refuse(Peer&, const Msg&, Now);

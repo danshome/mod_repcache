@@ -372,7 +372,7 @@ void Impl::refuse_store(size_t store, Peer& p, Cause cause, bool tell, Now) {
 bool Impl::clock_ok(const Peer& p, uint64_t peer_wall_ms, Now now) const {
     const uint64_t apart =
         now.wall_ms > peer_wall_ms ? now.wall_ms - peer_wall_ms : peer_wall_ms - now.wall_ms;
-    return apart <= 1000 * uint64_t{std::min(tolerance_s, p.tolerance_s)};
+    return apart <= 1000 * uint64_t{std::min(tolerance_s, p.tolerance_s)} + clock_slack_ms;
 }
 
 void Impl::on_hello(Peer& p, const Msg& m, Now now) {
@@ -677,7 +677,9 @@ size_t Engine::frame_limit() const { return static_cast<size_t>(impl_->frame_lim
 bool Engine::idle() const {
     for (const Peer& p : impl_->peers) {
         if (p.phase == Phase::hello || p.phase == Phase::stores) return false;
-        if (!p.queue.empty() || p.owed != 0) return false;
+        // What still waits for a peer whose link is down or dropped can go
+        // nowhere without a new link, so only a link that is up counts.
+        if (p.phase == Phase::up && (!p.queue.empty() || p.owed != 0)) return false;
     }
     return true;
 }

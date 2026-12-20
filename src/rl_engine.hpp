@@ -105,11 +105,16 @@ struct Host {
 // different protocol version, a node number other than the one the connection
 // was made for, member lists that differ in more than one number, a different
 // strict setting or chunk size, or clocks further apart than the smaller of
-// the two tolerances. The refusal is remembered for that peer, and given by
+// the two tolerances. A node's tolerance is the smallest clock_tolerance of
+// its stores that are not Failed, and the difference is judged in whole
+// seconds, as a store judges a stamp: with a tolerance of t seconds, clocks
+// up to 1000 * t + 999 ms apart pass. The same check is made on every ping
+// and pong. The refusal is remembered for that peer, and given by
 // `reason`, until a hello from it is accepted. A store is refused on one link
 // when the peer does not host it or describes it differently; the other
 // stores of the link are not affected.
 struct Impl;   // the engine's state; rl_impl.hpp
+struct EngineTestAccess;
 
 class Engine {
 public:
@@ -142,10 +147,15 @@ public:
     size_t frame_limit() const;
     // Nothing is in progress that will finish without a new outside event: no
     // link is waiting for a hello or a store hello, and nothing is waiting to
-    // be sent to any peer. Keepalive timers do not count.
+    // be sent on a link that is up. Keepalive timers do not count, and nor
+    // does what a dropped link still holds for its far end: if the carrier
+    // closes without taking it, it goes when the next link comes up.
     bool idle() const;
 
 private:
+    // Lets tests reach the engine's state to set up what no peer can be made
+    // to produce from outside; the library never defines it.
+    friend struct EngineTestAccess;
     std::unique_ptr<Impl> impl_;
 };
 
