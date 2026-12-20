@@ -251,6 +251,16 @@ public:
     //   both dropped unseen, and of two that arrive before any other the first
     //   is stored.
     //
+    // One case that looks like a twin is not one. When the held record no
+    // longer matches the tag it was stored with, it is the held record that
+    // is damaged: the arriving copy of the same record takes its place, the
+    // result is ok (or no_room when the copy does not fit) and corrupt_count
+    // goes up by one. The tag is checked only then, when a record with the
+    // held record's incarnation, version and value stamp arrives and differs
+    // from it. A damaged record whose incarnation, version or value stamp was
+    // altered is not found this way; it stays unreadable and unexported until
+    // a greater record or a tombstone replaces it or it expires.
+    //
     // no_room is the result for a record that does not fit, for a tombstone
     // or context tombstone that does not fit after it has removed what it
     // covers (the removal stands), for a husk of a key that holds no record,
@@ -286,6 +296,11 @@ public:
     // by context, but within one context it is always context tombstone, touch,
     // record tombstones, husks, records.
     //
+    // A record that no longer matches the tag it was stored with is left out
+    // and counted in corrupt_count, as read refuses it: handing it out would
+    // let it be tagged afresh and stored as sound by every store given it.
+    // Nothing is reported in its place.
+    //
     // It takes one lock at a time. What it reports for one context is that
     // context's state at one moment; different contexts may be reported as of
     // different moments while other threads write. This is the only place the
@@ -298,6 +313,10 @@ public:
     ClassUsage usage(unsigned class_index) const;
     // Record tombstones, context tombstones and husks held now.
     uint64_t tombstone_count() const;
+    // Times a held record was found not to match the tag it was stored with:
+    // by a read that returned corrupt, by for_each_item when it left the
+    // record out, and by merge when it replaced the record. One damaged
+    // record is counted each time it is found.
     uint64_t corrupt_count() const;
     // Merges that returned no_room; each is also counted in its class's refused.
     uint64_t merge_refused() const;

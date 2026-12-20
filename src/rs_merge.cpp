@@ -159,8 +159,14 @@ Status Store::merge_item(Context& c, const Item& item, Ledger& ledger) {
         const Record& held = record->second;
         const auto holding = std::tie(held.incarnation, held.version, held.stamp);
         if (arriving < holding) return Status::ok;
-        if (!(holding < arriving))  // the same record: anything else in it must agree
-            return item.value == held.value && item.expires == held.expires ? Status::ok : Status::invalid;
+        if (!(holding < arriving)) {  // the same record: anything else in it must agree
+            if (item.value == held.value && item.expires == held.expires) return Status::ok;
+            // They differ. If the held one still matches its tag, the two are
+            // twins. If it does not, it is the held one that is damaged, and
+            // the arriving copy of the same record takes its place.
+            if (tag_of(context, item.key, held) == held.tag) return Status::invalid;
+            corrupt_.fetch_add(1, std::memory_order_relaxed);
+        }
         // A later version or incarnation takes the held record's place whole,
         // whether that record is live or has expired.
         released = record_cost(context.size(), item.key.size(), held.value.size());
@@ -241,6 +247,13 @@ void Store::for_each_item(const std::function<void(const Item&)>& fn) const {
                 fn(item);
             }
             for (const auto& record : c.records) {
+                // A record that no longer matches its tag is damaged. It is
+                // not handed out: whoever encodes it would tag the damage
+                // afresh and every store given it would serve it as sound.
+                if (tag_of(entry.first, record.first, record.second) != record.second.tag) {
+                    corrupt_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 Item item;
                 item.kind = Item::record;
                 item.context = entry.first;
