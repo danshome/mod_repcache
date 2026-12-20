@@ -21,6 +21,7 @@ rs::Config cfg() {
     c.contexts = {{"B", 1}};
     c.tombstone_seconds = 100;
     c.clock_tolerance = 5;
+    c.sweep_grace = 0;  // sweep removes a record in the second it expires
     return c;
 }
 
@@ -50,12 +51,20 @@ void record_tombstone() {
     int32_t v = 0;
     CHECK(s.apply(op(C, "n", "u", "2", 1000, 4), 10, &v) == rs::Status::ok && v == 1);  // re-create
     CHECK(s.read("n", "u", 10).value == "2");
+    s.sweep(999);
+    CHECK(s.tombstone_count() == 1 && s.usage(0).records == 1);
+    // The re-created record expired at 1000 and leaves its husk, kept until
+    // 1104, beside the tombstone, which is kept until 1000 + 5.
     s.sweep(1004);
-    CHECK(s.tombstone_count() == 1);  // kept until 1000 + 5
+    CHECK(s.tombstone_count() == 2 && s.usage(0).records == 0);
+    CHECK(s.usage(0).used == 2 * reserve(1, 1));
     s.sweep(1005);
-    CHECK(s.tombstone_count() == 0);
-    CHECK(s.usage(0).tombstones == 0 && s.read("n", "u", 1005).status == rs::Status::missing);
-    CHECK(s.usage(0).used == 0);  // the swept record and tombstone left nothing
+    CHECK(s.tombstone_count() == 1 && s.usage(0).used == reserve(1, 1));
+    CHECK(s.read("n", "u", 1005).status == rs::Status::missing);
+    s.sweep(1103);
+    CHECK(s.tombstone_count() == 1);
+    s.sweep(1104);
+    CHECK(s.usage(0).tombstones == 0 && s.usage(0).used == 0);  // nothing is left
 }
 
 void remove_of_nothing() {
@@ -88,18 +97,14 @@ void retention() {
         s.apply(op(D, "n", "u", "", 0, 3), 10);
         s.sweep(499);
         CHECK(s.tombstone_count() == 1);
-        // At 500 the touch expires with no records left in its context, and
-        // sweep leaves a context tombstone at the touch's stamp, kept until 600.
-        // It is older than the record's tombstone and does not replace it.
+        CHECK(s.usage(0).used == reserve(1, 1) + rs::touch_cost(1));  // the touch is kept and charged
+        // At 500 the touch expires with no records left in its context and is
+        // dropped. It leaves nothing; the record's tombstone stays.
         s.sweep(500);
-        CHECK(s.tombstone_count() == 2);
+        CHECK(s.tombstone_count() == 1 && s.usage(0).used == reserve(1, 1));
         s.sweep(504);
-        CHECK(s.tombstone_count() == 2);
+        CHECK(s.tombstone_count() == 1);
         s.sweep(505);
-        CHECK(s.tombstone_count() == 1);
-        s.sweep(599);
-        CHECK(s.tombstone_count() == 1);
-        s.sweep(600);
         CHECK(s.tombstone_count() == 0 && s.usage(0).used == 0);
     }
 }
@@ -139,10 +144,13 @@ void context_tombstone() {
     // Another context is not covered.
     CHECK(s.apply(op(C, "m", "a", "1", 1000, 3), 10) == rs::Status::ok);
     // Latest expiry covered was 1000: kept until 1005. The record tombstone had 605.
-    s.sweep(1004);
+    s.sweep(999);
     CHECK(s.tombstone_count() == 1);
+    // The two records created since expire at 1000 and leave their husks.
+    s.sweep(1004);
+    CHECK(s.tombstone_count() == 3 && s.usage(0).records == 0);
     s.sweep(1005);
-    CHECK(s.tombstone_count() == 0);
+    CHECK(s.tombstone_count() == 2);
     CHECK(s.apply(op(C, "n", "a", "late", 2000, 3), 1005) == rs::Status::ok);
 }
 

@@ -36,7 +36,10 @@ int64_t saturating_add(int64_t a, int64_t b) {
 Status Store::validate(const Config& c) {
     if (c.binding.empty() || c.binding.size() > 255) return Status::invalid;
     if (c.classes.empty()) return Status::invalid;
-    if (c.tombstone_seconds <= 0) return Status::invalid;
+    // Half of the retention is the unit the caller's freshness rule is stated
+    // in, and the sweep grace must end well inside it.
+    if (c.tombstone_seconds < 2) return Status::invalid;
+    if (2 * uint64_t{c.sweep_grace} >= static_cast<uint64_t>(c.tombstone_seconds)) return Status::invalid;
     if (c.clock_tolerance < 0) return Status::invalid;
     if (c.max_lifetime == 0) return Status::invalid;
     if (c.default_class >= c.classes.size()) return Status::invalid;
@@ -122,6 +125,11 @@ const Store::Tomb* Store::tomb_in_force(const Context& c, std::string_view key, 
     return it != c.tombs.end() && it->second.keep_until > now ? &it->second : nullptr;
 }
 
+const Store::Husk* Store::husk_in_force(const Context& c, std::string_view key, int64_t now) {
+    const auto it = c.husks.find(key);
+    return it != c.husks.end() && it->second.keep_until > now ? &it->second : nullptr;
+}
+
 void Store::drop_passed(Context& c, std::string_view context, const std::string* key, int64_t now,
                         Ledger& ledger) {
     if (c.floor && c.floor->keep_until <= now) {
@@ -131,40 +139,38 @@ void Store::drop_passed(Context& c, std::string_view context, const std::string*
     }
     if (key == nullptr) return;
     const auto tomb = c.tombs.find(*key);
-    if (tomb == c.tombs.end() || tomb->second.keep_until > now) return;
-    ledger.release(tombstone_cost(context.size(), key->size()));
-    --ledger.tombstones;
-    c.tombs.erase(tomb);
+    if (tomb != c.tombs.end() && tomb->second.keep_until <= now) {
+        ledger.release(tombstone_cost(context.size(), key->size()));
+        --ledger.tombstones;
+        c.tombs.erase(tomb);
+    }
+    const auto husk = c.husks.find(*key);
+    if (husk != c.husks.end() && husk->second.keep_until <= now) drop_husk(c, context, *key, ledger);
 }
 
 int64_t Store::effective_expires(const Context& c, const Record& r) {
     return c.touch && r.stamp < c.touch->stamp ? c.touch->expires : r.expires;
 }
 
-bool Store::expiry_stamp(const Context& c, const Record& r, Stamp& out) {
-    if (c.touch && r.stamp < c.touch->stamp) {
-        out = c.touch->stamp;
-        return true;
-    }
-    if (r.incarnation < r.stamp) {
-        out = r.stamp;
-        return true;
-    }
-    return false;
+Store::Table::iterator Store::leave_husk(Context& c, std::string_view context, Table::iterator record,
+                                         int64_t now, Ledger& ledger) {
+    const std::string& key = record->first;
+    const Record& r = record->second;
+    // A key that holds a record holds no husk, so this one is new.
+    c.husks.emplace(key, Husk{r.version, r.incarnation, r.stamp, saturating_add(now, config_.tombstone_seconds)});
+    ledger.release(record_cost(context.size(), key.size(), r.value.size()));
+    --ledger.records;
+    ledger.add(tombstone_cost(context.size(), key.size()));
+    ++ledger.tombstones;
+    return c.records.erase(record);
 }
 
-void Store::leave_tomb(Context& c, std::string_view context, const std::string& key, const Stamp& stamp,
-                       int64_t now, Ledger& ledger) {
-    Tomb tomb{stamp, saturating_add(now, config_.tombstone_seconds)};
-    const auto slot = c.tombs.try_emplace(key, tomb);
-    if (slot.second) {
-        ledger.add(tombstone_cost(context.size(), key.size()));
-        ++ledger.tombstones;
-    } else if (slot.first->second.stamp < stamp) {
-        // It covers what the older one covered, so it is kept at least as long.
-        tomb.keep_until = std::max(tomb.keep_until, slot.first->second.keep_until);
-        slot.first->second = tomb;
-    }
+void Store::drop_husk(Context& c, std::string_view context, std::string_view key, Ledger& ledger) {
+    const auto husk = c.husks.find(key);
+    if (husk == c.husks.end()) return;
+    ledger.release(tombstone_cost(context.size(), key.size()));
+    --ledger.tombstones;
+    c.husks.erase(husk);
 }
 
 Store::Decision Store::decide(const Stripe& s, const Op& op, int64_t now) const {
@@ -212,6 +218,12 @@ Store::Decision Store::decide(const Stripe& s, const Op& op, int64_t now) const 
             d.found = &r;
             d.old_cost = record_cost(op.context.size(), op.key.size(), r.value.size());
         }
+        // A husk's value stamp is never below its incarnation.
+        const Husk* husk = husk_in_force(*c, op.key, now);
+        if (husk != nullptr && !(husk->stamp < op.stamp)) return d;
+        // A husk the key holds, in force or not, gives its place to a record.
+        if (c->husks.find(op.key) != c->husks.end())
+            d.husk_credit = tombstone_cost(op.context.size(), op.key.size());
     }
     // Only now the state of the key.
     const bool live = d.found != nullptr && effective_expires(*c, *d.found) > now;
@@ -235,19 +247,16 @@ Store::Decision Store::decide(const Stripe& s, const Op& op, int64_t now) const 
             d.status = Status::too_large;
             return d;
         }
-        if (op.expires <= now) {  // already expired: nothing to keep
+        if (op.expires <= now) {  // already expired: no record to keep
             d.status = Status::ok;
+            d.leave_husk = d.found != nullptr;  // the expired record found still leaves its husk
             return d;
         }
         d.new_cost = record_cost(op.context.size(), op.key.size(), op.value.size());
-        d.drop_old = d.found != nullptr;  // replaces an expired record
-        if (d.drop_old && expiry_stamp(*c, *d.found, d.tomb_stamp)) {
-            d.leave_tomb = true;
-            // A tombstone the key already holds, in force or not, gives its place.
-            if (c->tombs.find(op.key) == c->tombs.end())
-                d.tomb_cost = tombstone_cost(op.context.size(), op.key.size());
-        }
-        const bool room = fits(d.new_cost + d.tomb_cost, d.old_cost + d.touch_credit);
+        // An expired record would leave its husk, and the new record, a later
+        // incarnation, would take that husk's place at once: it goes whole.
+        d.drop_old = d.found != nullptr;
+        const bool room = fits(d.new_cost, d.old_cost + d.husk_credit + d.touch_credit);
         d.status = room ? Status::ok : Status::no_room;
         d.store = room;
         d.version = 1;
@@ -256,6 +265,7 @@ Store::Decision Store::decide(const Stripe& s, const Op& op, int64_t now) const 
     // update
     if (!live) {
         d.status = Status::missing;
+        d.leave_husk = d.found != nullptr;  // expired: nothing to update, and it leaves its husk
         return d;
     }
     if (op.expected_version != 0 && op.expected_version != d.found->version) {
@@ -277,7 +287,8 @@ Store::Decision Store::decide(const Stripe& s, const Op& op, int64_t now) const 
 }
 
 Status Store::validate_item(const Item& item, int64_t now) const {
-    const bool keyed = item.kind == Item::record || item.kind == Item::tombstone;
+    const bool versioned = item.kind == Item::record || item.kind == Item::husk;
+    const bool keyed = versioned || item.kind == Item::tombstone;
     if (!keyed && item.kind != Item::context_tombstone && item.kind != Item::touch) return Status::invalid;
     if (item.context.empty() || item.context.size() > config_.max_context) return Status::invalid;
     if (keyed ? item.key.empty() || item.key.size() > config_.max_key : !item.key.empty())
@@ -294,19 +305,25 @@ Status Store::validate_item(const Item& item, int64_t now) const {
     const int64_t lifetime =
         saturating_add(saturating_add(now, config_.max_lifetime), config_.clock_tolerance);
 
-    if (item.kind == Item::record) {
-        if (item.keep_until != 0) return Status::invalid;
+    if (versioned) {
+        // A husk has the version and stamps of the record it is of.
         if (item.version < 1 || item.stamp < item.incarnation) return Status::invalid;
         // A create leaves version 1 at the incarnation; every update raises both.
         if ((item.version == 1) != (item.stamp == item.incarnation)) return Status::invalid;
+    } else if (item.version != 0 || !item.incarnation.zero()) {
+        return Status::invalid;
+    }
+    if (item.kind == Item::record) {
+        if (item.keep_until != 0) return Status::invalid;
         if (item.value.size() > config_.classes[class_of(item.context)].max_value) return Status::invalid;
         return item.expires > lifetime ? Status::invalid : Status::ok;
     }
-    if (!item.value.empty() || item.version != 0 || !item.incarnation.zero()) return Status::invalid;
+    if (!item.value.empty()) return Status::invalid;
     if (item.kind == Item::touch)
         return item.keep_until != 0 || item.expires > lifetime ? Status::invalid : Status::ok;
     // A tombstone is kept for the retention, or a tolerance past the latest
-    // expiry it covered, which may itself have come from another store.
+    // expiry it covered, which may itself have come from another store. A
+    // husk is held to the same bound.
     const int64_t retention = saturating_add(
         saturating_add(saturating_add(saturating_add(now, config_.tombstone_seconds), config_.max_lifetime),
                        config_.clock_tolerance),
@@ -365,11 +382,19 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
     if (status == Status::ok && d.store) {
         // The same for a record: take what it adds beyond what storing it frees
         // before anything changes.
-        const uint64_t added = d.new_cost + d.tomb_cost;
-        const uint64_t released = (d.drop_old ? d.old_cost : 0) + d.touch_credit;
-        if (added > released && !ledger.reserve(added - released)) status = Status::no_room;
+        const uint64_t released = (d.drop_old ? d.old_cost : 0) + d.husk_credit + d.touch_credit;
+        if (d.new_cost > released && !ledger.reserve(d.new_cost - released)) status = Status::no_room;
     }
     if (status == Status::no_room) u.refused.fetch_add(1, std::memory_order_relaxed);
+    if (d.leave_husk) {
+        // An update, or a create that had already expired, found an expired
+        // record. Nothing is stored and no stamp is taken, and the record
+        // leaves its husk as it would in a sweep.
+        Context& c = s.contexts.find(op.context)->second;
+        leave_husk(c, op.context, c.records.find(op.key), now, ledger);
+        settle_touch(c, op.context, ledger);
+        return status;
+    }
     if (status != Status::ok) return status;
     if (!d.store && !d.drop_old) return Status::ok;  // a create that had already expired
 
@@ -382,7 +407,7 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
         ledger.release(d.old_cost);
         --ledger.records;
     }
-    if (d.leave_tomb) leave_tomb(c, op.context, op.key, d.tomb_stamp, now, ledger);
+    if (d.store) drop_husk(c, op.context, op.key, ledger);  // a create takes the place of the key's husk
     if (op.kind == Op::remove) {
         // The tombstone takes the reserve the record just released, or the place
         // of the key's older tombstone. Its keep_until is fixed here, from the
@@ -430,6 +455,7 @@ bool Store::drop_context(Stripe& s, const Op& op, int64_t now, Ledger& ledger) {
         keep_until = std::max(keep_until, saturating_add(latest, config_.clock_tolerance));
     }
     for (const auto& tomb : c.tombs) keep_until = std::max(keep_until, tomb.second.keep_until);
+    for (const auto& husk : c.husks) keep_until = std::max(keep_until, husk.second.keep_until);
     clear_covered(c, context, op.stamp, ledger);
 
     if (c.floor) {
@@ -466,6 +492,15 @@ void Store::clear_covered(Context& c, std::string_view context, const Stamp& flo
         --ledger.tombstones;
         it = c.tombs.erase(it);
     }
+    for (auto it = c.husks.begin(); it != c.husks.end();) {
+        if (floor < it->second.incarnation) {
+            ++it;
+            continue;
+        }
+        ledger.release(tombstone_cost(context.size(), it->first.size()));
+        --ledger.tombstones;
+        it = c.husks.erase(it);
+    }
     if (c.touch && !(floor < c.touch->stamp)) {
         if (c.touch->charged) ledger.release(touch_cost(context.size()));
         c.touch.reset();
@@ -498,18 +533,18 @@ void Store::apply_touch(Stripe& s, const Op& op, int64_t now, Ledger& ledger) {
     });
     if (!covers_live) return;  // no live record: nothing is stored
     // The touch is for the records that are live now. A record that has
-    // expired and not yet been swept goes first, exactly as sweep would
-    // remove it, or the touch would lift its expiry and make it readable
-    // again here. It leaves what sweep leaves and no more: a tombstone for a
-    // record that expired by the expiry it was created with would also cover
-    // a later version written on a store this one has not heard from. Only
-    // bytes are freed, and the live records stay.
-    sweep_context(c, entry->first, now, ledger);
+    // expired and not yet been swept leaves its husk first, or the touch
+    // would lift its expiry and make it readable again, here and on every
+    // store that merges the touch. The husk is of that version only, so a
+    // later one written on a store this one has not heard from still lives.
+    for (auto it = c.records.begin(); it != c.records.end();)
+        it = effective_expires(c, it->second) > now ? std::next(it) : leave_husk(c, entry->first, it, now, ledger);
     // The context holds records here, so the entry is not charged.
     c.touch = Touch{op.stamp, op.expires, false};
 }
 
-void Store::sweep_context(Context& c, const std::string& context, int64_t now, Ledger& ledger) {
+void Store::sweep_context(Context& c, const std::string& context, int64_t now, bool peers_current,
+                          Ledger& ledger) {
     drop_passed(c, context, nullptr, now, ledger);
     for (auto it = c.tombs.begin(); it != c.tombs.end();) {
         if (it->second.keep_until > now) {
@@ -520,60 +555,52 @@ void Store::sweep_context(Context& c, const std::string& context, int64_t now, L
         --ledger.tombstones;
         it = c.tombs.erase(it);
     }
-
-    // The tombstones the expired records leave, and whether the touch expired any.
-    std::vector<std::pair<std::string, Stamp>> leaving;
-    bool by_touch = false;
-    for (auto it = c.records.begin(); it != c.records.end();) {
-        const Record& r = it->second;
-        if (effective_expires(c, r) > now) {
+    for (auto it = c.husks.begin(); it != c.husks.end();) {
+        if (it->second.keep_until > now) {
             ++it;
             continue;
         }
-        Stamp stamp;
-        if (expiry_stamp(c, r, stamp)) leaving.emplace_back(it->first, stamp);
-        by_touch = by_touch || (c.touch && r.stamp < c.touch->stamp);
+        ledger.release(tombstone_cost(context.size(), it->first.size()));
+        --ledger.tombstones;
+        it = c.husks.erase(it);
+    }
+
+    for (auto it = c.records.begin(); it != c.records.end();) {
+        const Record& r = it->second;
+        // Held for the grace after it expired: a touch that lengthened it
+        // elsewhere may still be on its way.
+        if (saturating_add(effective_expires(c, r), config_.sweep_grace) > now) {
+            ++it;
+            continue;
+        }
+        if (peers_current || r.incarnation < r.stamp) {
+            it = leave_husk(c, context, it, now, ledger);
+            continue;
+        }
+        // Cut off from a peer, a record that expires as it was created leaves
+        // nothing: the other side may have kept it alive.
         ledger.release(record_cost(context.size(), it->first.size(), r.value.size()));
         --ledger.records;
         it = c.records.erase(it);
     }
 
-    if (c.touch && c.touch->expires <= now && (by_touch || c.records.empty())) {
-        const Stamp at = c.touch->stamp;
-        // A record still held that was created before the touch was written
-        // after it and is live; the context tombstone would cover it.
-        const bool beneath = std::any_of(c.records.begin(), c.records.end(), [&](const auto& record) {
-            return !(at < record.second.incarnation);
-        });
-        if (!beneath) {
-            // It fits: it takes the charge of the touch of an empty context, or
-            // part of what a record expired by the touch has just freed.
-            int64_t keep_until = saturating_add(now, config_.tombstone_seconds);
-            for (const auto& tomb : c.tombs)
-                if (!(at < tomb.second.stamp)) keep_until = std::max(keep_until, tomb.second.keep_until);
-            if (c.floor) {
-                keep_until = std::max(keep_until, c.floor->keep_until);
-            } else {
-                ledger.add(touch_cost(context.size()));
-                ++ledger.tombstones;
-            }
-            clear_covered(c, context, at, ledger);  // the touch goes with what else it covers
-            c.floor = Tomb{at, keep_until};
-        }
+    // An expired touch has nothing left to do once its context holds no
+    // record. It goes in the same pass that removed the last of them.
+    if (c.touch && c.touch->expires <= now && c.records.empty()) {
+        if (c.touch->charged) ledger.release(touch_cost(context.size()));
+        c.touch.reset();
     }
-    for (const auto& entry : leaving)
-        if (!c.floor || c.floor->stamp < entry.second) leave_tomb(c, context, entry.first, entry.second, now, ledger);
     settle_touch(c, context, ledger);  // a kept touch whose context was just emptied starts to be charged
 }
 
-void Store::sweep(int64_t now) {
+void Store::sweep(int64_t now, bool peers_current) {
     // One ledger per class, committed before each stripe's lock is released.
     std::deque<Ledger> ledgers;
     for (ClassCounters& u : usage_) ledgers.emplace_back(u);
     for (Stripe& s : stripes_) {
         std::unique_lock lock(s.mutex);
         for (auto entry = s.contexts.begin(); entry != s.contexts.end();) {
-            sweep_context(entry->second, entry->first, now, ledgers[class_of(entry->first)]);
+            sweep_context(entry->second, entry->first, now, peers_current, ledgers[class_of(entry->first)]);
             entry = entry->second.empty() ? s.contexts.erase(entry) : std::next(entry);
         }
         for (Ledger& ledger : ledgers) ledger.commit();

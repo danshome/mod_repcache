@@ -8,14 +8,17 @@
 #include "rs_store.hpp"
 
 // The state merge maintains is described on Store. Each kind of item is a
-// maximum of its own (by stamp, or for records by incarnation, version and
-// value stamp), filtered by the maxima that cover it, so the result does not
-// depend on the order of arrival.
+// maximum of its own (by stamp, or for records and husks together by
+// incarnation, version, value stamp and then husk over record), filtered by
+// the maxima that cover it, so the result does not depend on the order of
+// arrival.
 namespace rs {
 
 Status Store::merge(const Item& item, int64_t now) {
     Status status = validate_item(item, now);  // needs no lock
-    const bool tombstone = item.kind == Item::tombstone || item.kind == Item::context_tombstone;
+    // The kinds that are kept until a time of their own, and counted together.
+    const bool tombstone = item.kind == Item::tombstone || item.kind == Item::context_tombstone ||
+                           item.kind == Item::husk;
     if (status == Status::ok && !(tombstone && item.keep_until <= now)) {  // passed: no effect at all
         Stripe& s = stripe_of(item.context);
         std::unique_lock lock(s.mutex);
@@ -38,7 +41,7 @@ Status Store::merge(const Item& item, int64_t now) {
 }
 
 // The item is well formed, and neither the context tombstone nor the
-// tombstone of the item's key is one that has passed.
+// tombstone or husk of the item's key is one that has passed.
 Status Store::merge_item(Context& c, const Item& item, Ledger& ledger) {
     const std::string& context = item.context;
 
@@ -82,6 +85,8 @@ Status Store::merge_item(Context& c, const Item& item, Ledger& ledger) {
     const bool has_record = record != c.records.end();
     const auto tomb = c.tombs.find(item.key);
     const bool has_tomb = tomb != c.tombs.end();
+    const auto husk = c.husks.find(item.key);
+    const bool has_husk = husk != c.husks.end();  // never beside a record
 
     if (item.kind == Item::tombstone) {
         if (c.floor && !(c.floor->stamp < item.stamp)) return Status::ok;
@@ -98,6 +103,7 @@ Status Store::merge_item(Context& c, const Item& item, Ledger& ledger) {
             c.records.erase(record);
             settle_touch(c, context, ledger);
         }
+        if (has_husk && !(item.stamp < husk->second.incarnation)) drop_husk(c, context, item.key, ledger);
         if (has_tomb) {
             tomb->second = Tomb{item.stamp, item.keep_until};
         } else {
@@ -109,24 +115,64 @@ Status Store::merge_item(Context& c, const Item& item, Ledger& ledger) {
         return Status::ok;
     }
 
-    // A record.
+    // A record or a husk: covered alike, and one order between them.
     if (c.floor && !(c.floor->stamp < item.incarnation)) return Status::ok;
     if (has_tomb && !(tomb->second.stamp < item.incarnation)) return Status::ok;
+    const auto arriving = std::tie(item.incarnation, item.version, item.stamp);
+
+    if (item.kind == Item::husk) {
+        const Husk left{item.version, item.incarnation, item.stamp, item.keep_until};
+        if (has_husk) {
+            Husk& held = husk->second;
+            const auto holding = std::tie(held.incarnation, held.version, held.stamp);
+            if (arriving < holding) return Status::ok;
+            if (holding < arriving) {
+                held = left;  // nothing of the earlier one is carried over
+                c.seen(item.stamp);
+            } else {
+                held.keep_until = std::max(held.keep_until, item.keep_until);
+            }
+            return Status::ok;
+        }
+        if (has_record) {
+            const Record& held = record->second;
+            if (arriving < std::tie(held.incarnation, held.version, held.stamp)) return Status::ok;
+            // The husk of the held record, or of a later one this store never
+            // held: the record goes, and part of its charge pays for the husk.
+            ledger.release(record_cost(context.size(), item.key.size(), held.value.size()));
+            --ledger.records;
+            c.records.erase(record);
+            ledger.add(tombstone_cost(context.size(), item.key.size()));
+        } else if (!ledger.charge(tombstone_cost(context.size(), item.key.size()))) {
+            return Status::no_room;
+        }
+        ++ledger.tombstones;
+        c.husks.emplace(item.key, left);
+        settle_touch(c, context, ledger);  // charged once the context holds no record
+        c.seen(item.stamp);
+        return Status::ok;
+    }
+
     const uint64_t cost = record_cost(context.size(), item.key.size(), item.value.size());
     uint64_t released = 0;
     if (has_record) {
         const Record& held = record->second;
-        const auto arriving = std::tie(item.incarnation, item.version, item.stamp);
         const auto holding = std::tie(held.incarnation, held.version, held.stamp);
         if (arriving < holding) return Status::ok;
         if (!(holding < arriving))  // the same record: anything else in it must agree
             return item.value == held.value && item.expires == held.expires ? Status::ok : Status::invalid;
-        // The held record goes without a tombstone, live or expired, even if
-        // its expiry had been shortened: see the limits described on merge.
+        // A later version or incarnation takes the held record's place whole,
+        // whether that record is live or has expired.
         released = record_cost(context.size(), item.key.size(), held.value.size());
-    } else if (c.records.empty() && c.touch && c.touch->charged) {
+    } else {
+        if (has_husk) {
+            const Husk& held = husk->second;
+            // The record the husk is of, or an older one, stays out.
+            if (!(std::tie(held.incarnation, held.version, held.stamp) < arriving)) return Status::ok;
+            released = tombstone_cost(context.size(), item.key.size());
+        }
         // The first record of a context releases the charge of the context's touch.
-        released = touch_cost(context.size());
+        if (c.records.empty() && c.touch && c.touch->charged) released += touch_cost(context.size());
     }
     // Take what the record adds beyond what storing it frees before anything changes.
     if (cost > released && !ledger.reserve(cost - released)) return Status::no_room;
@@ -143,6 +189,7 @@ Status Store::merge_item(Context& c, const Item& item, Ledger& ledger) {
         ledger.add(cost);
         record->second = std::move(r);
     } else {
+        drop_husk(c, context, item.key, ledger);  // a later record takes the husk's place
         ledger.add(cost);  // the touch's charge is released by settle_touch
         ++ledger.records;
         c.records.emplace(item.key, std::move(r));
@@ -180,6 +227,17 @@ void Store::for_each_item(const std::function<void(const Item&)>& fn) const {
                 item.key = tomb.first;
                 item.stamp = tomb.second.stamp;
                 item.keep_until = tomb.second.keep_until;
+                fn(item);
+            }
+            for (const auto& husk : c.husks) {
+                Item item;
+                item.kind = Item::husk;
+                item.context = entry.first;
+                item.key = husk.first;
+                item.version = husk.second.version;
+                item.incarnation = husk.second.incarnation;
+                item.stamp = husk.second.stamp;
+                item.keep_until = husk.second.keep_until;
                 fn(item);
             }
             for (const auto& record : c.records) {

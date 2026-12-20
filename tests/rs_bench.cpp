@@ -111,7 +111,7 @@ int main(int argc, char** argv) {
     config.binding = "bench";
     config.classes = {{"bench", rs::record_cost(context_name(0).size(), key.size(), value_bytes) * contexts + 4096,
                        static_cast<uint32_t>(value_bytes)}};
-    config.tombstone_seconds = 60;
+    config.tombstone_seconds = 600;  // more than twice the default sweep grace
     if (rs::Store::validate(config) != rs::Status::ok) {
         std::fprintf(stderr, "rs_bench: invalid store configuration\n");
         return 2;

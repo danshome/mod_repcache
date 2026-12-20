@@ -54,6 +54,7 @@ rs::Config config() {
     for (unsigned w = 0; w < workers; ++w)
         for (unsigned i = 0; i < contexts_per_worker; i += 4) c.contexts.emplace_back(context_name(w, i), 1);
     c.tombstone_seconds = 2;
+    c.sweep_grace = 0;  // the only grace so short a retention allows
     return c;
 }
 
@@ -132,13 +133,18 @@ uint64_t deliver(rs::Store& store, unsigned merger, const std::atomic<int64_t>& 
         item.context = context_name(worker, static_cast<unsigned>(random.below(contexts_per_worker)));
         item.stamp = rs::Stamp{1 + random.below(latest - 1), ++counter, node};
         const int64_t until = now + 1 + static_cast<int64_t>(random.below(3));
-        const uint64_t choice = random.below(8);
-        if (choice < 4) {
-            item.kind = rs::Item::record;
+        const uint64_t choice = random.below(10);
+        if (choice < 4 || choice >= 8) {
+            // A record, or the husk of one that expired on another store.
+            item.kind = choice < 4 ? rs::Item::record : rs::Item::husk;
             item.key = key_name(static_cast<unsigned>(random.below(keys_per_context)));
-            item.value = prefix_of(item.context, item.key) + "m" + std::to_string(counter);
-            item.expires = until;
-            if (choice < 2) {  // as created
+            if (item.kind == rs::Item::record) {
+                item.value = prefix_of(item.context, item.key) + "m" + std::to_string(counter);
+                item.expires = until;
+            } else {
+                item.keep_until = until;
+            }
+            if (choice % 4 < 2) {  // as created
                 item.version = 1;
                 item.incarnation = item.stamp;
             } else {  // as updated since
@@ -163,11 +169,13 @@ uint64_t deliver(rs::Store& store, unsigned merger, const std::atomic<int64_t>& 
     return taken;
 }
 
-// What the classes must be charged for the items held: see Store.
-void check_accounting(const rs::Store& store, const rs::Config& c) {
+// What the classes must be charged for the items held: see Store. Returns how
+// many husks were among them.
+uint64_t check_accounting(const rs::Store& store, const rs::Config& c) {
     std::map<std::string, unsigned> class_of(c.contexts.begin(), c.contexts.end());
     std::vector<rs::ClassUsage> expected(c.classes.size());
     std::set<std::string> with_records, touched;
+    uint64_t husks = 0;
     store.for_each_item([&](const rs::Item& i) {
         const auto named = class_of.find(i.context);
         rs::ClassUsage& u = expected[named == class_of.end() ? c.default_class : named->second];
@@ -175,9 +183,10 @@ void check_accounting(const rs::Store& store, const rs::Config& c) {
             u.used += rs::record_cost(i.context.size(), i.key.size(), i.value.size());
             ++u.records;
             with_records.insert(i.context);
-        } else if (i.kind == rs::Item::tombstone) {
+        } else if (i.kind == rs::Item::tombstone || i.kind == rs::Item::husk) {
             u.used += rs::tombstone_cost(i.context.size(), i.key.size());
             ++u.tombstones;
+            if (i.kind == rs::Item::husk) ++husks;
         } else if (i.kind == rs::Item::context_tombstone) {
             u.used += rs::touch_cost(i.context.size());
             ++u.tombstones;
@@ -197,6 +206,7 @@ void check_accounting(const rs::Store& store, const rs::Config& c) {
         CHECK(u.records == expected[i].records);
         CHECK(u.tombstones == expected[i].tombstones);
     }
+    return husks;
 }
 
 }  // namespace
@@ -207,7 +217,7 @@ int main() {
     rs::Store store(c);
     std::atomic<int64_t> clock{start};
     std::atomic<bool> stop{false};
-    std::atomic<uint64_t> ops{0}, values_read{0}, records_seen{0}, merged{0}, merged_seen{0};
+    std::atomic<uint64_t> ops{0}, values_read{0}, records_seen{0}, merged{0}, merged_seen{0}, husks_seen{0};
     Issued issued{};
 
     std::vector<std::thread> threads;
@@ -221,6 +231,10 @@ int main() {
     threads.emplace_back([&] {
         while (!stop.load(std::memory_order_relaxed)) {
             store.for_each_item([&](const rs::Item& i) {
+                if (i.kind == rs::Item::husk) {
+                    CHECK(i.value.empty() && i.expires == 0 && !i.key.empty());
+                    husks_seen.fetch_add(1, std::memory_order_relaxed);
+                }
                 if (i.kind != rs::Item::record) return;
                 const std::string prefix = prefix_of(i.context, i.key);
                 CHECK(starts_with(i.value, prefix));
@@ -251,6 +265,14 @@ int main() {
 
     CHECK(store.corrupt_count() == 0);
     check_accounting(store, c);
+    // Records expired and left husks while the threads ran. The workers delete
+    // their contexts so often that few husks are left at the end, so the
+    // records still held are now swept past the last expiry any of them can
+    // have: each leaves its husk, and the accounting is exact with them.
+    CHECK(husks_seen.load() > 0);
+    store.sweep(clock.load() + 3);
+    const uint64_t husks_held = check_accounting(store, c);
+    CHECK(husks_held > 0 && store.usage(0).records + store.usage(1).records == 0);
     // The prefix rule was put to the test on both paths.
     CHECK(values_read.load() > 0);
     CHECK(records_seen.load() > 0);
@@ -266,6 +288,8 @@ int main() {
                 static_cast<unsigned long long>(merged.load()),
                 static_cast<unsigned long long>(merged_seen.load()),
                 static_cast<unsigned long long>(store.merge_refused()));
+    std::printf("husks_seen=%llu husks_held=%llu\n", static_cast<unsigned long long>(husks_seen.load()),
+                static_cast<unsigned long long>(husks_held));
     std::printf("ops=%llu\n", static_cast<unsigned long long>(ops.load()));
     return 0;
 }

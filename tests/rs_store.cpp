@@ -17,6 +17,7 @@ rs::Config cfg() {
     c.classes = {{"a", 4096, 1024}, {"b", 600, 64}};
     c.contexts = {{"B", 1}};
     c.tombstone_seconds = 100;
+    c.sweep_grace = 0;
     return c;
 }
 
@@ -65,6 +66,37 @@ void validation() {
     bad = cfg();
     bad.tombstone_seconds = -1;
     CHECK(rs::Store::validate(bad) == rs::Status::invalid);
+    // The retention is at least two seconds, so that half of it is a whole one.
+    bad = cfg();
+    bad.tombstone_seconds = 1;
+    CHECK(rs::Store::validate(bad) == rs::Status::invalid);
+    bad.tombstone_seconds = 2;
+    CHECK(rs::Store::validate(bad) == rs::Status::ok);
+    // The sweep grace stays below half of the retention.
+    bad = cfg();
+    bad.sweep_grace = 50;
+    CHECK(rs::Store::validate(bad) == rs::Status::invalid);
+    bad.sweep_grace = 49;
+    CHECK(rs::Store::validate(bad) == rs::Status::ok);
+    bad.tombstone_seconds = 99;
+    CHECK(rs::Store::validate(bad) == rs::Status::ok);
+    bad.tombstone_seconds = 98;
+    CHECK(rs::Store::validate(bad) == rs::Status::invalid);
+    bad = cfg();
+    bad.sweep_grace = UINT32_MAX;
+    bad.tombstone_seconds = INT64_MAX;
+    CHECK(rs::Store::validate(bad) == rs::Status::ok);
+    bad.tombstone_seconds = 2 * int64_t{UINT32_MAX};
+    CHECK(rs::Store::validate(bad) == rs::Status::invalid);
+    // The default grace is 60 seconds, which a retention of two minutes does not leave room for.
+    rs::Config plain;
+    CHECK(plain.sweep_grace == 60);
+    bad = cfg();
+    bad.sweep_grace = plain.sweep_grace;
+    bad.tombstone_seconds = 120;
+    CHECK(rs::Store::validate(bad) == rs::Status::invalid);
+    bad.tombstone_seconds = 121;
+    CHECK(rs::Store::validate(bad) == rs::Status::ok);
     bad = cfg();
     bad.max_lifetime = 0;
     CHECK(rs::Store::validate(bad) == rs::Status::invalid);
@@ -214,7 +246,11 @@ void expiry() {
     rs::Store s(cfg());
     CHECK(s.apply(op(C, "e", "k", "old", 20, 1), 10) == rs::Status::ok);
     CHECK(s.apply(op(U, "e", "k", "x", 30, 2), 20) == rs::Status::missing);  // expired: not updatable
-    CHECK(s.apply(op(C, "e", "k", "new", 90, 3), 20) == rs::Status::ok);     // replaces the expired one
+    // The update left the expired record's husk: its identity without the value.
+    CHECK(s.usage(0).records == 0 && s.usage(0).tombstones == 1);
+    CHECK(s.usage(0).used == rs::tombstone_cost(1, 1));
+    CHECK(s.apply(op(C, "e", "k", "new", 90, 3), 20) == rs::Status::ok);     // takes the husk's place
+    CHECK(s.usage(0).tombstones == 0);
     auto r = s.read("e", "k", 21);
     CHECK(r.value == "new" && r.version == 1);
     CHECK(s.usage(0).records == 1 && s.usage(0).used == rs::record_cost(1, 1, 3));
