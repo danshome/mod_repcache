@@ -148,6 +148,26 @@ uint8_t Impl::flags_of(size_t store, const Peer& p, bool force) const {
     return flags;
 }
 
+bool Impl::hello_fits(size_t store) const {
+    const Hosted& s = stores[store];
+    Msg m;
+    m.type = Type::store_hello;
+    m.name = spec.stores[store].name;
+    std::string bytes;
+    encode(m, bytes);
+    return bytes.size() <= s.usage.allowance - s.usage.fixed - s.usage.used;
+}
+
+void Impl::parted(Hosted& s, const StoreLink& l) {
+    if (l.gave && !s.exchanged && s.adrift_at == never) s.adrift_at = at.mono_ms;
+}
+
+bool Impl::adrift(size_t store, Now now) const {
+    const Hosted& s = stores[store];
+    if (s.exchanged || s.adrift_at == never) return false;
+    return since(now, s.adrift_at) > 500 * static_cast<uint64_t>(spec.stores[store].config.tombstone_seconds);
+}
+
 bool Impl::send_store_hello(size_t store, Peer& p, bool force, Now now) {
     Hosted& s = stores[store];
     Round& r = s.links[slot(p)].round;
@@ -187,6 +207,7 @@ bool Impl::start_round(size_t store, Peer& p, Now now) {
     const uint32_t number = l.round.number + 1;
     l.reopen = false;
     l.late = false;
+    l.revoked = false;
     l.round = Round{};
     l.round.number = number;
     l.round.in_at = now.mono_ms;
@@ -242,6 +263,21 @@ void Impl::begin_round(size_t store, Peer& p, Now now) {
         if (s.follow[slot(p)] == follow_told) s.follow[slot(p)] = follow_due;
         return;
     }
+    // A store that has completed no round says so, and is merged whatever
+    // the gaps are, because it is taken to hold only what was written here.
+    // One that holds a part of a peer's copy from a round that was cut short
+    // holds more than that, and once the part has been out of step for too
+    // long it may hold records whose deletes the peer has forgotten. Against
+    // a copy that was served and has been exchanged, it gives up what it
+    // holds before any item of the round is merged and starts again from
+    // that copy, in a round of its own: the peer's stream of that round
+    // begins after everything this store sent while it still served.
+    if (r.mode == Mode::merge && adrift(store, now) && (r.peer_flags & flag_seeded) &&
+        !(r.peer_flags & flag_never)) {
+        discard_copy(store, p, now);
+        s.links[slot(p)].reopen = true;
+        return;
+    }
     // A store that was never Serving and is about to merge a copy that has
     // been out of step too long must not serve the result if a current copy
     // can be had instead. It is marked before any item of the round is
@@ -266,6 +302,8 @@ void Impl::discard_copy(size_t store, Peer& p, Now now) {
     s.tainted = false;
     s.exchanged = false;
     s.merged = false;
+    s.adrift_at = never;
+    for (StoreLink& l : s.links) l.gave = false;
     s.reset_at = now.mono_ms;
     s.wait_until = now.mono_ms + spec.timing.startup_wait;
     // The peer whose copy is taken has nothing to take from this store.
@@ -296,6 +334,7 @@ void Impl::forget(size_t store, Peer& p) {
     Hosted& s = stores[store];
     StoreLink& l = s.links[slot(p)];
     if (l.synced) s.synced_at[slot(p)] = at.mono_ms;
+    parted(s, l);
     if (l.owe_state) --p.owed;
     StoreLink kept;
     kept.announced = l.announced;
@@ -327,6 +366,7 @@ bool Impl::on_round_hello(Peer& p, const Msg& m, Now now) {
     const bool force = take_force(store, p);
     l.reopen = false;
     l.late = false;
+    l.revoked = false;
     l.round = Round{};
     l.round.number = m.round;
     if (!send_store_hello(store, p, force, now)) return true;
@@ -462,6 +502,7 @@ bool Impl::merge_items(size_t store, Peer& p, const std::vector<std::string>& it
             if (!noted) stored_from(store, p);
             noted = true;
             s.merged = true;
+            s.links[slot(p)].gave = true;
             continue;
         }
         if (merged != rs::Status::no_room) {
@@ -500,8 +541,14 @@ void Impl::stored_from(size_t store, const Peer& from) {
     // once this node serves, with what the round between the two gave it. A
     // stream that has ended lacks the item, and one that is on its way may
     // be past its place: either is made provisional, and the round is run
-    // again when no more can come. A peer that serves is sent what its
-    // other peers hold by them, with one exception: the peer whose copy this
+    // again when no more can come. A peer that was told that all was sent
+    // may be acting on it already, and would serve what it holds as soon as
+    // this node says that it serves, so that round is run again at once and
+    // not when the peer's own stream has ended: the store hello of the new
+    // round is then ahead of anything this node says of its state.
+    //
+    // A peer that serves is sent what its other peers hold by them, with
+    // one exception: the peer whose copy this
     // store is taking, when the item comes from a lower node. That round
     // sends the keeper nothing, the keeper may have passed over what the
     // sender streams, and between stores that serve the lower node's copy
@@ -514,9 +561,10 @@ void Impl::stored_from(size_t store, const Peer& from) {
         if (!streams(l.round)) continue;
         const bool taken_from = l.round.mode == Mode::copy && !l.round.keeper && from.node < other.node;
         if (l.peer_state == serving && !taken_from) continue;
-        if (l.round.end_sent)
+        if (l.round.end_sent) {
+            if (!l.provisional && l.peer_state != serving) l.revoked = true;
             l.provisional = true;
-        else if (l.round.out != Out::begin)   // a stream that has not begun will carry the item
+        } else if (l.round.out != Out::begin)   // a stream that has not begun will carry the item
             l.late = true;
     }
 }
@@ -540,6 +588,7 @@ void Impl::finish(size_t store, Peer& p, Now) {
     if (r.finished || r.failed || !streams(r) || !r.end_sent || !r.end_got) return;
     r.finished = true;
     s.exchanged = true;
+    s.adrift_at = never;
     s.sweep_now = true;
     host.event(Event::exchange_end, static_cast<unsigned>(store), p.node, r.got, mode_code(r));
 }
@@ -774,15 +823,21 @@ void Impl::review(Now now) {
                     current(l.peer_state, l.peer_flags))
                     l.reopen = true;
                 // What was sent as provisional is sent again once nothing
-                // more can reach this node over another link.
-                if (l.provisional && r.finished && !awaiting_other(store, p)) l.reopen = true;
+                // more can reach this node over another link, and what was
+                // sent as all there is and no longer is, at once.
+                if (l.revoked || (l.provisional && r.finished && !awaiting_other(store, p))) l.reopen = true;
                 // A peer that has still to take this store's copy is asked
                 // to, now that the copy is whole and served. A Frozen one
                 // opens a round itself when it has thawed.
                 if (s.follow[k] == follow_due && s.state == State::serving && l.announced &&
                     l.peer_state != frozen && !taking(s))
                     l.reopen = true;
-                if (l.reopen && r.hello_sent && r.hello_got) {
+                // A round this node opens of its own accord waits until its
+                // store hello fits the link allowance, which it does as the
+                // carrier takes what is queued. Only a store hello that has
+                // to be sent now, the first of a link or the answer to the
+                // peer's, drops the link when it does not fit.
+                if (l.reopen && r.hello_sent && r.hello_got && hello_fits(store)) {
                     start_round(store, p, now);
                     again = true;
                 }
@@ -906,7 +961,8 @@ void Impl::submit(size_t store, rs::Op op, Done done, Now now) {
                 f.store = static_cast<int>(store);
                 f.charged = f.bytes.size();
                 if (!charge(s, f.charged)) {
-                    // What cannot wait in the queue is sent by a new round.
+                    // What cannot wait in the queue is sent by a new round,
+                    // opened as soon as its store hello fits.
                     l.reopen = true;
                     continue;
                 }

@@ -132,6 +132,8 @@ struct StoreLink {
     bool ended = false;             // an xend has come on this link
     bool provisional = false;       // this node's latest xend on this link was provisional, or was made so since
     bool late = false;              // an item from another link was stored while this node's stream was on its way
+    bool revoked = false;           // this node's xend of the round said all was sent, and that no longer holds
+    bool gave = false;              // an item this peer sent over this link is held by the store
     bool reopen = false;            // this node opens the next round as soon as it may
     bool force = false;             // and its next store hello asks for a copy
     bool synced = false;            // see Hosted::synced_at
@@ -156,6 +158,11 @@ struct Hosted {
     uint64_t reset_at = 0;              // mono_ms the rs::Store was made
     uint64_t thawed_at = 0;             // mono_ms the store last left Frozen
     uint64_t wait_until = never;        // mono_ms the startup wait ends, while that is still ahead
+    // The mono_ms at which a link was first lost that had brought the store
+    // items, while no round has completed since the rs::Store was made;
+    // never otherwise. From then on the store holds a part of a peer's copy
+    // that nothing keeps in step.
+    uint64_t adrift_at = never;
     // For each peer: while the link's `synced` is set, the two stores are in
     // step (the link is up, neither is Frozen and the current round has both
     // xend through); otherwise the mono_ms that last held, or the engine's
@@ -270,6 +277,15 @@ struct Impl {
     void discard_copy(size_t store, Peer&, Now);
     // Forgets the round and everything else of the store on this link.
     void forget(size_t store, Peer&);
+    // The store's link to a peer is about to be forgotten: notes the time if
+    // that leaves the store with a part of a copy and no completed round.
+    void parted(Hosted&, const StoreLink&);
+    // The store has completed no round, and the part of a peer's copy it
+    // holds has been out of step for longer than half the tombstone
+    // retention: it may hold records whose deletes the peer has forgotten.
+    bool adrift(size_t store, Now) const;
+    // Whether the store's link allowance has room for a store hello now.
+    bool hello_fits(size_t store) const;
     // These return false for a frame that is not allowed where it came.
     bool on_round_hello(Peer&, const Msg&, Now);
     bool on_store_state(Peer&, const Msg&, Now);

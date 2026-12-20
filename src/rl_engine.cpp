@@ -299,6 +299,7 @@ void Impl::lose(Peer& p, bool farewell) {
         Hosted& s = stores[static_cast<size_t>(i)];
         // From here on the two stores are no longer in step.
         if (s.links[slot(p)].synced) s.synced_at[slot(p)] = at.mono_ms;
+        parted(s, s.links[slot(p)]);
         // A copy that was being taken over this link stays a part of one.
         // The store then holds less than the peers that were to take it
         // after, so nothing is asked of them any more and their records are
@@ -624,6 +625,8 @@ bool Engine::next_frame(uint16_t peer, std::string& out, Now now) {
         out = std::move(f.bytes);
         p->sent_at = now.mono_ms;
         p->pulled_at = now.mono_ms;
+        // A round that waited for room in the link allowance may now open.
+        if (f.charged) e.review(now);
         return true;
     }
     // What is owed to the peer, and the streams, are built only now that

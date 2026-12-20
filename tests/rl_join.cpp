@@ -141,6 +141,35 @@ SimOptions short_retention() {
     return o;
 }
 
+// Node 1 creates keys, while nothing is taken from it for node 2, until one
+// is stored whose write frame finds no room in the link allowance. With
+// `large` that write is sized so that its own charge fits to the byte, and
+// its frame, which is larger, does not; otherwise every write is small. The
+// number of keys stored.
+unsigned fill_until_unsent(Sim& sim, bool large) {
+    unsigned stored = 0;
+    for (int i = 0; i < 100000; ++i) {
+        const rl::LinkUsage before = sim.engine(1).link_usage(0);
+        const uint64_t room = before.allowance - before.fixed - before.used;
+        const std::string key = "k" + std::to_string(i);
+        std::string value(1 + (i * 7) % 50, 'v');
+        const bool sized = large && room < 4000;
+        if (sized) value.assign(room - 64 - 1 - key.size(), 'B');
+        const auto op = sim.create(1, "c", key, value);
+        const rl::LinkUsage after = sim.engine(1).link_usage(0);
+        CHECK(op->done && after.fixed + after.used <= after.allowance);
+        if (op->result == rl::Result::ok) {
+            ++stored;
+            if (after.refused != before.refused) return stored;   // the client was told ok, and the frame is not queued
+        } else {
+            CHECK(op->result == rl::Result::no_room && after.refused == before.refused + 1);
+        }
+        CHECK(!sized);
+    }
+    CHECK(false);
+    return stored;
+}
+
 // One engine, node 1, on a connection to node 2 that carries only what the
 // test hands it. Time moves only when the test runs the harness.
 struct Solo {
@@ -405,6 +434,65 @@ void splits() {
         CHECK(s.read(2, "c", "from1").value == "x" && s.read(1, "c", "from2").value == "y" && same(s, 1, 2));
         CHECK(s.count(1, Event::copy_discarded) + s.count(2, Event::copy_discarded) == 0);
     }
+    {   // the horizon is counted from the moment the two were last in step, not from their start
+        for (uint64_t apart : {1000u, 9000u, 11000u}) {
+            Sim s(1, short_retention()); s.start(1); s.start(2); CHECK(s.settle());
+            s.run(15000);                           // linked and in step for longer than the horizon
+            s.cut(1, 2); s.run(apart);
+            auto a = s.create(1, "c", "from1", "x"), b = s.create(2, "c", "from2", "y");
+            CHECK(a->result == rl::Result::ok && b->result == rl::Result::ok);
+            s.heal(1, 2); CHECK(s.settle() && same(s, 1, 2) && s.read(2, "c", "from1").value == "x");
+            CHECK(s.state(1) == State::serving && s.state(2) == State::serving && s.count(1, Event::copy_discarded) == 0);
+            const bool merged = apart < 10000;      // a short cut is merged and what node 2 wrote meanwhile is kept
+            CHECK(s.count(2, Event::copy_discarded) == (merged ? 0u : 1u) && count_states(s, 2, State::joining) == (merged ? 1u : 2u));
+            CHECK(s.read(1, "c", "from2").result == (merged ? rl::Result::ok : rl::Result::missing));
+            CHECK(s.read(2, "c", "from2").result == (merged ? rl::Result::ok : rl::Result::missing));
+            CHECK(last_of(s, 1, Event::exchange_begin).b == (merged ? 1u : 2u) && last_of(s, 2, Event::exchange_begin).b == (merged ? 1u : 3u));
+        }
+    }
+    {   // a part of a peer's copy, left by a round that was cut short and then out of step for longer than the horizon, is given up for that copy
+        for (int variant = 0; variant < 4; ++variant) {
+            const bool served = (variant & 1) != 0;  // the node with the part served alone before, or never served
+            const bool lasting = (variant & 2) == 0; // the two are apart for longer than the horizon, or not
+            SimOptions o = short_retention(); o.chunk_bytes = 1024; o.stores[0].config.max_lifetime = 15;
+            Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+            for (int i = 0; i < 200; ++i) s.create(2, "c", "k" + std::to_string(i), "v" + std::to_string(i), 15);
+            CHECK(s.settle() && s.store(1).records() == 200);
+            s.kill(1); s.cut(1, 2); s.start(1);
+            if (served) {
+                for (int i = 0; i < 7; ++i) { s.run(4500); CHECK(s.touch(2, "c", 15) == rl::Result::ok); }
+                CHECK(s.state(1) == State::serving && s.count(1, Event::started_empty) == 1);
+            }
+            s.delay(1, 2, 3, 3); s.heal(1, 2); s.run(40); s.cut(1, 2);   // the round is cut short
+            const uint64_t part = s.store(1).records();
+            CHECK(part > 20 && part < 200 && s.count(1, Event::exchange_end) == 0 && s.count(1, Event::copy_discarded) == 0);
+            std::string key;                        // a record of node 2's that node 1 now holds
+            s.store(1).for_each_item([&](const rs::Item& item) {
+                if (item.kind == rs::Item::record && key.empty()) key = item.key;
+            });
+            CHECK(!key.empty() && s.remove(2, "c", key)->result == rl::Result::ok);
+            for (int i = 0; i < (lasting ? 10 : 1); ++i) {   // both keep what they hold alive; node 2 forgets the delete, or still knows of it
+                s.run(4500);
+                CHECK(s.touch(2, "c", 15) == rl::Result::ok && s.touch(1, "c", 15) == (served ? rl::Result::ok : rl::Result::unavailable));
+            }
+            CHECK((s.store(2).tombstone_count() == 0) == lasting);
+            CHECK(s.state(1) == (served ? State::serving : State::joining));
+            if (served) CHECK(s.read(1, "c", key).result == rl::Result::ok);   // merged as it stands, the record would be back on both
+            s.delay(1, 2, 1, 1); s.heal(1, 2); CHECK(s.settle());
+            CHECK(s.read(1, "c", key).result == rl::Result::missing && s.read(2, "c", key).result == rl::Result::missing);
+            CHECK(s.state(1) == State::serving && s.state(2) == State::serving && same(s, 1, 2));
+            CHECK(s.read(1, "c", "k199").value == "v199" || key == "k199");
+            CHECK(s.count(2, Event::copy_discarded) == 0 && count_states(s, 2, State::joining) == 1);   // node 2 kept its copy and served throughout
+            CHECK(s.count(1, Event::copy_discarded) == (lasting ? 1u : 0u));
+            if (lasting) CHECK(last_of(s, 1, Event::copy_discarded).peer == 2);
+            if (lasting && served) CHECK(last_of(s, 1, Event::copy_discarded).a == part);
+            CHECK(last_cause(s, 1) == (served && !lasting ? Cause::alone : Cause::merged));
+            CHECK(s.store(2).records() == s.store(1).records() && s.store(1).records() == 199);
+            bool left = false;                      // a node that served says that it no longer does while it starts again
+            for (const Sim::Seen& seen : s.seen(1)) left = left || (seen.is_state && seen.cause == Cause::stale_copy);
+            CHECK(left == (served && lasting));
+        }
+    }
     {   // a node that starts alone and empty never makes its peer discard a long-lived copy
         Sim s(1, short_retention()); s.start(1); s.start(2); s.settle(); fill(s, 2, 50);
         s.kill(1); s.cut(1, 2); s.run(15000); s.start(1); s.run(31000);    // past H; node 1 serves alone and empty
@@ -557,6 +645,26 @@ void three_nodes() {
         e.heal(1, 2);
         CHECK(e.settle() && e.state(3) == State::serving && e.count(3, Event::started_empty) == 1 && e.count(3, Event::exchange_end) == 1);
     }
+    {   // the same when the end of that round is still on its way to the node that then learns everything
+        for (uint64_t seed = 1; seed <= 3; ++seed) {
+            for (uint64_t heal_at = 300; heal_at <= 1300; heal_at += 20) {
+                SimOptions o; o.nodes = 3; Sim s(seed, o); s.start(1); s.start(2); s.start(3); CHECK(s.settle());
+                for (int i = 0; i < 50; ++i) s.create(1, "c", "k" + std::to_string(i), "v");
+                CHECK(s.settle() && s.store(3).records() == 50);
+                s.kill(2); s.kill(3); s.cut(1, 2); s.cut(1, 3);
+                s.delay(2, 3, 120, 280);            // the two ends of a round between nodes 2 and 3 arrive far apart
+                s.start(2); s.start(3); s.run(heal_at);
+                s.heal(1, 3);                       // node 2 never reaches node 1
+                for (int ms = 0; ms < 3000; ++ms) {
+                    s.run(1);                       // at no moment does node 2 serve less than node 3 could give it
+                    CHECK(s.state(2) != State::serving || s.store(2).records() == 50);
+                }
+                CHECK(s.settle() && s.state(2) == State::serving && s.state(3) == State::serving && same(s, 1, 3) && same(s, 2, 3));
+                CHECK(s.count(2, Event::started_empty) == 0 && s.count(2, Event::recovered) == 1 && recovered_records(s, 2) == 50);
+                CHECK(s.create(2, "c", "k7", "other")->result == rl::Result::exists && count_states(s, 2, State::serving) == 1);
+            }
+        }
+    }
     {   // a long split with two nodes on the side that takes: no deleted record returns, whichever of them is told first
         const uint32_t delays[4][2] = {{1, 1}, {20, 1}, {1, 20}, {5, 3}};
         for (const auto& d : delays) {
@@ -654,6 +762,27 @@ void failures() {
         CHECK(stored >= 100 && u.refused >= 1 && u.fixed + u.peak <= u.allowance && s.store(1).records() == stored);
         s.stall(1, 2, false); CHECK(s.settle() && same(s, 1, 2) && s.store(2).records() == stored);
         CHECK(s.engine(1).link_usage(0).used == 0 && s.state(1) == State::serving && s.state(2) == State::serving);
+    }
+    {   // a write that is stored while its frame finds no room is sent by a new round, on the link as it is
+        for (bool large : {true, false}) {          // a frame larger than a store hello, and one that is smaller
+            SimOptions o = short_retention();
+            o.stores[0].link_allowance = 4 * 65600 + 69632 + 2 * 5440;
+            Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+            s.run(15000);                           // in step for longer than the horizon
+            const size_t hellos = s.frames(1, 2, rl::Type::store_hello);
+            s.stall(1, 2, true);
+            const unsigned stored = fill_until_unsent(s, large);
+            CHECK(stored >= 50 && s.store(1).records() == stored && s.count(1, Event::link_down) == 0);
+            s.stall(1, 2, false); CHECK(s.settle());
+            CHECK(s.frames(1, 2, rl::Type::store_hello) == hellos + 1 && s.frames(1, 2, rl::Type::write) < stored);
+            CHECK(same(s, 1, 2) && s.store(2).records() == stored && s.engine(1).link_usage(0).used == 0);
+            for (unsigned n : {1u, 2u}) {           // the link stayed up and the new round was a merge: the two were in step until then
+                CHECK(s.state(n) == State::serving && count_states(s, n, State::joining) == 1);
+                CHECK(s.count(n, Event::link_down) == 0 && s.count(n, Event::copy_discarded) == 0);
+                CHECK(s.count(n, Event::exchange_begin) == 2 && last_of(s, n, Event::exchange_begin).a == 2);
+                CHECK(last_of(s, n, Event::exchange_begin).b == 1 && last_of(s, n, Event::exchange_end).b == 1);
+            }
+        }
     }
 }
 
@@ -868,6 +997,67 @@ void frames() {
         sent = early.drain();
         CHECK(types(sent) == std::vector<Type>({Type::xbegin, Type::xchunk, Type::xend}) && sent[0].code == 2 && sent[2].count == 1);
     }
+    {   // a write the store has no room for, with no round running: the two are put in step again by a copy
+        SimOptions o; o.stores[0].config.classes[0].bytes = 16384;
+        Solo p(o); p.link(2, 0x03); p.empty_stream(1); p.drain();
+        CHECK(p.s.state(1) == State::serving && p.engine().idle());
+        unsigned held = 0;
+        while (p.s.create(1, "c", "k" + std::to_string(held), std::string(200, 'x'))->result == rl::Result::ok) ++held;
+        p.drain();
+        CHECK(held > 10 && p.s.store(1).records() == held && p.engine().idle());
+        rl::Msg written = Solo::msg(Type::write, 0); written.items = {p.record("more", std::string(200, 'y'))};
+        p.hand(written);
+        CHECK(p.s.count(1, Event::exchange_failed) == 1 && last_of(p.s, 1, Event::exchange_failed).peer == 2);
+        CHECK(p.s.count(1, Event::link_down) == 0 && p.s.store(1).records() == held && p.s.state(1) == State::serving);
+        const std::vector<rl::Msg> sent = p.drain();
+        CHECK(types(sent) == std::vector<Type>({Type::store_hello}) && sent[0].round == 2 && sent[0].code == 2);
+        CHECK((sent[0].flags & 0x04) != 0 && !p.engine().idle());
+    }
+    {   // fresh: the time out of step is counted from the moment the two stopped being in step, and stands still while they are
+        SimOptions o = short_retention();           // the horizon is 10 seconds
+        const auto in_step = [](Solo& p, uint64_t ms) {   // linked, round 1 through, and then that long in step
+            p.link(2, 0x03); p.empty_stream(1); p.drain();
+            for (uint64_t at = 0; at < ms; at += 1000) {
+                p.s.run(1000);
+                rl::Msg ping; ping.type = Type::ping; ping.wall_ms = p.s.wall(1); p.hand(ping);
+                p.drain();
+            }
+            CHECK(p.s.state(1) == State::serving && p.s.count(1, Event::link_down) == 0);
+        };
+        const auto relinked_flags = [](Solo& p, uint64_t apart) {   // the link is lost for that long: this node's next store hello
+            p.engine().link_down(2, Cause::lost, p.now()); p.s.run(apart);
+            p.link(2, 0x03);
+            const std::vector<rl::Msg> sent = p.drain();
+            CHECK(sent.size() >= 2 && sent[1].type == Type::store_hello && sent[1].round == 1 && sent[1].code == 2);
+            return sent[1].flags;
+        };
+        Solo blip(o); in_step(blip, 15000);         // in step for longer than the horizon, apart for a second
+        CHECK(relinked_flags(blip, 1000) == 0x03);  // seeded and fresh
+        Solo under(o); in_step(under, 15000);
+        CHECK(relinked_flags(under, 10000) == 0x03);
+        Solo over(o); in_step(over, 15000);
+        CHECK(relinked_flags(over, 10001) == 0x01); // a millisecond past the horizon
+        Solo twice(o); in_step(twice, 15000);       // the time apart is not added up over the links
+        CHECK(relinked_flags(twice, 6000) == 0x03);
+        twice.empty_stream(1); twice.drain();
+        CHECK(relinked_flags(twice, 6000) == 0x03);
+        Solo part(o); in_step(part, 15000);         // but a link on which the round did not end does not put the two in step
+        CHECK(relinked_flags(part, 6000) == 0x03);
+        CHECK(relinked_flags(part, 6000) == 0x01);
+        // A new round on the link as it is: the peer opens round 2, and
+        // round 3 before round 2 has ended. In step until round 2 was
+        // opened, the store is fresh in both.
+        Solo live(o); in_step(live, 15000);
+        live.hand(live.store_hello(2, 2, 0x03));
+        std::vector<rl::Msg> sent = live.drain();
+        CHECK(types(sent) == std::vector<Type>({Type::store_hello, Type::xbegin, Type::xend}) && sent[0].flags == 0x03 && sent[1].code == 1);
+        live.hand(live.store_hello(3, 2, 0x03));
+        sent = live.drain();
+        CHECK(types(sent) == std::vector<Type>({Type::store_hello, Type::xbegin, Type::xend}) && sent[0].flags == 0x03 && sent[1].code == 1);
+        live.s.run(1000); live.empty_stream(3);     // and out of step for no longer than the round took
+        CHECK(live.s.count(1, Event::link_down) == 0 && live.s.count(1, Event::copy_discarded) == 0);
+        CHECK(relinked_flags(live, 9000) == 0x03);
+    }
     {   // a stream that makes no progress is dropped, whichever way it was going
         SimOptions o; o.timing.keepalive = 30000;
         Solo in(o); in.link(); in.drain(); in.s.run(9999);
@@ -968,15 +1158,40 @@ void frames() {
         };
         Solo p(o); first(p);
         rl::Msg chunk = Solo::msg(Type::xchunk, 1); chunk.items = {p.record("a", "1")}; p.hand(chunk);
-        CHECK(p.drain(3).empty() && p.s.state(1) == State::joining);       // more may come yet
-        rl::Msg end = Solo::msg(Type::xend, 1); end.count = 1; p.hand(end);
+        std::vector<rl::Msg> sent = p.drain(3);     // node 3 was told that it had been sent everything: the round is opened again at once
+        CHECK(types(sent) == std::vector<Type>({Type::store_hello}) && sent[0].round == 2 && sent[0].code == 1);
+        CHECK(p.s.state(1) == State::joining);
+        chunk.items = {p.record("b", "2")}; p.hand(chunk);
+        CHECK(p.drain(3).empty());                  // and once is enough
+        rl::Msg end = Solo::msg(Type::xend, 1); end.count = 2; p.hand(end);
         CHECK(p.s.state(1) == State::serving && last_cause(p.s, 1) == Cause::merged);
-        std::vector<rl::Msg> sent = p.drain(3);     // the new round is opened before node 3 is told that this node serves
-        CHECK(types(sent) == std::vector<Type>({Type::store_hello, Type::store_state}));
-        CHECK(sent[0].round == 2 && sent[0].code == 2 && sent[1].code == 2);
+        sent = p.drain(3);                          // node 3 is told that this node serves only after that store hello
+        CHECK(types(sent) == std::vector<Type>({Type::store_state}) && sent[0].code == 2);
         p.hand(p.store_hello(2), 3);
         sent = p.drain(3);
+        CHECK(types(sent) == std::vector<Type>({Type::xbegin, Type::xchunk, Type::xend}) && sent[2].count == 2 && sent[2].flags == 0);
+        CHECK(p.s.count(1, Event::link_down) == 0);
+        // Nor is node 3's own end of the first round waited for: until it is
+        // through, a word that this node serves would make node 3 serve what
+        // it holds.
+        Solo open(o);
+        open.engine().link_up(3, open.now()); open.hand(open.hello(3), 3); open.hand(open.store_hello(1), 3);
+        sent = open.drain(3);
+        CHECK(sent.size() == 4 && sent[3].type == Type::xend && sent[3].flags == 0);
+        open.hand(Solo::msg(Type::xbegin, 1, 1), 3);                        // its stream has begun and has not ended
+        open.link(2, 0x03); open.drain(2);
+        open.hand(Solo::msg(Type::xbegin, 1, 1));
+        chunk.items = {open.record("a", "1")}; open.hand(chunk);
+        end.count = 1; open.hand(end);
+        CHECK(open.s.state(1) == State::serving && open.s.count(1, Event::exchange_end) == 1);
+        sent = open.drain(3);
+        CHECK(types(sent) == std::vector<Type>({Type::store_hello, Type::store_state}) && sent[0].round == 2 && sent[1].code == 2);
+        open.hand(Solo::msg(Type::xend, 1), 3);     // what was left of the first round is passed over
+        open.hand(open.store_hello(2), 3);
+        sent = open.drain(3);
         CHECK(types(sent) == std::vector<Type>({Type::xbegin, Type::xchunk, Type::xend}) && sent[2].count == 1 && sent[2].flags == 0);
+        CHECK(open.s.count(1, Event::link_down) == 0 && open.s.count(1, Event::dropped_frame) == 0);
+        end.count = 1;
         Solo none(o); first(none);                  // a Serving peer that sends nothing leaves the first round standing
         none.hand(Solo::msg(Type::xend, 1));
         CHECK(none.s.state(1) == State::serving && types(none.drain(3)) == std::vector<Type>({Type::store_state}));
@@ -1006,12 +1221,15 @@ void frames() {
 
 }  // namespace
 
-int main() {
-    starting();
-    restarting();
-    splits();
-    three_nodes();
-    failures();
-    frames();
+// With no argument every group is run; with one, the group of that name.
+int main(int argc, char** argv) {
+    const std::string only = argc > 1 ? argv[1] : "";
+    const auto wanted = [&only](const char* name) { return only.empty() || only == name; };
+    if (wanted("starting")) starting();
+    if (wanted("restarting")) restarting();
+    if (wanted("splits")) splits();
+    if (wanted("three_nodes")) three_nodes();
+    if (wanted("failures")) failures();
+    if (wanted("frames")) frames();
     return 0;
 }
