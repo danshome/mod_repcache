@@ -50,10 +50,10 @@ rs::Config config() {
 // One worker writes only its own contexts, so its stamps are always newer than
 // what those contexts hold, and reads any worker's.
 uint64_t work(rs::Store& store, unsigned worker, const std::atomic<int64_t>& clock,
-              const std::atomic<bool>& stop) {
+              const std::atomic<bool>& stop, std::atomic<uint64_t>& values_read) {
     Generator random(worker);
     rs::Clock stamps(static_cast<uint16_t>(worker + 1));
-    uint64_t ops = 0, counter = 0, ms = 0;
+    uint64_t ops = 0, counter = 0, ms = 0, found = 0;
     while (!stop.load(std::memory_order_relaxed)) {
         const int64_t now = clock.load(std::memory_order_relaxed);
         rs::Op op;
@@ -79,7 +79,10 @@ uint64_t work(rs::Store& store, unsigned worker, const std::atomic<int64_t>& clo
                                           static_cast<unsigned>(random.below(contexts_per_worker)));
             const rs::ReadResult r = store.read(op.context, op.key, now);
             CHECK(r.status == rs::Status::ok || r.status == rs::Status::missing);
-            if (r.status == rs::Status::ok) CHECK(starts_with(r.value, prefix_of(op.context, op.key)));
+            if (r.status == rs::Status::ok) {
+                CHECK(starts_with(r.value, prefix_of(op.context, op.key)));
+                ++found;
+            }
         } else if (choice < 13) {
             op.kind = rs::Op::touch;
             CHECK(store.apply(op, now) == rs::Status::ok);
@@ -93,6 +96,7 @@ uint64_t work(rs::Store& store, unsigned worker, const std::atomic<int64_t>& clo
         }
         ++ops;
     }
+    values_read.fetch_add(found);
     return ops;
 }
 
@@ -140,18 +144,20 @@ int main() {
     rs::Store store(c);
     std::atomic<int64_t> clock{start};
     std::atomic<bool> stop{false};
-    std::atomic<uint64_t> ops{0};
+    std::atomic<uint64_t> ops{0}, values_read{0}, records_seen{0};
 
     std::vector<std::thread> threads;
     for (unsigned w = 0; w < workers; ++w)
-        threads.emplace_back([&, w] { ops.fetch_add(work(store, w, clock, stop)); });
+        threads.emplace_back([&, w] { ops.fetch_add(work(store, w, clock, stop, values_read)); });
     threads.emplace_back([&] {
         while (!stop.load(std::memory_order_relaxed)) store.sweep(clock.load(std::memory_order_relaxed));
     });
     threads.emplace_back([&] {
         while (!stop.load(std::memory_order_relaxed)) {
-            store.for_each_item([](const rs::Item& i) {
-                if (i.kind == rs::Item::record) CHECK(starts_with(i.value, prefix_of(i.context, i.key)));
+            store.for_each_item([&](const rs::Item& i) {
+                if (i.kind != rs::Item::record) return;
+                CHECK(starts_with(i.value, prefix_of(i.context, i.key)));
+                records_seen.fetch_add(1, std::memory_order_relaxed);
             });
             for (unsigned i = 0; i < c.classes.size(); ++i) {
                 const rs::ClassUsage u = store.usage(i);
@@ -175,6 +181,13 @@ int main() {
 
     CHECK(store.corrupt_count() == 0);
     check_accounting(store, c);
+    // The prefix rule was put to the test on both paths.
+    CHECK(values_read.load() > 0);
+    CHECK(records_seen.load() > 0);
+    std::printf("values_read=%llu records_seen=%llu refused=%llu\n",
+                static_cast<unsigned long long>(values_read.load()),
+                static_cast<unsigned long long>(records_seen.load()),
+                static_cast<unsigned long long>(store.usage(0).refused + store.usage(1).refused));
     std::printf("ops=%llu\n", static_cast<unsigned long long>(ops.load()));
     return 0;
 }
