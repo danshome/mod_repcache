@@ -131,6 +131,7 @@ if(BUILD_TESTING)
   endfunction()
   rl_test(msg)
   rl_test(hello)
+  rl_test(join)
   # In-engine read and touch figure; built with the tests, not run by CTest.
   add_executable(rs_bench tests/rs_bench.cpp)
   target_link_libraries(rs_bench PRIVATE rstore)

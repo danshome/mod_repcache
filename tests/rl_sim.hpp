@@ -124,6 +124,7 @@ public:
         spec.generation = generator_.next() | 1;
         n.stores.clear();
         n.states.clear();
+        n.seen.clear();
         n.leaving = false;
         n.engine = std::make_unique<rl::Engine>(std::move(spec), n.host, now_of(node));
         for (unsigned other = 1; other <= options_.nodes; ++other) {
@@ -341,8 +342,8 @@ public:
         CHECK(store < n.stores.size() && n.stores[store]);
         return *n.stores[store];
     }
-    // Everything the node's engines told their host, oldest first, restarts
-    // included.
+    // Everything the node's engine told its host since the node was last
+    // started, oldest first.
     const std::vector<Seen>& seen(unsigned node) const { return at(node).seen; }
     // Events of one kind for one store. Events of a link carry store 0.
     unsigned count(unsigned node, rl::Event event, unsigned store = 0) const {

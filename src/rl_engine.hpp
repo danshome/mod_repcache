@@ -72,6 +72,12 @@ using Done = std::function<void(Result, int32_t version)>;
 //   link_refused     a: the Cause
 //   store_refused    a: the Cause
 //   dropped_frame    a: the first byte of the frame, 0 when it was empty; b: its length
+//   exchange_begin   a: the round; b: 1 merge, 2 copy and this node keeps its own, 3 copy and it takes the peer's
+//   exchange_end     a: how many items the peer sent in the round; b: as for exchange_begin
+//   exchange_failed  a: the round in which a merge found no room on this node
+//   copy_discarded   a: how many records were given up
+//   recovered        a: how many records the store serves
+//   swept            a: 1 when every other member was linked and in step, else 0
 // An event of a link names store 0.
 struct Host {
     virtual ~Host() = default;
