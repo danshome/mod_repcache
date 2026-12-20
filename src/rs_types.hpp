@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <cstdint>
+#include <string>
 
 namespace rs {
 
@@ -22,6 +23,18 @@ inline bool operator<(const Stamp& a, const Stamp& b) {
 inline bool operator==(const Stamp& a, const Stamp& b) {
     return a.ms == b.ms && a.counter == b.counter && a.node == b.node;
 }
+
+// One unit of replication: a record, a tombstone, a context tombstone or a touch.
+struct Item {
+    enum Kind : uint8_t { record = 1, tombstone = 2, context_tombstone = 3, touch = 4 };
+    Kind kind = record;
+    std::string context, key, value;  // key empty for context_tombstone and touch; value only for record
+    int32_t version = 0;              // record only
+    int64_t expires = 0;              // record: own expiry; touch: the expiry it sets
+    Stamp incarnation;                // record only: stamp of its create
+    Stamp stamp;                      // record: value stamp; tombstones and touch: their own stamp
+    int64_t keep_until = 0;           // tombstones only
+};
 
 // Hybrid logical clock. Not thread-safe; the caller supplies wall time.
 class Clock {
