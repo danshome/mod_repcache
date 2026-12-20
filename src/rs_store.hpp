@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -53,6 +54,11 @@ struct ClassUsage {
 // record tombstone and each context tombstone, and touch_cost for the touch of
 // a context that holds no records.
 //
+// A tombstone or context tombstone whose keep_until is <= now covers nothing,
+// whether sweep has removed it yet or not: operations and merged items are
+// judged as if it were not held, and apply and merge may remove it when they
+// come across it.
+//
 // Every member may be called from any thread. Everything one context holds is
 // guarded by one of 64 locks, chosen by a hash of the context, so operations on
 // one context are serialised and operations on contexts under different locks
@@ -69,37 +75,96 @@ public:
     ReadResult read(std::string_view context, std::string_view key, int64_t now) const;
     // The verdict apply would give; changes nothing.
     Status check(const Op&, int64_t now) const;
-    // An operation's stamp must be strictly greater than every stamp held for
-    // what it affects, or the result is invalid and nothing changes: for create,
-    // update and remove the context tombstone's stamp, the key's tombstone stamp
-    // and the held record's incarnation and value stamp; for touch and
-    // remove_context every stamp held in the context. A caller that passes each
-    // merged item's stamps to Clock::observe before its next operation never
-    // sees this.
+    // Applies one operation. The result is decided in this order:
+    //
+    // 1. invalid for malformed input: an unknown kind, an empty or oversized
+    //    context or key, or for create, update and touch an expiry more than
+    //    max_lifetime after now.
+    // 2. invalid for a stale stamp. The stamp must be strictly greater than
+    //    every stamp held for what the operation affects: for create, update
+    //    and remove the context tombstone's stamp, the touch's stamp, the key's
+    //    tombstone stamp and the held record's incarnation and value stamp; for
+    //    touch and remove_context the greatest stamp the context has held since
+    //    it last held nothing, which may be stricter than what it holds now. A
+    //    caller that passes each merged item's stamps to Clock::observe before
+    //    its next operation never sees this.
+    // 3. exists, missing and conflict, from the state of the key.
+    // 4. invalid for an update of a record whose version cannot grow, then
+    //    too_large, then no_room.
+    //
+    // Nothing changes unless the result is ok. no_room is counted in the
+    // class's refused. A remove_context always fits when the context holds
+    // anything; on a context that holds nothing its tombstone is new, and when
+    // that does not fit the result is no_room and nothing is stored.
+    //
+    // A create may replace a record that has expired and not yet been swept. It
+    // then leaves the tombstone that sweep would have left for that record.
     Status apply(const Op&, int64_t now, int32_t* version = nullptr);
-    // Frees every record whose effective expiry is <= now and every tombstone
-    // whose keep_until is <= now, then drops a context's touch entry when the
-    // context has no records and the touch's own expiry is <= now. Besides a
-    // later context tombstone, nothing else drops a touch entry: it outlives the
-    // removal of the context's last record, so a record arriving later with an
-    // older stamp is still covered. While its context holds records a touch
-    // entry is free, since those records are charged; once the context is empty
-    // it is charged touch_cost to the context's class, so kept touch entries
-    // stay inside the class budget. It takes one lock at a time, so operations
-    // on other contexts go on while it runs.
+    // Frees every tombstone whose keep_until is <= now and every record whose
+    // effective expiry is <= now.
+    //
+    // An expiry that was set on purpose stays in force after the record has
+    // gone, so that a copy from before the change, arriving late, does not
+    // bring the record back:
+    // - A swept record that had been updated (its value stamp is after its
+    //   incarnation) leaves a tombstone for its key at its value stamp.
+    // - A swept record that expired by the context's touch, and an expired
+    //   touch of a context without records, leave a context tombstone at the
+    //   touch's stamp, and the touch is dropped. A record written after the
+    //   touch but created before it lives by its own expiry and would be
+    //   covered by that context tombstone. While such a record is held the
+    //   touch stays instead, and each record the touch expired leaves a
+    //   tombstone for its key at the touch's stamp.
+    // - A record that expires by the expiry it was created with leaves
+    //   nothing: every copy of it carries that expiry.
+    // These tombstones are kept until now + tombstone_seconds, or as long as a
+    // tombstone they replace if that is later. Stores that sweep at different
+    // times so hold the same tombstone with different keep_until; merge joins
+    // them by the later one. They cover what any tombstone covers, including
+    // what this store had not yet seen when it swept: a later version of the
+    // swept record, and under the context tombstone every record of the
+    // context created before the touch, even one that was written again after
+    // the touch somewhere else. The caller therefore merges what the other
+    // stores hold before it sweeps.
+    //
+    // A touch is dropped only by a context tombstone at or above its stamp.
+    // While its context holds records a touch is free, since those records are
+    // charged; once the context is empty it is charged touch_cost to the
+    // context's class, so kept touches stay inside the class budget. sweep
+    // takes one lock at a time, so operations on other contexts go on while it
+    // runs.
     void sweep(int64_t now);
     // Folds one item from another store into this one. Returns ok when the item
     // was stored or correctly dropped, invalid for an item no legal history
-    // produces (a malformed item, or a twin of a held record or touch that
-    // differs in value or expiry), and no_room when it does not fit its class.
+    // produces, and no_room when it does not fit its class.
+    //
+    // invalid, which is counted and changes nothing, is the result for:
+    // - an unknown kind, an empty or oversized context or key, an oversized
+    //   value, or a field the kind does not use that is not zero or empty;
+    // - a record whose version is below 1, or whose version, incarnation and
+    //   value stamp do not fit together: the value stamp equals the incarnation
+    //   exactly at version 1 and is after it at every later version;
+    // - a stamp or incarnation later than now + clock_tolerance;
+    // - a record or touch expiry after now + max_lifetime + clock_tolerance;
+    // - a keep_until after now + tombstone_seconds + max_lifetime + twice the
+    //   clock_tolerance;
+    // - a twin: a record with the incarnation, version and value stamp of the
+    //   held record, or a touch with the stamp of the held touch, that differs
+    //   in value or expiry. A twin is detected only against the item held at
+    //   that moment. Two twins that arrive while a greater item is held are
+    //   both dropped unseen, and of two that arrive before any other the first
+    //   is stored.
+    //
+    // no_room is the result for a record that does not fit, for a tombstone
+    // or context tombstone that does not fit after it has removed what it
+    // covers (the removal stands), and for a touch of a context without
+    // records, which must be charged, that does not fit. Each is counted.
     //
     // As long as no merge returns no_room or invalid, no sweep runs between the
     // deliveries and now is held fixed, the resulting state depends only on the
     // set of distinct items delivered, not on their order or repetition. now
-    // never decides between items: it only makes a tombstone whose keep_until
-    // is <= now have no effect at all. A tombstone first removes what it covers
-    // and is then charged, so the removal stands even when the result is
-    // no_room.
+    // never decides between items: it bounds what is accepted, and it makes a
+    // tombstone whose keep_until is <= now have no effect at all.
     //
     // A deleted record stays deleted only while its tombstone is held. The
     // caller must not deliver an item that has been in flight longer than the
@@ -147,18 +212,33 @@ private:
         int64_t expires = 0;
         bool charged = false;  // true exactly while the context holds no records
     };
-
-    // A deleted record. It stays until keep_until, beside any later record of
-    // its key, so an older copy of the record arriving later is dropped.
+    // A deleted record: it stays until keep_until, beside any later record of
+    // its key, so an older copy of the record arriving later is dropped. Or, as
+    // a context's floor, a deleted context: it covers everything in the context
+    // that is not newer.
     struct Tomb {
         Stamp stamp;
         int64_t keep_until = 0;
     };
-    // A deleted context: covers everything in the context that is not newer.
-    struct ContextTomb {
-        Stamp stamp;
-        int64_t keep_until = 0;
+    using Tombs = std::map<std::string, Tomb, std::less<>>;
+
+    // Everything held for one context. An entry exists exactly while it holds
+    // something.
+    struct Context {
+        std::optional<Tomb> floor;
+        std::optional<Touch> touch;
+        Tombs tombs;
+        Table records;
+        // The greatest stamp of anything stored here since the entry was made.
+        // It is never lowered, so it may be above everything still held.
+        Stamp newest;
+
+        bool empty() const { return !floor && !touch && tombs.empty() && records.empty(); }
+        void seen(const Stamp& stamp) {
+            if (newest < stamp) newest = stamp;
+        }
     };
+    using Contexts = std::map<std::string, Context, std::less<>>;
 
     // The outcome of an operation, decided without changing anything.
     struct Decision {
@@ -171,16 +251,16 @@ private:
         int32_t version = 0;      // version after the operation
         uint64_t touch_credit = 0;  // charge of the context's touch that storing a record releases
         int64_t covered_expiry = 0;  // remove: effective expiry of the record found
+        bool leave_tomb = false;  // create over an expired record: it leaves what sweep would
+        Stamp tomb_stamp;         // the stamp of that tombstone
+        uint64_t tomb_cost = 0;   // what that tombstone adds to the class
         const Record* found = nullptr;
     };
 
     // Everything held for the contexts that hash to one lock.
     struct Stripe {
         mutable std::shared_mutex mutex;
-        std::map<std::string, Table, std::less<>> records;
-        std::map<std::string, Touch, std::less<>> touches;
-        std::map<std::string, std::map<std::string, Tomb, std::less<>>, std::less<>> tombs;
-        std::map<std::string, ContextTomb, std::less<>> context_tombs;
+        Contexts contexts;
     };
     static constexpr size_t stripe_count = 64;
 
@@ -221,36 +301,54 @@ private:
     };
 
     unsigned class_of(std::string_view context) const;
-    Stripe& stripe_of(std::string_view context) const;
-    bool within_limits(const Op&) const;
-    // The members below that take a stripe are called with its lock held.
+    Stripe& stripe_of(std::string_view context);
+    const Stripe& stripe_of(std::string_view context) const;
+    // The members below that take a stripe or a context are called with the
+    // stripe's lock held.
     //
+    // The context tombstone, or the key's tombstone, unless its keep_until has
+    // passed: then it covers nothing and counts as not held.
+    static const Tomb* floor_in_force(const Context&, int64_t now);
+    static const Tomb* tomb_in_force(const Context&, std::string_view key, int64_t now);
+    // Removes the context tombstone, and the key's tombstone when a key is
+    // given, if their keep_until has passed.
+    void drop_passed(Context&, std::string_view context, const std::string* key, int64_t now, Ledger&);
     // The record's own expiry, or the context touch's when that touch is newer
     // than the record's value stamp.
-    int64_t effective_expires(const Stripe&, std::string_view context, const Record&) const;
-    // Replaces everything the context holds with one context tombstone. Stores
-    // nothing when the context held nothing and the tombstone does not fit.
-    void drop_context(Stripe&, const Op&, int64_t now, Ledger&);
-    // Whether the stamp is strictly greater than every stamp held for the key
-    // (the last three: for the whole context).
-    bool newer_than_key(const Stripe&, std::string_view context, std::string_view key, const Stamp&) const;
-    bool newer_than_context(const Stripe&, std::string_view context, const Stamp&) const;
+    static int64_t effective_expires(const Context&, const Record&);
+    // For a record that has expired: the stamp of the tombstone it leaves
+    // behind. That is the touch's stamp when the touch decided its expiry, and
+    // otherwise its value stamp if it was ever updated. False when it leaves
+    // nothing.
+    static bool expiry_stamp(const Context&, const Record&, Stamp& out);
+    // Puts a tombstone at this stamp on the key unless it holds one at least
+    // as high. Only for a key whose record is freed in the same ledger, which
+    // is what makes it fit.
+    void leave_tomb(Context&, std::string_view context, const std::string& key, const Stamp&, int64_t now,
+                    Ledger&);
+    // Replaces everything the context holds with one context tombstone.
+    // Returns false, having stored nothing, when the context held nothing and
+    // the tombstone does not fit.
+    bool drop_context(Stripe&, const Op&, int64_t now, Ledger&);
     // Removes the touch, the record tombstones and the records of the context
     // that a context tombstone with this stamp covers, and releases what they
     // were charged.
-    void clear_covered(Stripe&, const std::string& context, const Stamp& floor, Ledger&);
-    Status merge_item(Stripe&, const Item&, int64_t now, Ledger&);
+    void clear_covered(Context&, std::string_view context, const Stamp& floor, Ledger&);
+    // invalid unless the item is well formed and within the bounds at now.
+    Status validate_item(const Item&, int64_t now) const;
+    Status merge_item(Context&, const Item&, Ledger&);
     void apply_touch(Stripe&, const Op&, int64_t now);
     // Charges the context's touch entry when the context holds no records and
     // releases the charge when it holds some. Called after the context's
     // records change.
-    void settle_touch(Stripe&, std::string_view context, Ledger&);
+    void settle_touch(Context&, std::string_view context, Ledger&);
+    void sweep_context(Context&, const std::string& context, int64_t now, Ledger&);
     Decision decide(const Stripe&, const Op&, int64_t now) const;
-    uint64_t tag_of(const std::string& context, const std::string& key, const Record&) const;
+    uint64_t tag_of(std::string_view context, std::string_view key, const Record&) const;
 
     Config config_;
     std::map<std::string, unsigned, std::less<>> class_by_context_;
-    mutable std::array<Stripe, stripe_count> stripes_;
+    std::array<Stripe, stripe_count> stripes_;
     std::vector<ClassCounters> usage_;
     std::atomic<uint64_t> merge_refused_{0}, merge_refused_tombstones_{0}, merge_invalid_{0};
     mutable std::atomic<uint64_t> corrupt_{0};

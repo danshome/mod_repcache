@@ -57,7 +57,9 @@ rs::Op op(rs::Op::Kind kind, std::string ctx, std::string key, std::string value
     return o;
 }
 
-// A record whose incarnation is its stamp.
+// A record written at this stamp. Version 1 was created then; a later version
+// was created one millisecond earlier, since only an update leaves a version
+// above 1 and its stamp is always after the create's.
 rs::Item record_item(std::string context, std::string key, std::string value, int32_t version,
                      uint64_t stamp_ms, int64_t expires = 900) {
     rs::Item i;
@@ -67,7 +69,8 @@ rs::Item record_item(std::string context, std::string key, std::string value, in
     i.value = std::move(value);
     i.version = version;
     i.expires = expires;
-    i.incarnation = i.stamp = rs::Stamp{stamp_ms, 0, 1};
+    i.stamp = rs::Stamp{stamp_ms, 0, 1};
+    i.incarnation = rs::Stamp{version == 1 ? stamp_ms : stamp_ms - 1, 0, 1};
     return i;
 }
 
@@ -125,8 +128,8 @@ bool same_usage(const rs::Store& a, const rs::Store& b) {
     return true;
 }
 
-void copy(const rs::Store& from, rs::Store& to) {
-    for (const rs::Item& i : items(from)) CHECK(to.merge(i, 10) == ok);
+void copy(const rs::Store& from, rs::Store& to, int64_t now = 10) {
+    for (const rs::Item& i : items(from)) CHECK(to.merge(i, now) == ok);
 }
 
 void exchange(rs::Store& a, rs::Store& b) {
@@ -159,7 +162,7 @@ std::vector<std::string> every_order(const std::vector<rs::Item>& list, int64_t 
     return snapshot(*first);
 }
 
-// A delete beats a later update (design section 7, Delete row).
+// A delete beats a later update of the record it deleted.
 void delete_beats_later_update() {
     rs::Store A(cfg()), B(cfg());
     CHECK(A.apply(op(C, "s", "k", "v1", 900, 1), 10) == ok);
@@ -187,7 +190,7 @@ void equal_versions() {
     CHECK(snapshot(A2) == snapshot(B2));
 }
 
-// Review Focus 4: a merged record at the version ceiling cannot be updated.
+// A merged record at the version ceiling cannot be updated: the version would wrap.
 void version_ceiling() {
     rs::Store S(cfg());
     rs::Item top = record_item("m", "k", "x", INT32_MAX, 30);
@@ -473,6 +476,17 @@ void invalid_items() {
     bad.kind = static_cast<rs::Item::Kind>(9);
     CHECK(s.merge(bad, 10) == invalid);
     CHECK(s.merge_invalid() == 14 && snapshot(s) == before && s.merge_refused() == 0);
+    // A twin is told only from the item held. Of two that arrive first, the
+    // first is stored; under a greater record both are dropped unseen.
+    const rs::Item one = record_item("s", "k", "a", 2, 20), other = record_item("s", "k", "b", 2, 20);
+    rs::Store first(cfg()), under(cfg());
+    CHECK(first.merge(one, 10) == ok && first.merge(other, 10) == invalid);
+    CHECK(first.read("s", "k", 10).value == "a" && first.merge_invalid() == 1);
+    rs::Item top = record_item("s", "k", "top", 3, 30);
+    top.incarnation = one.incarnation;
+    CHECK(under.merge(top, 10) == ok);
+    CHECK(under.merge(one, 10) == ok && under.merge(other, 10) == ok);
+    CHECK(under.read("s", "k", 10).value == "top" && under.merge_invalid() == 0);
 }
 
 // What does not fit is refused and counted; a tombstone first frees what it covers.
@@ -507,8 +521,8 @@ void space() {
         CHECK(s.usage(0).used == rs::touch_cost(1) && s.tombstone_count() == 1);
     }
     {
-        // A kept touch is charged, released by an arriving record, charged again
-        // when the record goes, and dropped by sweep once expired.
+        // A kept touch is charged, released by an arriving record, and once it
+        // has expired its records sweep puts a context tombstone in its place.
         rs::Store s(cfg());
         CHECK(s.merge(touch_item("t", 300, 9), 10) == ok);
         CHECK(s.usage(0).used == rs::touch_cost(1));
@@ -519,6 +533,10 @@ void space() {
         s.sweep(399);
         CHECK(s.usage(0).records == 1);  // lives by the touch
         s.sweep(400);
+        CHECK(s.usage(0).used == rs::touch_cost(1) && s.usage(0).records == 0);
+        CHECK(items(s).size() == 1 && items(s)[0].kind == rs::Item::context_tombstone);
+        CHECK(items(s)[0].stamp.ms == 10 && items(s)[0].keep_until == 500);
+        s.sweep(500);
         CHECK(s.usage(0).used == 0 && items(s).empty());
     }
 }
@@ -537,6 +555,387 @@ void sweep_between_deliveries() {
     CHECK(swept.merge(touch_item("s", 900, 4), 10) == ok);
     CHECK(swept.read("s", "k", 10).status == missing);
     CHECK(items(merged).size() == 2 && items(swept).size() == 1);
+}
+
+// A record updated to a short expiry and swept stays gone: the sweep leaves a
+// tombstone at the update's stamp, so the original with its longer expiry,
+// arriving late from a store that lagged, is dropped.
+void shortened_update_stays() {
+    rs::Store s(cfg()), lagging(cfg());
+    CHECK(s.apply(op(C, "s", "k", "long", 900, 1), 10) == ok);
+    copy(s, lagging);  // version 1, expiry 900
+    const std::vector<rs::Item> original = items(lagging);
+    CHECK(s.apply(op(U, "s", "k", "short", 20, 2), 10) == ok);
+    s.sweep(19);
+    CHECK(s.read("s", "k", 19).value == "short" && s.tombstone_count() == 0);
+    s.sweep(20);
+    std::vector<rs::Item> left = items(s);
+    CHECK(left.size() == 1 && left[0].kind == rs::Item::tombstone && left[0].key == "k");
+    CHECK(left[0].stamp == (rs::Stamp{2, 0, 1}) && left[0].keep_until == 120);
+    CHECK(s.usage(0).used == rs::tombstone_cost(1, 1) && s.usage(0).records == 0);
+    CHECK(s.usage(0).tombstones == 1);
+    copy(lagging, s, 20);
+    CHECK(s.read("s", "k", 20).status == missing && s.usage(0).records == 0);
+    // The tombstone travels like any other and takes the original with it.
+    copy(s, lagging, 20);
+    CHECK(lagging.read("s", "k", 20).status == missing && snapshot(lagging) == snapshot(s));
+
+    // A store that swept later holds the same tombstone with a later
+    // keep_until; the two join by the later one.
+    rs::Store late(cfg());
+    CHECK(late.apply(op(C, "s", "k", "long", 900, 1), 10) == ok);
+    CHECK(late.apply(op(U, "s", "k", "short", 20, 2), 10) == ok);
+    late.sweep(50);
+    copy(late, s, 50);
+    copy(s, late, 50);
+    CHECK(snapshot(late) == snapshot(s) && items(s).size() == 1 && items(s)[0].keep_until == 150);
+    s.sweep(149);
+    CHECK(s.tombstone_count() == 1);
+    s.sweep(150);
+    CHECK(items(s).empty() && s.usage(0).used == 0);
+
+    // The tombstone left takes the place of the key's older one and keeps the
+    // later keep_until of the two.
+    rs::Store r(cfg());
+    CHECK(r.apply(op(C, "s", "k", "a", 900, 1), 10) == ok);
+    CHECK(r.apply(op(D, "s", "k", "", 0, 2), 10) == ok);  // kept until 905
+    CHECK(r.apply(op(C, "s", "k", "b", 900, 3), 10) == ok);
+    CHECK(r.apply(op(U, "s", "k", "c", 20, 4), 10) == ok);
+    r.sweep(20);
+    left = items(r);
+    CHECK(left.size() == 1 && left[0].stamp.ms == 4 && left[0].keep_until == 905);
+    CHECK(r.usage(0).used == rs::tombstone_cost(1, 1));
+
+    // A create that replaces the expired record before any sweep leaves the
+    // same tombstone.
+    rs::Store w(cfg());
+    CHECK(w.apply(op(C, "s", "k", "long", 900, 1), 10) == ok);
+    CHECK(w.apply(op(U, "s", "k", "short", 20, 2), 10) == ok);
+    CHECK(w.apply(op(C, "s", "k", "again", 30, 3), 25) == ok);
+    CHECK(w.read("s", "k", 25).value == "again" && w.tombstone_count() == 1);
+    CHECK(w.usage(0).used == rs::record_cost(1, 1, 5) + rs::tombstone_cost(1, 1));
+    w.sweep(30);  // "again" is version 1 and expired by its own expiry: it leaves nothing
+    left = items(w);
+    CHECK(left.size() == 1 && left[0].stamp.ms == 2 && left[0].keep_until == 125);
+    CHECK(w.merge(original[0], 30) == ok && w.read("s", "k", 30).status == missing);
+}
+
+// A context touched to a short expiry and swept stays gone: the sweep leaves a
+// context tombstone at the touch's stamp.
+void shortened_touch_stays() {
+    rs::Store s(cfg()), lagging(cfg());
+    CHECK(s.apply(op(C, "s", "k", "v", 900, 1), 10) == ok);
+    CHECK(s.apply(op(C, "s", "j", "w", 900, 2), 10) == ok);
+    copy(s, lagging);
+    const std::vector<rs::Item> original = items(lagging);
+    CHECK(s.apply(op(T, "s", "", "", 20, 3), 10) == ok);
+    s.sweep(19);
+    CHECK(s.usage(0).records == 2 && s.tombstone_count() == 0);
+    s.sweep(20);
+    std::vector<rs::Item> left = items(s);
+    CHECK(left.size() == 1 && left[0].kind == rs::Item::context_tombstone);
+    CHECK(left[0].stamp == (rs::Stamp{3, 0, 1}) && left[0].keep_until == 120);
+    CHECK(s.usage(0).used == rs::touch_cost(1) && s.usage(0).records == 0);
+    CHECK(s.usage(0).tombstones == 1);
+    copy(lagging, s, 20);
+    CHECK(s.read("s", "k", 20).status == missing && s.read("s", "j", 20).status == missing);
+    CHECK(s.usage(0).records == 0);
+    copy(s, lagging, 20);
+    CHECK(lagging.read("s", "k", 20).status == missing && snapshot(lagging) == snapshot(s));
+
+    // The expired touch of a context without records leaves it too.
+    rs::Store t(cfg());
+    CHECK(t.merge(touch_item("s", 15, 3), 10) == ok && t.usage(0).used == rs::touch_cost(1));
+    t.sweep(14);
+    CHECK(items(t).size() == 1 && items(t)[0].kind == rs::Item::touch);
+    t.sweep(15);
+    left = items(t);
+    CHECK(left.size() == 1 && left[0].kind == rs::Item::context_tombstone);
+    CHECK(left[0].stamp.ms == 3 && left[0].keep_until == 115);
+    CHECK(t.usage(0).used == rs::touch_cost(1) && t.usage(0).tombstones == 1);
+    CHECK(t.merge(record_item("s", "k", "v", 1, 2), 15) == ok && t.read("s", "k", 15).status == missing);
+
+    // A record updated after the touch lives by its own expiry, and a context
+    // tombstone at the touch's stamp would cover it, because it was created
+    // before the touch. While such a record is held the touch stays, and each
+    // record the touch expired leaves a tombstone at the touch's stamp instead.
+    rs::Store d(cfg());
+    CHECK(d.apply(op(C, "s", "k", "v", 900, 1), 10) == ok);
+    CHECK(d.apply(op(C, "s", "j", "w", 900, 2), 10) == ok);
+    CHECK(d.apply(op(T, "s", "", "", 20, 3), 10) == ok);
+    CHECK(d.apply(op(U, "s", "k", "kept", 900, 4), 10) == ok);
+    d.sweep(20);
+    CHECK(d.read("s", "k", 20).value == "kept");
+    left = items(d);
+    CHECK(left.size() == 3 && left[0].kind == rs::Item::touch);
+    CHECK(left[1].kind == rs::Item::tombstone && left[1].key == "j");
+    CHECK(left[1].stamp.ms == 3 && left[1].keep_until == 120);
+    CHECK(d.usage(0).used == rs::record_cost(1, 1, 4) + rs::tombstone_cost(1, 1));
+    for (const rs::Item& i : original) CHECK(d.merge(i, 20) == ok);
+    CHECK(d.read("s", "j", 20).status == missing && d.read("s", "k", 20).value == "kept");
+    CHECK(d.usage(0).records == 1);
+    // Once nothing is held beneath the touch, the context tombstone is left. It
+    // keeps the later keep_until of the tombstones it replaces.
+    CHECK(d.apply(op(U, "s", "k", "last", 30, 5), 20) == ok);
+    d.sweep(30);
+    left = items(d);
+    CHECK(left.size() == 2 && left[0].kind == rs::Item::context_tombstone);
+    CHECK(left[0].stamp.ms == 3 && left[0].keep_until == 130);
+    CHECK(left[1].kind == rs::Item::tombstone && left[1].key == "k");
+    CHECK(left[1].stamp.ms == 5 && left[1].keep_until == 130);
+    CHECK(d.usage(0).used == rs::touch_cost(1) + rs::tombstone_cost(1, 1));
+}
+
+// A record that expires by the expiry it was created with leaves nothing:
+// every copy of it carries the same expiry.
+void plain_expiry_leaves_nothing() {
+    rs::Store s(cfg());
+    CHECK(s.apply(op(C, "s", "k", "v", 20, 1), 10) == ok);
+    s.sweep(20);
+    CHECK(items(s).empty() && s.usage(0).used == 0 && s.tombstone_count() == 0);
+    // Nor does one created after the context's touch, which does not apply to it.
+    CHECK(s.apply(op(C, "s", "k", "v", 900, 2), 10) == ok);
+    CHECK(s.apply(op(T, "s", "", "", 900, 3), 10) == ok);
+    CHECK(s.apply(op(C, "s", "j", "w", 20, 4), 10) == ok);
+    s.sweep(20);
+    CHECK(items(s).size() == 2 && s.tombstone_count() == 0);
+    CHECK(s.read("s", "j", 20).status == missing && s.read("s", "k", 20).status == ok);
+    CHECK(s.merge(record_item("s", "j", "w", 1, 4, 20), 20) == ok);  // a late copy is expired as well
+    CHECK(s.read("s", "j", 20).status == missing);
+}
+
+// A tombstone or context tombstone still held after its keep_until covers
+// nothing, on the local path and the merge path, before any sweep removes it.
+void passed_tombstones_cover_nothing() {
+    {
+        rs::Store s(cfg());
+        CHECK(s.apply(op(C, "s", "k", "v", 20, 1), 10) == ok);
+        CHECK(s.apply(op(D, "s", "k", "", 0, 5), 10) == ok);  // kept until 110
+        CHECK(s.check(op(C, "s", "k", "late", 900, 4), 109) == invalid);
+        CHECK(s.merge(record_item("s", "k", "old", 1, 3), 109) == ok);
+        CHECK(s.read("s", "k", 109).status == missing);
+        CHECK(s.check(op(C, "s", "k", "late", 900, 4), 110) == ok);
+        CHECK(s.tombstone_count() == 1);  // check changes nothing
+        CHECK(s.apply(op(C, "s", "k", "late", 900, 4), 110) == ok);
+        CHECK(s.read("s", "k", 110).value == "late" && s.tombstone_count() == 0);
+        CHECK(s.usage(0).used == rs::record_cost(1, 1, 4));
+    }
+    {
+        rs::Store s(cfg());
+        CHECK(s.merge(tomb_item("s", "k", 5, 110), 10) == ok);
+        CHECK(s.merge(record_item("s", "k", "old", 1, 3), 110) == ok);
+        CHECK(s.read("s", "k", 110).value == "old" && s.tombstone_count() == 0);
+        CHECK(s.usage(0).used == rs::record_cost(1, 1, 3));
+    }
+    {
+        // An older tombstone is not held back by a newer one that has passed.
+        rs::Store s(cfg());
+        CHECK(s.merge(tomb_item("s", "k", 12, 100), 10) == ok);
+        CHECK(s.merge(tomb_item("s", "k", 5, 300), 100) == ok);
+        const std::vector<rs::Item> held = items(s);
+        CHECK(held.size() == 1 && held[0].stamp.ms == 5 && held[0].keep_until == 300);
+        CHECK(s.usage(0).used == rs::tombstone_cost(1, 1) && s.tombstone_count() == 1);
+    }
+    {
+        rs::Store s(cfg());
+        CHECK(s.apply(op(C, "s", "k", "v", 20, 1), 10) == ok);
+        CHECK(s.apply(op(X, "s", "", "", 0, 9), 10) == ok);  // kept until 110
+        CHECK(s.check(op(C, "s", "k", "late", 900, 8), 109) == invalid);
+        CHECK(s.apply(op(C, "s", "k", "late", 900, 8), 110) == ok);
+        CHECK(s.read("s", "k", 110).value == "late" && s.tombstone_count() == 0);
+    }
+    {
+        rs::Store s(cfg());
+        const rs::Item touch = touch_item("s", 900, 4), record = record_item("s", "k", "v", 1, 3),
+                       tomb = tomb_item("s", "j", 7, 500);
+        CHECK(s.merge(context_tomb_item("s", 9, 110), 10) == ok);
+        CHECK(s.merge(touch, 109) == ok && s.merge(record, 109) == ok && s.merge(tomb, 109) == ok);
+        CHECK(items(s).size() == 1);
+        CHECK(s.merge(touch, 110) == ok && s.merge(record, 110) == ok && s.merge(tomb, 110) == ok);
+        CHECK(items(s).size() == 3 && s.tombstone_count() == 1);
+        CHECK(s.read("s", "k", 110).status == ok && s.read("s", "k", 110).expires == 900);
+        rs::Store f(cfg());
+        CHECK(f.merge(context_tomb_item("s", 9, 100), 10) == ok);
+        CHECK(f.merge(context_tomb_item("s", 5, 300), 100) == ok);
+        const std::vector<rs::Item> held = items(f);
+        CHECK(held.size() == 1 && held[0].stamp.ms == 5 && held[0].keep_until == 300);
+        CHECK(f.usage(0).used == rs::touch_cost(1) && f.tombstone_count() == 1);
+    }
+}
+
+// Everything a client or another store supplies is bounded.
+void bounds() {
+    rs::Config c = cfg();
+    c.max_lifetime = 1000;  // beside tombstone_seconds 100 and clock_tolerance 5
+    rs::Store s(c);
+    // A local expiry may lie at most max_lifetime ahead.
+    CHECK(s.check(op(C, "l", "k", "v", 1011, 1), 10) == invalid);
+    CHECK(s.apply(op(C, "l", "k", "v", 1011, 1), 10) == invalid);
+    CHECK(s.apply(op(C, "l", "k", "v", 1010, 1), 10) == ok);
+    CHECK(s.apply(op(U, "l", "k", "w", 1011, 2), 10) == invalid);
+    CHECK(s.apply(op(T, "l", "", "", 1011, 2), 10) == invalid);
+    CHECK(s.apply(op(T, "l", "", "", 1010, 2), 10) == ok);
+    CHECK(s.apply(op(U, "l", "k", "w", 1010, 3), 10) == ok);
+    CHECK(s.read("l", "k", 10).value == "w" && s.read("l", "k", 10).expires == 1010);
+    CHECK(s.merge_invalid() == 0);
+
+    const auto before = snapshot(s);
+    uint64_t refused = 0;
+    const auto bad = [&](const rs::Item& item) {
+        CHECK(s.merge(item, 10) == invalid);
+        CHECK(s.merge_invalid() == ++refused && snapshot(s) == before);
+    };
+    // A merged expiry: the tolerance more.
+    bad(record_item("m", "k", "v", 1, 1, 1016));
+    bad(touch_item("m", 1016, 1));
+    // keep_until: now + tombstone_seconds + max_lifetime + twice the tolerance.
+    bad(tomb_item("m", "k", 1, 1121));
+    bad(context_tomb_item("m", 1, 1121));
+    // A stamp later than now plus the tolerance, in milliseconds.
+    bad(record_item("m", "k", "v", 1, 15001));
+    bad(record_item("m", "k", "v", 2, 15001));
+    bad(touch_item("m", 900, 15001));
+    bad(tomb_item("m", "k", 15001, 500));
+    bad(context_tomb_item("m", 15001, 500));
+    // A field the kind does not use.
+    const rs::Stamp some{0, 0, 1};
+    rs::Item i = record_item("m", "k", "v", 1, 1);
+    i.keep_until = 1;
+    bad(i);
+    for (const rs::Item& clean : {tomb_item("m", "k", 1, 500), context_tomb_item("m", 1, 500)}) {
+        i = clean;
+        i.value = "v";
+        bad(i);
+        i = clean;
+        i.version = 1;
+        bad(i);
+        i = clean;
+        i.expires = 1;
+        bad(i);
+        i = clean;
+        i.incarnation = some;
+        bad(i);
+    }
+    i = context_tomb_item("m", 1, 500);
+    i.key = "k";
+    bad(i);
+    const rs::Item touch = touch_item("m", 900, 1);
+    i = touch;
+    i.key = "k";
+    bad(i);
+    i = touch;
+    i.value = "v";
+    bad(i);
+    i = touch;
+    i.version = 1;
+    bad(i);
+    i = touch;
+    i.incarnation = some;
+    bad(i);
+    i = touch;
+    i.keep_until = 1;
+    bad(i);
+    // A record's version, incarnation and value stamp must fit together.
+    i = record_item("m", "k", "v", 1, 5);
+    i.incarnation = rs::Stamp{6, 0, 1};  // created after its value was written
+    bad(i);
+    i = record_item("m", "k", "v", 2, 5);
+    i.incarnation = i.stamp;  // a create never leaves a version above 1
+    bad(i);
+    i = record_item("m", "k", "v", 1, 5);
+    i.incarnation = rs::Stamp{4, 0, 1};  // an update never leaves version 1
+    bad(i);
+    // Each of them at its limit is taken.
+    CHECK(s.merge(record_item("m", "a", "v", 1, 15000, 1015), 10) == ok);
+    CHECK(s.merge(touch_item("m", 1015, 15000), 10) == ok);
+    CHECK(s.merge(tomb_item("m", "b", 15000, 1120), 10) == ok);
+    CHECK(s.merge(context_tomb_item("n", 15000, 1120), 10) == ok);
+    CHECK(s.merge_invalid() == refused && snapshot(s).size() == before.size() + 4);
+
+    // The limits saturate instead of wrapping.
+    rs::Store edge(c);
+    constexpr int64_t last = INT64_MAX, first = INT64_MIN;
+    CHECK(edge.apply(op(C, "e", "k", "v", last, 1), last) == ok);  // expired already: nothing kept
+    CHECK(edge.apply(op(T, "e", "", "", last, 2), last - 1) == ok);
+    i = record_item("e", "k", "v", 1, 1, last);
+    i.stamp.ms = i.incarnation.ms = UINT64_MAX;
+    CHECK(edge.merge(i, last) == ok);
+    CHECK(edge.merge(tomb_item("e", "j", UINT64_MAX, last), last - 1) == ok);
+    CHECK(items(edge).size() == 2 && edge.merge_invalid() == 0);
+    CHECK(edge.merge(record_item("f", "k", "v", 1, 1, first), first) == invalid);  // no stamp is that early
+    CHECK(edge.apply(op(C, "f", "k", "v", first, 1), first) == ok);  // expired already
+    CHECK(edge.merge_invalid() == 1 && items(edge).size() == 2);
+}
+
+// A key operation must be newer than the context's touch as well. A touch or
+// context delete must be newer than everything the context ever held, which the
+// store keeps as one mark per context.
+void newest_stamp_held() {
+    rs::Store s(cfg());
+    CHECK(s.merge(record_item("c", "k", "v", 1, 3), 10) == ok);
+    CHECK(s.merge(touch_item("c", 900, 40), 10) == ok);
+    const auto before = snapshot(s);
+    for (const uint64_t at : {uint64_t{39}, uint64_t{40}}) {
+        CHECK(s.check(op(C, "c", "j", "x", 900, at), 10) == invalid);
+        CHECK(s.apply(op(C, "c", "j", "x", 900, at), 10) == invalid);
+        CHECK(s.apply(op(U, "c", "k", "x", 900, at), 10) == invalid);
+        CHECK(s.apply(op(D, "c", "k", "", 0, at), 10) == invalid);
+    }
+    CHECK(snapshot(s) == before);
+    CHECK(s.apply(op(C, "c", "j", "x", 900, 41), 10) == ok);
+
+    // The mark outlives the item that set it, as long as the context holds anything.
+    rs::Store h(cfg());
+    CHECK(h.merge(record_item("c", "a", "v", 1, 3), 10) == ok);
+    CHECK(h.merge(tomb_item("c", "k", 80, 100), 10) == ok);
+    h.sweep(100);
+    CHECK(h.tombstone_count() == 0 && h.usage(0).records == 1);
+    CHECK(h.check(op(T, "c", "", "", 900, 50), 100) == invalid);
+    CHECK(h.check(op(X, "c", "", "", 0, 80), 100) == invalid);
+    CHECK(h.check(op(C, "c", "k", "x", 900, 50), 100) == ok);  // nothing is held for the key
+    CHECK(h.apply(op(X, "c", "", "", 0, 81), 100) == ok);
+    // It goes when the context holds nothing more.
+    rs::Store g(cfg());
+    CHECK(g.merge(tomb_item("c", "k", 80, 100), 10) == ok);
+    CHECK(g.check(op(X, "c", "", "", 0, 50), 10) == invalid);
+    g.sweep(100);
+    CHECK(g.apply(op(X, "c", "", "", 0, 50), 100) == ok);
+    // Local operations raise it too.
+    rs::Store l(cfg());
+    CHECK(l.apply(op(C, "c", "k", "v", 900, 10), 10) == ok);
+    CHECK(l.apply(op(D, "c", "k", "", 0, 20), 10) == ok);
+    CHECK(l.apply(op(C, "c", "j", "v", 900, 5), 10) == ok);  // another key
+    CHECK(l.apply(op(T, "c", "", "", 900, 20), 10) == invalid);
+    CHECK(l.apply(op(X, "c", "", "", 0, 20), 10) == invalid);
+    CHECK(l.apply(op(T, "c", "", "", 900, 21), 10) == ok);
+}
+
+// Malformed input and a stale stamp are reported as invalid before the state
+// of the key is looked at, so they never show as exists, missing or conflict.
+void invalid_decided_first() {
+    rs::Config c = cfg();
+    c.max_lifetime = 1000;
+    rs::Store s(c);
+    CHECK(s.apply(op(C, "c", "k", "v", 900, 10), 10) == ok);
+    CHECK(s.check(op(C, "c", "k", "x", 900, 11), 10) == rs::Status::exists);
+    CHECK(s.check(op(C, "c", "k", "x", 900, 10), 10) == invalid);   // a stale stamp
+    CHECK(s.check(op(C, "c", "k", "x", 5000, 11), 10) == invalid);  // an expiry too far ahead
+    CHECK(s.check(op(U, "c", "none", "x", 900, 11), 10) == missing);
+    CHECK(s.check(op(U, "c", "none", "x", 5000, 11), 10) == invalid);
+    CHECK(s.check(op(U, "c", std::string(1025, 'k'), "x", 900, 11), 10) == invalid);
+    CHECK(s.apply(op(T, "c", "", "", 900, 20), 10) == ok);
+    CHECK(s.check(op(U, "c", "none", "x", 900, 20), 10) == invalid);  // not newer than the touch
+    CHECK(s.check(op(D, "c", "none", "", 0, 20), 10) == invalid);
+    CHECK(s.check(op(D, "c", "none", "", 0, 21), 10) == missing);
+    rs::Op u = op(U, "c", "k", "x", 900, 21);
+    u.expected_version = 7;
+    CHECK(s.check(u, 10) == rs::Status::conflict);
+    u.stamp = rs::Stamp{20, 0, 1};
+    CHECK(s.check(u, 10) == invalid && s.apply(u, 10) == invalid);
+    u.stamp = rs::Stamp{21, 0, 1};
+    u.expires = 5000;
+    CHECK(s.check(u, 10) == invalid && s.apply(u, 10) == invalid);
+    CHECK(s.read("c", "k", 10).value == "v" && s.read("c", "k", 10).version == 1);
 }
 
 void shuffle(std::vector<rs::Item>& list, Generator& g) {
@@ -636,27 +1035,182 @@ void convergence(uint64_t seed, bool sync) {
     }
 }
 
+// The same three stores and operations, but about half of the expiries are
+// short. Time then moves once, past all the short ones: every store sweeps,
+// every store is given every store's items, and every store sweeps again. The
+// stores must agree on every read, and no value may be read whose record one
+// of them had seen expire after an update or under a touch: its expiry was set
+// on purpose, and neither a store that never heard of that nor a copy arriving
+// late may bring the value back. Returns how many such values there were.
+size_t convergence_with_expiry(uint64_t seed, bool sync) {
+    failing_seed = seed;
+    failing_sync = sync;
+    constexpr int64_t now = 10, later = 80;
+    Generator g(seed);
+    std::vector<std::unique_ptr<rs::Store>> stores;
+    for (int i = 0; i < 3; ++i) stores.push_back(std::make_unique<rs::Store>(cfg()));
+    rs::Clock clocks[3] = {rs::Clock(1), rs::Clock(2), rs::Clock(3)};
+    uint64_t wall[3] = {1000, 1000, 1000};
+    std::map<std::pair<std::string, std::string>, std::set<std::string>> written;
+    // After now and not after later, or well after later.
+    const auto expiry = [&] {
+        return static_cast<int64_t>(g.below(2) == 0 ? 11 + g.below(70) : 900 + g.below(100));
+    };
+
+    for (int n = 0; n < 300; ++n) {
+        const size_t at = g.below(3);
+        rs::Store& s = *stores[at];
+        wall[at] += g.below(4);
+        rs::Op o;
+        o.context = "c" + std::to_string(g.below(4));
+        const std::string key = "k" + std::to_string(g.below(3));
+        const uint64_t pick = g.below(100);
+        o.stamp = clocks[at].next(wall[at]);
+        if (pick < 40) {
+            o.kind = C;
+        } else if (pick < 60) {
+            o.kind = U;
+            if (g.below(2) == 0) o.expected_version = s.read(o.context, key, now).version;
+        } else if (pick < 75) {
+            o.kind = D;
+        } else if (pick < 90) {
+            o.kind = T;
+        } else {
+            o.kind = X;
+        }
+        if (o.kind == C || o.kind == U) o.value = "v" + std::to_string(n);
+        if (o.kind == C || o.kind == U || o.kind == T) o.expires = expiry();
+        if (o.kind == C || o.kind == U || o.kind == D) o.key = key;
+        const rs::Status status = s.apply(o, now);
+        CONVERGE(status == ok || status == rs::Status::exists || status == missing);
+        if (status == ok && (o.kind == C || o.kind == U)) written[{o.context, o.key}].insert(o.value);
+
+        if (sync && n % 25 == 24) {
+            const size_t from = g.below(3), to = (from + 1 + g.below(2)) % 3;
+            for (const rs::Item& i : items(*stores[from])) {
+                CONVERGE(stores[to]->merge(i, now) == ok);
+                CONVERGE(clocks[to].observe(i.stamp, wall[to], UINT64_MAX));
+                CONVERGE(clocks[to].observe(i.incarnation, wall[to], UINT64_MAX));
+            }
+        }
+    }
+
+    // What every store holds when time moves, and the values that must not be
+    // read again: those of the records a store holds expired at later, either
+    // updated (the value stamp is after the incarnation) or under a touch.
+    std::vector<rs::Item> before;
+    std::set<std::pair<std::pair<std::string, std::string>, std::string>> gone;
+    for (const auto& s : stores) {
+        const std::vector<rs::Item> held = items(*s);
+        std::map<std::string, rs::Item> touches;
+        for (const rs::Item& i : held)
+            if (i.kind == rs::Item::touch) touches[i.context] = i;
+        for (const rs::Item& i : held) {
+            before.push_back(i);
+            if (i.kind != rs::Item::record) continue;
+            const auto touch = touches.find(i.context);
+            const bool touched = touch != touches.end() && i.stamp < touch->second.stamp;
+            const int64_t expires = touched ? touch->second.expires : i.expires;
+            CONVERGE(s->read(i.context, i.key, now).expires == expires);
+            if (expires <= later && (touched || i.incarnation < i.stamp)) gone.insert({{i.context, i.key}, i.value});
+        }
+    }
+
+    const auto agree = [&] {
+        const auto held = snapshot(*stores[0]);
+        for (const auto& s : stores) {
+            CONVERGE(snapshot(*s) == held && same_usage(*s, *stores[0]));
+            CONVERGE(s->merge_refused() == 0 && s->merge_invalid() == 0);
+        }
+        for (int c = 0; c < 4; ++c) {
+            for (int k = 0; k < 3; ++k) {
+                const std::string context = "c" + std::to_string(c), key = "k" + std::to_string(k);
+                const rs::ReadResult first = stores[0]->read(context, key, later);
+                CONVERGE(first.status == ok || first.status == missing);
+                for (const auto& s : stores) {
+                    const rs::ReadResult r = s->read(context, key, later);
+                    CONVERGE(r.status == first.status && r.value == first.value);
+                    CONVERGE(r.version == first.version && r.expires == first.expires);
+                }
+                if (first.status != ok) continue;
+                CONVERGE(gone.count({{context, key}, first.value}) == 0);
+                const auto values = written.find({context, key});
+                CONVERGE(values != written.end() && values->second.count(first.value) == 1);
+            }
+        }
+    };
+
+    for (const auto& s : stores) s->sweep(later);
+    std::vector<rs::Item> all;
+    for (const auto& s : stores)
+        for (rs::Item& i : items(*s)) all.push_back(std::move(i));
+    for (const auto& s : stores) {
+        shuffle(all, g);
+        for (const rs::Item& i : all) CONVERGE(s->merge(i, later) == ok);
+    }
+    for (const auto& s : stores) s->sweep(later);
+    agree();
+    // Every item as it was before time moved now arrives again, late.
+    for (const auto& s : stores) {
+        shuffle(before, g);
+        for (const rs::Item& i : before) CONVERGE(s->merge(i, later) == ok);
+    }
+    agree();
+    for (const auto& s : stores) s->sweep(later);
+    agree();
+    return gone.size();
+}
+
 }  // namespace
 
-int main() {
-    delete_beats_later_update();
-    equal_versions();
-    version_ceiling();
-    touch_before_record();
-    incarnations_around_context_tombstone();
-    versions_of_one_incarnation();
-    touch_below_context_tombstone();
-    tombstones_around_context_tombstone();
-    deleted_record_stays_deleted();
-    stale_stamps();
-    strict_comparisons();
-    expired_items();
-    invalid_items();
-    space();
-    sweep_between_deliveries();
+// Runs every test, or only the one named by the first argument.
+int main(int argc, char** argv) {
+    const std::string only = argc > 1 ? argv[1] : "";
+    const std::pair<const char*, void (*)()> directed[] = {
+        {"delete_beats_later_update", delete_beats_later_update},
+        {"equal_versions", equal_versions},
+        {"version_ceiling", version_ceiling},
+        {"touch_before_record", touch_before_record},
+        {"incarnations_around_context_tombstone", incarnations_around_context_tombstone},
+        {"versions_of_one_incarnation", versions_of_one_incarnation},
+        {"touch_below_context_tombstone", touch_below_context_tombstone},
+        {"tombstones_around_context_tombstone", tombstones_around_context_tombstone},
+        {"deleted_record_stays_deleted", deleted_record_stays_deleted},
+        {"stale_stamps", stale_stamps},
+        {"strict_comparisons", strict_comparisons},
+        {"expired_items", expired_items},
+        {"invalid_items", invalid_items},
+        {"space", space},
+        {"sweep_between_deliveries", sweep_between_deliveries},
+        {"shortened_update_stays", shortened_update_stays},
+        {"shortened_touch_stays", shortened_touch_stays},
+        {"plain_expiry_leaves_nothing", plain_expiry_leaves_nothing},
+        {"passed_tombstones_cover_nothing", passed_tombstones_cover_nothing},
+        {"bounds", bounds},
+        {"newest_stamp_held", newest_stamp_held},
+        {"invalid_decided_first", invalid_decided_first},
+    };
+    for (const auto& test : directed)
+        if (only.empty() || only == test.first) test.second();
+    const bool plain = only.empty() || only == "convergence";
+    const bool expiring = only.empty() || only == "convergence_with_expiry";
+    size_t gone = 0, seeds_with_gone = 0;
     for (uint64_t seed = 1; seed <= 200; ++seed) {
-        convergence(seed, false);
-        convergence(seed, true);
+        if (plain) {
+            convergence(seed, false);
+            convergence(seed, true);
+        }
+        if (expiring) {
+            const size_t alone = convergence_with_expiry(seed, false);
+            const size_t exchanging = convergence_with_expiry(seed, true);
+            gone += alone + exchanging;
+            if (alone != 0 && exchanging != 0) ++seeds_with_gone;
+        }
+    }
+    if (expiring) {
+        // The rule about values that must not return was put to the test.
+        CHECK(seeds_with_gone >= 150);
+        std::printf("values that had to stay gone: %zu\n", gone);
     }
     return 0;
 }

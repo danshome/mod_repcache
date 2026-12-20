@@ -86,10 +86,21 @@ void retention() {
         rs::Op t = op(rs::Op::touch, "n", "", "", 500, 2);
         s.apply(t, 10);
         s.apply(op(D, "n", "u", "", 0, 3), 10);
-        s.sweep(504);
+        s.sweep(499);
         CHECK(s.tombstone_count() == 1);
+        // At 500 the touch expires with no records left in its context, and
+        // sweep leaves a context tombstone at the touch's stamp, kept until 600.
+        // It is older than the record's tombstone and does not replace it.
+        s.sweep(500);
+        CHECK(s.tombstone_count() == 2);
+        s.sweep(504);
+        CHECK(s.tombstone_count() == 2);
         s.sweep(505);
-        CHECK(s.tombstone_count() == 0);
+        CHECK(s.tombstone_count() == 1);
+        s.sweep(599);
+        CHECK(s.tombstone_count() == 1);
+        s.sweep(600);
+        CHECK(s.tombstone_count() == 0 && s.usage(0).used == 0);
     }
 }
 
@@ -152,8 +163,8 @@ void context_tombstone_empty_context() {
     CHECK(s.apply(op(X, std::string(256, 'x'), "", "", 0, 7), 10) == rs::Status::invalid);
 }
 
-// The floor is the only tombstone cost that can be refused; the operation is
-// still ok and stores nothing.
+// The context tombstone of a context that holds nothing is the only tombstone
+// that may not fit. The delete is then refused and counted, never lost unseen.
 void floor_refused() {
     rs::Config c = cfg();
     c.classes = {{"a", rs::record_cost(1, 1, 1), 1024}};
@@ -161,16 +172,20 @@ void floor_refused() {
     rs::Store s(c);
     CHECK(s.apply(op(C, "t", "k", "v", 500, 1), 10) == rs::Status::ok);  // class is full
     CHECK(s.usage(0).used == s.usage(0).limit);
-    CHECK(s.apply(op(X, "u", "", "", 0, 2), 10) == rs::Status::ok);       // empty context, no room
+    CHECK(s.check(op(X, "u", "", "", 0, 2), 10) == rs::Status::no_room);
+    CHECK(s.usage(0).refused == 0);  // check counts nothing
+    CHECK(s.apply(op(X, "u", "", "", 0, 2), 10) == rs::Status::no_room);  // empty context, no room
     CHECK(s.tombstone_count() == 0 && s.usage(0).used == s.usage(0).limit);
-    CHECK(s.usage(0).refused == 0);  // not a refused write
+    CHECK(s.usage(0).refused == 1);
     CHECK(s.apply(op(C, "u", "k", "v", 500, 1), 10) == rs::Status::no_room);  // nothing covers it
+    CHECK(s.usage(0).refused == 2);
     // A delete of the full context still succeeds and leaves its tombstone.
     CHECK(s.apply(op(X, "t", "", "", 0, 3), 10) == rs::Status::ok && s.tombstone_count() == 1);
     CHECK(s.usage(0).used <= s.usage(0).limit && s.usage(0).records == 0);
 }
 
-// Review Focus 5: a class filled to its last byte, then a delete.
+// A class filled to its last byte still takes a delete: the tombstone uses the
+// reserve its record made.
 void full_class_delete() {
     rs::Store f(cfg());
     int n = 0;

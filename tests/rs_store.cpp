@@ -65,6 +65,15 @@ void validation() {
     bad = cfg();
     bad.tombstone_seconds = -1;
     CHECK(rs::Store::validate(bad) == rs::Status::invalid);
+    bad = cfg();
+    bad.max_lifetime = 0;
+    CHECK(rs::Store::validate(bad) == rs::Status::invalid);
+    bad = cfg();
+    bad.clock_tolerance = -1;
+    CHECK(rs::Store::validate(bad) == rs::Status::invalid);
+    bad = cfg();
+    bad.clock_tolerance = 0;
+    CHECK(rs::Store::validate(bad) == rs::Status::ok);
     // Limits must stay inside the widths the encoder uses.
     bad = cfg();
     bad.max_context = 0;
