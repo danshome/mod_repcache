@@ -118,8 +118,14 @@ struct ClassUsage {
 // reserves the bytes it adds before it stores anything and gives back what it
 // does not use, and what it frees and adds reaches the counters as one change,
 // so a class never reads over its limit.
+struct StoreTestAccess;
+
 class Store {
 public:
+    // Lets tests damage stored bytes to exercise the integrity checks; the
+    // library never defines it.
+    friend struct StoreTestAccess;
+
     // invalid when the configuration breaks any rule the store depends on.
     static Status validate(const Config&);
     explicit Store(Config);  // the caller validates first

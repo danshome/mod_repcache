@@ -18,12 +18,24 @@
 #include "rs_check.hpp"
 #include "rs_types.hpp"
 
-// Only the store's own header is read with its private members open.
-#define private public
 #include "rs_store.hpp"
-#undef private
-
 #include "rs_wire.hpp"
+
+namespace rs {
+
+// The store's declared test hook: reaches the stored record of a key.
+struct StoreTestAccess {
+    static auto& held(Store& s, const std::string& ctx, const std::string& key) {
+        auto& contexts = s.stripe_of(ctx).contexts;
+        const auto entry = contexts.find(ctx);
+        CHECK(entry != contexts.end());
+        const auto record = entry->second.records.find(key);
+        CHECK(record != entry->second.records.end());
+        return record->second;
+    }
+};
+
+}  // namespace rs
 
 namespace {
 
@@ -51,12 +63,7 @@ rs::Op create(std::string ctx, std::string key, std::string value, uint64_t stam
 
 // The stored record, to be altered behind the store's back.
 auto& held(rs::Store& s, const std::string& ctx, const std::string& key) {
-    auto& contexts = s.stripe_of(ctx).contexts;
-    const auto entry = contexts.find(ctx);
-    CHECK(entry != contexts.end());
-    const auto record = entry->second.records.find(key);
-    CHECK(record != entry->second.records.end());
-    return record->second;
+    return rs::StoreTestAccess::held(s, ctx, key);
 }
 
 std::vector<rs::Item> exported(const rs::Store& s) {
@@ -98,26 +105,26 @@ void deliver(const std::string& wire, const rs::Config& c, rs::Store& to) {
 void not_read_and_not_exported() {
     const auto c = cfg();
     rs::Store a(c), b(c);
-    CHECK(a.apply(create("ctx", "session", "user=alice", 1000), now) == rs::Status::ok);
+    CHECK(a.apply(create("ctx", "k1", "value-a", 1000), now) == rs::Status::ok);
     CHECK(a.apply(create("ctx", "other", "plain", 1001), now) == rs::Status::ok);
-    CHECK(a.read("ctx", "session", now).status == rs::Status::ok);
-    CHECK(exports_record(a, "ctx", "session"));
+    CHECK(a.read("ctx", "k1", now).status == rs::Status::ok);
+    CHECK(exports_record(a, "ctx", "k1"));
     CHECK(a.corrupt_count() == 0);
 
-    held(a, "ctx", "session").value = "user=admin";
+    held(a, "ctx", "k1").value = "value-b";
 
-    const auto read = a.read("ctx", "session", now);
+    const auto read = a.read("ctx", "k1", now);
     CHECK(read.status == rs::Status::corrupt);
     CHECK(read.value.empty());
     CHECK(a.corrupt_count() == 1);
 
-    CHECK(!exports_record(a, "ctx", "session"));
+    CHECK(!exports_record(a, "ctx", "k1"));
     CHECK(a.corrupt_count() == 2);  // the export found it too
     CHECK(exports_record(a, "ctx", "other"));
-    for (const auto& item : exported(a)) CHECK(item.value != "user=admin");
+    for (const auto& item : exported(a)) CHECK(item.value != "value-b");
 
     deliver(wire_of(a, c), c, b);
-    CHECK(b.read("ctx", "session", now).status == rs::Status::missing);
+    CHECK(b.read("ctx", "k1", now).status == rs::Status::missing);
     const auto other = b.read("ctx", "other", now);
     CHECK(other.status == rs::Status::ok && other.value == "plain");
     CHECK(b.corrupt_count() == 0);
@@ -153,21 +160,21 @@ void every_field() {
 void repaired_by_a_sound_copy() {
     const auto c = cfg();
     rs::Store a(c), b(c);
-    CHECK(a.apply(create("ctx", "session", "user=alice", 1000), now) == rs::Status::ok);
+    CHECK(a.apply(create("ctx", "k1", "value-a", 1000), now) == rs::Status::ok);
     deliver(wire_of(a, c), c, b);
-    CHECK(b.read("ctx", "session", now).value == "user=alice");
+    CHECK(b.read("ctx", "k1", now).value == "value-a");
     const auto sound = wire_of(a, c);
     const auto used = a.usage(0).used;
 
-    held(a, "ctx", "session").value = "user=admin";
-    CHECK(a.read("ctx", "session", now).status == rs::Status::corrupt);
+    held(a, "ctx", "k1").value = "value-b";
+    CHECK(a.read("ctx", "k1", now).status == rs::Status::corrupt);
     const auto found = a.corrupt_count();
 
     deliver(wire_of(b, c), c, a);  // merge returned ok, not invalid
     CHECK(a.merge_invalid() == 0);
     CHECK(a.corrupt_count() == found + 1);
-    const auto read = a.read("ctx", "session", now);
-    CHECK(read.status == rs::Status::ok && read.value == "user=alice" && read.version == 1);
+    const auto read = a.read("ctx", "k1", now);
+    CHECK(read.status == rs::Status::ok && read.value == "value-a" && read.version == 1);
     CHECK(wire_of(a, c) == sound);
     CHECK(wire_of(a, c) == wire_of(b, c));
     CHECK(a.usage(0).used == used);
@@ -175,9 +182,9 @@ void repaired_by_a_sound_copy() {
     CHECK(a.corrupt_count() == found + 1);  // sound again: nothing more is found
 
     // The same holds when the damage is in the expiry.
-    held(a, "ctx", "session").expires = 20;
+    held(a, "ctx", "k1").expires = 20;
     deliver(wire_of(b, c), c, a);
-    CHECK(a.read("ctx", "session", now).expires == 900);
+    CHECK(a.read("ctx", "k1", now).expires == 900);
     CHECK(wire_of(a, c) == sound);
 }
 
@@ -186,12 +193,12 @@ void repaired_by_a_sound_copy() {
 void damage_does_not_replace_a_sound_copy() {
     const auto c = cfg();
     rs::Store a(c), b(c);
-    CHECK(a.apply(create("ctx", "session", "user=alice", 1000), now) == rs::Status::ok);
+    CHECK(a.apply(create("ctx", "k1", "value-a", 1000), now) == rs::Status::ok);
     deliver(wire_of(a, c), c, b);
-    held(a, "ctx", "session").value = "user=admin";
+    held(a, "ctx", "k1").value = "value-b";
     deliver(wire_of(a, c), c, b);
-    const auto read = b.read("ctx", "session", now);
-    CHECK(read.status == rs::Status::ok && read.value == "user=alice");
+    const auto read = b.read("ctx", "k1", now);
+    CHECK(read.status == rs::Status::ok && read.value == "value-a");
     CHECK(b.merge_invalid() == 0);
 }
 
@@ -199,14 +206,14 @@ void damage_does_not_replace_a_sound_copy() {
 void a_twin_of_a_sound_record_is_still_refused() {
     const auto c = cfg();
     rs::Store a(c);
-    CHECK(a.apply(create("ctx", "session", "user=alice", 1000), now) == rs::Status::ok);
+    CHECK(a.apply(create("ctx", "k1", "value-a", 1000), now) == rs::Status::ok);
     auto items = exported(a);
     CHECK(items.size() == 1);
-    items[0].value = "user=admin";
+    items[0].value = "value-b";
     CHECK(a.merge(items[0], now) == rs::Status::invalid);
     CHECK(a.merge_invalid() == 1);
     CHECK(a.corrupt_count() == 0);
-    CHECK(a.read("ctx", "session", now).value == "user=alice");
+    CHECK(a.read("ctx", "k1", now).value == "value-a");
 }
 
 // A later version replaces a damaged record as it replaces any other.
