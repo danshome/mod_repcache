@@ -104,7 +104,8 @@ void basics() {
     CHECK(s.apply(op(R, "s1", "nope", "", 0, 5), 10) == rs::Status::missing);
     CHECK(s.apply(op(R, "s1", "k", "", 0, 6), 10) == rs::Status::ok);
     CHECK(s.read("s1", "k", 10).status == rs::Status::missing);
-    CHECK(s.usage(0).used == 0 && s.usage(0).records == 0);
+    // Only the reserve stays charged, as the tombstone.
+    CHECK(s.usage(0).used == rs::tombstone_overhead + 3 && s.usage(0).records == 0);
     CHECK(s.apply(op(R, "s1", "k", "", 0, 7), 10) == rs::Status::missing);
     CHECK(s.corrupt_count() == 0);
 }

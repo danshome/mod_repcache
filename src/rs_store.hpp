@@ -45,7 +45,8 @@ public:
     // The verdict apply would give; changes nothing.
     Status check(const Op&, int64_t now) const;
     Status apply(const Op&, int64_t now, int32_t* version = nullptr);
-    // Frees every record whose effective expiry is <= now, then drops a context's
+    // Frees every record whose effective expiry is <= now and every tombstone
+    // whose keep_until is <= now, then drops a context's
     // touch entry only when the context has no records and the touch's own
     // expiry is <= now. Nothing else drops a touch entry: it outlives
     // remove_context and the removal of the context's last record, so a record
@@ -55,6 +56,8 @@ public:
     // kept touch entries stay inside the class budget.
     void sweep(int64_t now);
     ClassUsage usage(unsigned class_index) const;
+    // Record tombstones plus context tombstones held now.
+    uint64_t tombstone_count() const;
     uint64_t corrupt_count() const;
 
 private:
@@ -73,6 +76,21 @@ private:
         bool charged = false;  // true exactly while the context holds no records
     };
 
+    // A deleted record. Its space is the reserve the record made at create; it
+    // stays until keep_until, so an older create arriving later is refused.
+    struct Tomb {
+        Stamp stamp;
+        int64_t keep_until = 0;
+    };
+    // A deleted context: covers every record of the context with an older stamp.
+    // charge is the reserves of the records and tombstones it replaced, or one
+    // tombstone's cost when there were none.
+    struct ContextTomb {
+        Stamp stamp;
+        int64_t keep_until = 0;
+        uint64_t charge = 0;
+    };
+
     // The outcome of an operation, decided without changing anything.
     struct Decision {
         Status status = Status::invalid;
@@ -82,6 +100,7 @@ private:
         uint64_t old_cost = 0;    // cost of the record found, when one exists
         uint64_t new_cost = 0;    // cost of the record to store
         int32_t version = 0;      // version after the operation
+        int64_t covered_expiry = 0;  // remove: effective expiry of the record found
         const Record* found = nullptr;
     };
 
@@ -90,7 +109,12 @@ private:
     // The record's own expiry, or the context touch's when that touch is newer
     // than the record's value stamp. The caller holds the lock.
     int64_t effective_expires(std::string_view context, const Record&) const;
-    void drop_context(const std::string& context);
+    // Replaces the context's records and record tombstones with one context
+    // tombstone. Stores nothing when the context held neither and the floor does
+    // not fit; the caller holds the lock.
+    void drop_context(const Op&, int64_t now);
+    // The stamp of the newest tombstone covering the record, or nullptr.
+    const Stamp* covering_stamp(std::string_view context, std::string_view key) const;
     void apply_touch(const Op&, int64_t now);
     // Charges the context's touch entry when the context holds no records and
     // releases the charge when it holds some. Called after the context's
@@ -104,6 +128,8 @@ private:
     mutable std::shared_mutex mutex_;
     std::map<std::string, Table, std::less<>> records_;
     std::map<std::string, Touch, std::less<>> touches_;
+    std::map<std::string, std::map<std::string, Tomb, std::less<>>, std::less<>> tombs_;
+    std::map<std::string, ContextTomb, std::less<>> context_tombs_;
     std::vector<ClassUsage> usage_;
     mutable std::atomic<uint64_t> corrupt_{0};
 };
