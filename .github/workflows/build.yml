@@ -70,6 +70,19 @@ jobs:
           cmake -S . -B build/sanitize -DBUILD_HTTPD=ON -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra"
           cmake --build build/sanitize --parallel
           ctest --test-dir build/sanitize --output-on-failure
+  thread-sanitizer:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - name: Check the store for data races
+        run: |
+          cmake -S . -B build/tsan -DBUILD_HTTPD=OFF -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread -g"
+          cmake --build build/tsan --parallel
+          ctest --test-dir build/tsan -R "rs_" --output-on-failure
   windows:
     outputs:
       manifest: ${{ steps.receipt.outputs.manifest }}

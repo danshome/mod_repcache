@@ -14,18 +14,22 @@
 namespace rs {
 
 Status Store::merge(const Item& item, int64_t now) {
-    std::unique_lock lock(mutex_);
-    const Status status = merge_item(item, now);
-    if (status == Status::invalid) ++merge_invalid_;
+    Stripe& s = stripe_of(item.context);
+    std::unique_lock lock(s.mutex);
+    ClassCounters& u = usage_[class_of(item.context)];
+    Ledger ledger(u);  // committed before the lock is released
+    const Status status = merge_item(s, item, now, ledger);
+    if (status == Status::invalid) merge_invalid_.fetch_add(1, std::memory_order_relaxed);
     if (status == Status::no_room) {
-        ++merge_refused_;
-        ++usage_[class_of(item.context)].refused;
-        if (item.kind == Item::tombstone || item.kind == Item::context_tombstone) ++merge_refused_tombstones_;
+        merge_refused_.fetch_add(1, std::memory_order_relaxed);
+        u.refused.fetch_add(1, std::memory_order_relaxed);
+        if (item.kind == Item::tombstone || item.kind == Item::context_tombstone)
+            merge_refused_tombstones_.fetch_add(1, std::memory_order_relaxed);
     }
     return status;
 }
 
-Status Store::merge_item(const Item& item, int64_t now) {
+Status Store::merge_item(Stripe& s, const Item& item, int64_t now, Ledger& ledger) {
     const std::string& context = item.context;
     const bool keyed = item.kind == Item::record || item.kind == Item::tombstone;
     if (!keyed && item.kind != Item::context_tombstone && item.kind != Item::touch) return Status::invalid;
@@ -39,9 +43,8 @@ Status Store::merge_item(const Item& item, int64_t now) {
     } else if (!item.value.empty()) {
         return Status::invalid;
     }
-    ClassUsage& u = usage_[cls];
-    const auto floor = context_tombs_.find(context);
-    const bool has_floor = floor != context_tombs_.end();
+    const auto floor = s.context_tombs.find(context);
+    const bool has_floor = floor != s.context_tombs.end();
 
     if (item.kind == Item::context_tombstone) {
         if (item.keep_until <= now) return Status::ok;  // passed: no effect at all
@@ -52,21 +55,21 @@ Status Store::merge_item(const Item& item, int64_t now) {
                 return Status::ok;
             }
         }
-        clear_covered(context, item.stamp);
+        clear_covered(s, context, item.stamp, ledger);
         if (has_floor) {
             floor->second = ContextTomb{item.stamp, item.keep_until};
             return Status::ok;
         }
-        if (!charge(u, touch_cost(context.size()))) return Status::no_room;
-        ++u.tombstones;
-        context_tombs_.emplace(context, ContextTomb{item.stamp, item.keep_until});
+        if (!ledger.charge(touch_cost(context.size()))) return Status::no_room;
+        ++ledger.tombstones;
+        s.context_tombs.emplace(context, ContextTomb{item.stamp, item.keep_until});
         return Status::ok;
     }
 
     if (item.kind == Item::touch) {
         if (has_floor && !(floor->second.stamp < item.stamp)) return Status::ok;
-        const auto held = touches_.find(context);
-        if (held != touches_.end()) {
+        const auto held = s.touches.find(context);
+        if (held != s.touches.end()) {
             if (item.stamp < held->second.stamp) return Status::ok;
             if (item.stamp == held->second.stamp)
                 return item.expires == held->second.expires ? Status::ok : Status::invalid;
@@ -74,19 +77,19 @@ Status Store::merge_item(const Item& item, int64_t now) {
             held->second.expires = item.expires;
             return Status::ok;
         }
-        const bool empty = records_.find(context) == records_.end();
-        if (empty && !charge(u, touch_cost(context.size()))) return Status::no_room;
-        touches_.emplace(context, Touch{item.stamp, item.expires, empty});
+        const bool empty = s.records.find(context) == s.records.end();
+        if (empty && !ledger.charge(touch_cost(context.size()))) return Status::no_room;
+        s.touches.emplace(context, Touch{item.stamp, item.expires, empty});
         return Status::ok;
     }
 
-    const auto table = records_.find(context);
+    const auto table = s.records.find(context);
     const auto record =
-        table == records_.end() ? Table::iterator{} : table->second.find(item.key);
-    const bool has_record = table != records_.end() && record != table->second.end();
+        table == s.records.end() ? Table::iterator{} : table->second.find(item.key);
+    const bool has_record = table != s.records.end() && record != table->second.end();
     Tomb* tomb = nullptr;
-    const auto tombs = tombs_.find(context);
-    if (tombs != tombs_.end()) {
+    const auto tombs = s.tombs.find(context);
+    if (tombs != s.tombs.end()) {
         const auto it = tombs->second.find(item.key);
         if (it != tombs->second.end()) tomb = &it->second;
     }
@@ -102,19 +105,19 @@ Status Store::merge_item(const Item& item, int64_t now) {
             }
         }
         if (has_record && !(item.stamp < record->second.incarnation)) {
-            u.used -= record_cost(context.size(), item.key.size(), record->second.value.size());
-            --u.records;
+            ledger.release(record_cost(context.size(), item.key.size(), record->second.value.size()));
+            --ledger.records;
             table->second.erase(record);
-            if (table->second.empty()) records_.erase(table);
-            settle_touch(context);
+            if (table->second.empty()) s.records.erase(table);
+            settle_touch(s, context, ledger);
         }
         if (tomb != nullptr) {
             *tomb = Tomb{item.stamp, item.keep_until};
             return Status::ok;
         }
-        if (!charge(u, tombstone_cost(context.size(), item.key.size()))) return Status::no_room;
-        ++u.tombstones;
-        tombs_[context].emplace(item.key, Tomb{item.stamp, item.keep_until});
+        if (!ledger.charge(tombstone_cost(context.size(), item.key.size()))) return Status::no_room;
+        ++ledger.tombstones;
+        s.tombs[context].emplace(item.key, Tomb{item.stamp, item.keep_until});
         return Status::ok;
     }
 
@@ -131,12 +134,13 @@ Status Store::merge_item(const Item& item, int64_t now) {
         if (!(holding < arriving))  // the same record: anything else in it must agree
             return item.value == held.value && item.expires == held.expires ? Status::ok : Status::invalid;
         released = record_cost(context.size(), item.key.size(), held.value.size());
-    } else if (table == records_.end()) {
+    } else if (table == s.records.end()) {
         // The first record of a context releases the charge of the context's touch.
-        const auto touch = touches_.find(context);
-        if (touch != touches_.end() && touch->second.charged) released = touch_cost(context.size());
+        const auto touch = s.touches.find(context);
+        if (touch != s.touches.end() && touch->second.charged) released = touch_cost(context.size());
     }
-    if (cost > u.limit - (u.used - released)) return Status::no_room;
+    // Take what the record adds beyond what storing it frees before anything changes.
+    if (cost > released && !ledger.reserve(cost - released)) return Status::no_room;
 
     Record r;
     r.value = item.value;
@@ -146,75 +150,71 @@ Status Store::merge_item(const Item& item, int64_t now) {
     r.stamp = item.stamp;
     r.tag = tag_of(context, item.key, r);
     if (has_record) {
-        u.used = u.used - released + cost;
+        ledger.release(released);
+        ledger.add(cost);
         record->second = std::move(r);
     } else {
-        u.used += cost;  // the touch's charge is released by settle_touch
-        ++u.records;
-        records_[context].emplace(item.key, std::move(r));
-        settle_touch(context);
+        ledger.add(cost);  // the touch's charge is released by settle_touch
+        ++ledger.records;
+        s.records[context].emplace(item.key, std::move(r));
+        settle_touch(s, context, ledger);
     }
     return Status::ok;
 }
 
 void Store::for_each_item(const std::function<void(const Item&)>& fn) const {
-    std::shared_lock lock(mutex_);
-    for (const auto& entry : context_tombs_) {
-        Item item;
-        item.kind = Item::context_tombstone;
-        item.context = entry.first;
-        item.stamp = entry.second.stamp;
-        item.keep_until = entry.second.keep_until;
-        fn(item);
-    }
-    for (const auto& entry : touches_) {
-        Item item;
-        item.kind = Item::touch;
-        item.context = entry.first;
-        item.stamp = entry.second.stamp;
-        item.expires = entry.second.expires;
-        fn(item);
-    }
-    for (const auto& table : tombs_) {
-        for (const auto& entry : table.second) {
+    for (const Stripe& s : stripes_) {
+        std::shared_lock lock(s.mutex);
+        for (const auto& entry : s.context_tombs) {
             Item item;
-            item.kind = Item::tombstone;
-            item.context = table.first;
-            item.key = entry.first;
+            item.kind = Item::context_tombstone;
+            item.context = entry.first;
             item.stamp = entry.second.stamp;
             item.keep_until = entry.second.keep_until;
             fn(item);
         }
-    }
-    for (const auto& table : records_) {
-        for (const auto& entry : table.second) {
+        for (const auto& entry : s.touches) {
             Item item;
-            item.kind = Item::record;
-            item.context = table.first;
-            item.key = entry.first;
-            item.value = entry.second.value;
-            item.version = entry.second.version;
-            item.expires = entry.second.expires;  // its own, not the touched one
-            item.incarnation = entry.second.incarnation;
+            item.kind = Item::touch;
+            item.context = entry.first;
             item.stamp = entry.second.stamp;
+            item.expires = entry.second.expires;
             fn(item);
+        }
+        for (const auto& table : s.tombs) {
+            for (const auto& entry : table.second) {
+                Item item;
+                item.kind = Item::tombstone;
+                item.context = table.first;
+                item.key = entry.first;
+                item.stamp = entry.second.stamp;
+                item.keep_until = entry.second.keep_until;
+                fn(item);
+            }
+        }
+        for (const auto& table : s.records) {
+            for (const auto& entry : table.second) {
+                Item item;
+                item.kind = Item::record;
+                item.context = table.first;
+                item.key = entry.first;
+                item.value = entry.second.value;
+                item.version = entry.second.version;
+                item.expires = entry.second.expires;  // its own, not the touched one
+                item.incarnation = entry.second.incarnation;
+                item.stamp = entry.second.stamp;
+                fn(item);
+            }
         }
     }
 }
 
-uint64_t Store::merge_refused() const {
-    std::shared_lock lock(mutex_);
-    return merge_refused_;
-}
+uint64_t Store::merge_refused() const { return merge_refused_.load(std::memory_order_relaxed); }
 
 uint64_t Store::merge_refused_tombstones() const {
-    std::shared_lock lock(mutex_);
-    return merge_refused_tombstones_;
+    return merge_refused_tombstones_.load(std::memory_order_relaxed);
 }
 
-uint64_t Store::merge_invalid() const {
-    std::shared_lock lock(mutex_);
-    return merge_invalid_;
-}
+uint64_t Store::merge_invalid() const { return merge_invalid_.load(std::memory_order_relaxed); }
 
 }  // namespace rs
