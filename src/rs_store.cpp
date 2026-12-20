@@ -199,7 +199,10 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
         table->second.erase(op.key);  // present whenever drop_old is set
         u.used -= d.old_cost;
         --u.records;
-        if (table->second.empty()) records_.erase(table);
+        if (table->second.empty()) {
+            records_.erase(table);
+            if (!d.store) touches_.erase(op.context);  // no records left to cover
+        }
     }
     if (!d.store) return Status::ok;
 
@@ -218,6 +221,7 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
 }
 
 void Store::drop_context(const std::string& context) {
+    touches_.erase(context);  // a touch lives only while its context has records
     const auto table = records_.find(context);
     if (table == records_.end()) return;
     ClassUsage& u = usage_[class_of(context)];
@@ -256,7 +260,7 @@ void Store::sweep(int64_t now) {
         table = table->second.empty() ? records_.erase(table) : std::next(table);
     }
     for (auto t = touches_.begin(); t != touches_.end();) {
-        t = records_.count(t->first) == 0 && t->second.expires <= now ? touches_.erase(t) : std::next(t);
+        t = records_.count(t->first) == 0 ? touches_.erase(t) : std::next(t);
     }
 }
 

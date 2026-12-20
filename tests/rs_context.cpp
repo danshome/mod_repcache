@@ -93,9 +93,54 @@ void touch_entry_lifetime() {
     CHECK(s.read("t", "k", 1000).expires == 3000);
 }
 
+// A touch must not outlive the records it covers, whatever expiry it carries,
+// or create/touch/remove_context cycles would leave uncharged entries behind.
+void touch_does_not_outlive_records() {
+    const int64_t far = INT64_MAX;
+    {
+        rs::Store s(cfg());
+        s.apply(op(C, "t", "k", "v", 500, 1), 10);
+        s.apply(op(T, "t", "", "", far, 5), 10);
+        s.apply(op(X, "t", "", "", 0, 6), 10);
+        // A record with an older stamp would be covered if the touch were kept.
+        s.apply(op(C, "t", "k", "v", 100, 2), 10);
+        CHECK(s.read("t", "k", 10).expires == 100);
+    }
+    {
+        rs::Store s(cfg());
+        s.apply(op(C, "t", "k", "v", 500, 1), 10);
+        s.apply(op(T, "t", "", "", far, 5), 10);
+        s.apply(op(rs::Op::remove, "t", "k", "", 0, 6), 10);  // last record removed
+        s.apply(op(C, "t", "k", "v", 100, 2), 10);
+        CHECK(s.read("t", "k", 10).expires == 100);
+    }
+    {
+        rs::Store s(cfg());
+        s.apply(op(C, "t", "k", "v", 500, 1), 10);
+        s.apply(op(T, "t", "", "", far, 5), 10);
+        s.sweep(600);  // not covered by the touch: it is the touch that keeps it alive
+        CHECK(s.read("t", "k", 600).expires == far);
+        s.apply(op(T, "t", "", "", 600, 6), 10);  // lowered: record now expired
+        s.sweep(600);
+        s.apply(op(C, "t", "k", "v", 2000, 2), 600);
+        CHECK(s.read("t", "k", 600).expires == 2000);
+    }
+    {
+        // Replacing the only record keeps the touch (the context still has records).
+        rs::Store s(cfg());
+        s.apply(op(C, "t", "k", "v", 500, 1), 10);
+        s.apply(op(T, "t", "", "", 900, 5), 10);
+        CHECK(s.apply(op(U, "t", "k", "w", 400, 6), 10) == rs::Status::ok);
+        CHECK(s.read("t", "k", 10).expires == 400);
+        s.apply(op(C, "t", "j", "v", 300, 2), 10);
+        CHECK(s.read("t", "j", 10).expires == 900);  // older than the touch, so covered
+    }
+}
+
 }  // namespace
 
 int main() {
+    touch_does_not_outlive_records();
     touch_and_sweep();
     touch_rules();
     touch_entry_lifetime();
