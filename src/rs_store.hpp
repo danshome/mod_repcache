@@ -41,9 +41,12 @@ public:
     // The verdict apply would give; changes nothing.
     Status check(const Op&, int64_t now) const;
     Status apply(const Op&, int64_t now, int32_t* version = nullptr);
-    // Frees every record whose effective expiry is <= now. A context touch lives
-    // only while its context has records, so no touch outlasts them and touches
-    // are bounded by the (budgeted) records.
+    // Frees every record whose effective expiry is <= now, then drops a context's
+    // touch entry only when the context has no records and the touch's own
+    // expiry is <= now. Nothing else drops a touch entry: it outlives
+    // remove_context and the removal of the context's last record, so a record
+    // arriving later with an older stamp is still covered. Touch entries are not
+    // charged to any class.
     void sweep(int64_t now);
     ClassUsage usage(unsigned class_index) const;
     uint64_t corrupt_count() const;

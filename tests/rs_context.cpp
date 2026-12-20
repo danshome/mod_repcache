@@ -81,7 +81,8 @@ void touch_entry_lifetime() {
     rs::Store s(cfg());
     s.apply(op(C, "t", "k", "v", 500, 1), 10);
     s.apply(op(T, "t", "", "", 800, 2), 10);
-    // The record is swept at 900 along with its touch: a record created later
+    // At 900 the record is swept, and so is the touch: the context has no
+    // records left and the touch itself expired at 800. A record created later
     // with an older stamp is no longer covered.
     s.sweep(900);
     CHECK(s.usage(0).records == 0 && s.usage(0).used == 0);
@@ -93,40 +94,76 @@ void touch_entry_lifetime() {
     CHECK(s.read("t", "k", 1000).expires == 3000);
 }
 
-// A touch must not outlive the records it covers, whatever expiry it carries,
-// or create/touch/remove_context cycles would leave uncharged entries behind.
-void touch_does_not_outlive_records() {
-    const int64_t far = INT64_MAX;
+// A touch entry is dropped by sweep alone, and only when its context has no
+// records and the touch has itself expired. Until then it still covers a record
+// that arrives later carrying an older stamp, whatever happened to the records
+// in between, so stores that saw the operations in a different order agree.
+void touch_retention() {
     {
+        // An unexpired touch survives remove_context.
         rs::Store s(cfg());
         s.apply(op(C, "t", "k", "v", 500, 1), 10);
-        s.apply(op(T, "t", "", "", far, 5), 10);
+        s.apply(op(T, "t", "", "", 900, 5), 10);
+        CHECK(s.apply(op(X, "t", "", "", 0, 6), 10) == rs::Status::ok);
+        CHECK(s.usage(0).used == 0 && s.usage(0).records == 0);  // a touch is not charged
+        s.apply(op(C, "t", "k", "v", 100, 2), 10);  // older than the touch: covered
+        CHECK(s.read("t", "k", 10).expires == 900);
+        s.apply(op(C, "t", "n", "v", 100, 7), 10);  // newer than the touch: its own expiry
+        CHECK(s.read("t", "n", 10).expires == 100);
+    }
+    {
+        // An unexpired touch survives the removal of the context's last record.
+        rs::Store s(cfg());
+        s.apply(op(C, "t", "k", "v", 500, 1), 10);
+        s.apply(op(T, "t", "", "", 900, 5), 10);
+        CHECK(s.apply(op(rs::Op::remove, "t", "k", "", 0, 6), 10) == rs::Status::ok);
+        s.apply(op(C, "t", "k", "v", 100, 2), 10);
+        CHECK(s.read("t", "k", 10).expires == 900);
+    }
+    {
+        // sweep keeps the touch of a context it has just emptied until the touch
+        // itself expires, then drops it.
+        rs::Store s(cfg());
+        s.apply(op(C, "t", "k", "v", 500, 1), 10);
+        s.apply(op(T, "t", "", "", 800, 5), 10);
+        s.apply(op(U, "t", "k", "w", 300, 6), 10);  // newer than the touch: expires at 300
+        s.sweep(400);
+        CHECK(s.usage(0).records == 0 && s.usage(0).used == 0);
+        s.apply(op(C, "t", "j", "v", 2000, 2), 400);  // older than the kept touch
+        CHECK(s.read("t", "j", 400).expires == 800);
+        s.sweep(799);  // neither the record nor the touch has expired
+        CHECK(s.read("t", "j", 799).expires == 800);
+        s.sweep(800);  // both expire together
+        CHECK(s.usage(0).records == 0);
+        s.apply(op(C, "t", "j", "v", 2000, 3), 800);
+        CHECK(s.read("t", "j", 800).expires == 2000);
+    }
+    {
+        // An expired touch is dropped by sweep, not by remove_context.
+        rs::Store s(cfg());
+        s.apply(op(C, "t", "k", "v", 500, 1), 10);
+        s.apply(op(T, "t", "", "", 50, 5), 10);
         s.apply(op(X, "t", "", "", 0, 6), 10);
-        // A record with an older stamp would be covered if the touch were kept.
-        s.apply(op(C, "t", "k", "v", 100, 2), 10);
-        CHECK(s.read("t", "k", 10).expires == 100);
+        s.apply(op(C, "t", "k", "v", 2000, 2), 60);
+        CHECK(s.read("t", "k", 60).status == rs::Status::missing);  // covered, and it expired at 50
+        s.sweep(60);
+        CHECK(s.usage(0).records == 0 && s.usage(0).used == 0);
+        s.apply(op(C, "t", "k", "v", 2000, 2), 60);
+        CHECK(s.read("t", "k", 60).expires == 2000);
     }
     {
+        // A touch on a context with no live records stores nothing, so it does
+        // not replace the touch that is kept.
         rs::Store s(cfg());
         s.apply(op(C, "t", "k", "v", 500, 1), 10);
-        s.apply(op(T, "t", "", "", far, 5), 10);
-        s.apply(op(rs::Op::remove, "t", "k", "", 0, 6), 10);  // last record removed
+        s.apply(op(T, "t", "", "", 900, 5), 10);
+        s.apply(op(X, "t", "", "", 0, 6), 10);
+        CHECK(s.apply(op(T, "t", "", "", 700, 8), 10) == rs::Status::ok);
         s.apply(op(C, "t", "k", "v", 100, 2), 10);
-        CHECK(s.read("t", "k", 10).expires == 100);
+        CHECK(s.read("t", "k", 10).expires == 900);
     }
     {
-        rs::Store s(cfg());
-        s.apply(op(C, "t", "k", "v", 500, 1), 10);
-        s.apply(op(T, "t", "", "", far, 5), 10);
-        s.sweep(600);  // not covered by the touch: it is the touch that keeps it alive
-        CHECK(s.read("t", "k", 600).expires == far);
-        s.apply(op(T, "t", "", "", 600, 6), 10);  // lowered: record now expired
-        s.sweep(600);
-        s.apply(op(C, "t", "k", "v", 2000, 2), 600);
-        CHECK(s.read("t", "k", 600).expires == 2000);
-    }
-    {
-        // Replacing the only record keeps the touch (the context still has records).
+        // Replacing the only record keeps the touch.
         rs::Store s(cfg());
         s.apply(op(C, "t", "k", "v", 500, 1), 10);
         s.apply(op(T, "t", "", "", 900, 5), 10);
@@ -140,9 +177,9 @@ void touch_does_not_outlive_records() {
 }  // namespace
 
 int main() {
-    touch_does_not_outlive_records();
     touch_and_sweep();
     touch_rules();
     touch_entry_lifetime();
+    touch_retention();
     return 0;
 }
