@@ -18,6 +18,10 @@ constexpr uint64_t record_overhead = 128, tombstone_overhead = 64;
 // Bytes a live record charges to its class: its own cost plus the reserve that
 // lets its tombstone fit later.
 uint64_t record_cost(size_t context, size_t key, size_t value);
+// Bytes a context's touch entry charges to the context's class while the
+// context holds no records: one tombstone's cost. It is never more than the
+// cost of the record whose removal left the context empty, so it always fits.
+uint64_t touch_cost(size_t context);
 
 struct ReadResult {
     Status status = Status::missing;
@@ -45,8 +49,10 @@ public:
     // touch entry only when the context has no records and the touch's own
     // expiry is <= now. Nothing else drops a touch entry: it outlives
     // remove_context and the removal of the context's last record, so a record
-    // arriving later with an older stamp is still covered. Touch entries are not
-    // charged to any class.
+    // arriving later with an older stamp is still covered. While its context
+    // holds records a touch entry is free, since those records are charged; once
+    // the context is empty it is charged touch_cost to the context's class, so
+    // kept touch entries stay inside the class budget.
     void sweep(int64_t now);
     ClassUsage usage(unsigned class_index) const;
     uint64_t corrupt_count() const;
@@ -64,6 +70,7 @@ private:
     struct Touch {
         Stamp stamp;
         int64_t expires = 0;
+        bool charged = false;  // true exactly while the context holds no records
     };
 
     // The outcome of an operation, decided without changing anything.
@@ -85,6 +92,10 @@ private:
     int64_t effective_expires(std::string_view context, const Record&) const;
     void drop_context(const std::string& context);
     void apply_touch(const Op&, int64_t now);
+    // Charges the context's touch entry when the context holds no records and
+    // releases the charge when it holds some. Called after the context's
+    // records change; the caller holds the lock.
+    void settle_touch(std::string_view context);
     Decision decide(const Op&, int64_t now) const;  // caller holds the lock
     uint64_t tag_of(const std::string& context, const std::string& key, const Record&) const;
 

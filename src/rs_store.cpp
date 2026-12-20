@@ -17,6 +17,8 @@ uint64_t record_cost(size_t context, size_t key, size_t value) {
     return record_overhead + context + key + value + tombstone_overhead + context + key;
 }
 
+uint64_t touch_cost(size_t context) { return tombstone_overhead + context; }
+
 Status Store::validate(const Config& c) {
     if (c.binding.empty() || c.binding.size() > 255) return Status::invalid;
     if (c.classes.empty()) return Status::invalid;
@@ -95,8 +97,13 @@ Store::Decision Store::decide(const Op& op, int64_t now) const {
     }
     const bool live = d.found != nullptr && effective_expires(op.context, *d.found) > now;
     const ClassUsage& u = usage_[d.cls];
+    // A record stored in a context that holds none releases the charge of the
+    // context's touch entry.
+    const auto touch = table == records_.end() ? touches_.find(op.context) : touches_.end();
+    const uint64_t touch_credit =
+        touch != touches_.end() && touch->second.charged ? touch_cost(op.context.size()) : 0;
     const auto fits = [&](bool frees_old) {
-        const uint64_t base = u.used - (frees_old ? d.old_cost : 0);
+        const uint64_t base = u.used - (frees_old ? d.old_cost : 0) - touch_credit;
         return base <= u.limit && d.new_cost <= u.limit - base;
     };
 
@@ -201,7 +208,10 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
         --u.records;
         if (table->second.empty()) records_.erase(table);  // the touch entry stays: see sweep
     }
-    if (!d.store) return Status::ok;
+    if (!d.store) {
+        settle_touch(op.context);
+        return Status::ok;
+    }
 
     Record r;
     r.value = op.value;
@@ -213,12 +223,14 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
     records_[op.context].emplace(op.key, std::move(r));
     u.used += d.new_cost;
     ++u.records;
+    settle_touch(op.context);
     if (version != nullptr) *version = d.version;
     return Status::ok;
 }
 
 void Store::drop_context(const std::string& context) {
-    // Only the records go. The touch entry stays until sweep drops it.
+    // Only the records go. The touch entry stays until sweep drops it, and is
+    // charged from here on.
     const auto table = records_.find(context);
     if (table == records_.end()) return;
     ClassUsage& u = usage_[class_of(context)];
@@ -227,6 +239,23 @@ void Store::drop_context(const std::string& context) {
         --u.records;
     }
     records_.erase(table);
+    settle_touch(context);
+}
+
+void Store::settle_touch(std::string_view context) {
+    const auto t = touches_.find(context);
+    if (t == touches_.end()) return;
+    const bool empty = records_.find(context) == records_.end();
+    if (empty == t->second.charged) return;
+    // Charging follows the removal of the context's last record, which freed at
+    // least this much in the same class, so the class never goes over its limit.
+    ClassUsage& u = usage_[class_of(context)];
+    if (empty) {
+        u.used += touch_cost(context.size());
+    } else {
+        u.used -= touch_cost(context.size());
+    }
+    t->second.charged = empty;
 }
 
 void Store::apply_touch(const Op& op, int64_t now) {
@@ -238,7 +267,8 @@ void Store::apply_touch(const Op& op, int64_t now) {
         return effective_expires(op.context, e.second) > now;
     });
     if (!covers_live) return;  // no live record: nothing is stored
-    touches_[op.context] = Touch{op.stamp, op.expires};
+    // The context holds records here, so the entry is not charged.
+    touches_[op.context] = Touch{op.stamp, op.expires, false};
 }
 
 void Store::sweep(int64_t now) {
@@ -258,8 +288,15 @@ void Store::sweep(int64_t now) {
     }
     // The only place a touch entry is dropped, and by state alone, so every
     // store keeps or drops it by the same rule.
+    // A kept entry whose context was just emptied starts to be charged.
     for (auto t = touches_.begin(); t != touches_.end();) {
-        t = records_.count(t->first) == 0 && t->second.expires <= now ? touches_.erase(t) : std::next(t);
+        settle_touch(t->first);
+        if (t->second.charged && t->second.expires <= now) {
+            usage_[class_of(t->first)].used -= touch_cost(t->first.size());
+            t = touches_.erase(t);
+        } else {
+            ++t;
+        }
     }
 }
 
