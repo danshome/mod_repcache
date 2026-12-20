@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
+#include <cstdint>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
+#include <string>
 #include <tuple>
 #include <utility>
 
 #include "rs_store.hpp"
+#include "rs_wire.hpp"
 
 // The state merge maintains is described on Store. Each kind of item is a
 // maximum of its own (by stamp, or for records and husks together by
@@ -14,16 +18,36 @@
 // arrival.
 namespace rs {
 
-Status Store::merge(const Item& item, int64_t now) {
+Status Store::merge(const Item& item, int64_t now) { return merge_held(item, now, 0); }
+
+Status Store::commit(const Item& item, Hold& hold, int64_t now) {
+    uint64_t held = 0;
+    if (hold.cls == class_of(item.context)) {
+        held = hold.bytes;
+        hold.bytes = 0;
+    } else {
+        release(hold);  // not this item's class: nothing the merge could draw on
+    }
+    return merge_held(item, now, held);
+}
+
+Status Store::merge_held(const Item& item, int64_t now, uint64_t held) {
     Status status = validate_item(item, now);  // needs no lock
     // The kinds that are kept until a time of their own, and counted together.
     const bool tombstone = item.kind == Item::tombstone || item.kind == Item::context_tombstone ||
                            item.kind == Item::husk;
+    const unsigned cls = class_of(item.context);
+    Hold unused{cls, held};
     if (status == Status::ok && !(tombstone && item.keep_until <= now)) {  // passed: no effect at all
         Stripe& s = stripe_of(item.context);
         std::unique_lock lock(s.mutex);
-        ClassCounters& u = usage_[class_of(item.context)];
+        ClassCounters& u = usage_[cls];
         Ledger ledger(u);  // committed before the lock is released
+        // The held bytes become the ledger's reservation: the merge draws on
+        // them first, and the ledger gives back what is left over.
+        ledger.adopt(unused.bytes);
+        u.held.fetch_sub(unused.bytes, std::memory_order_relaxed);
+        unused.bytes = 0;
         const auto entry = s.contexts.try_emplace(item.context).first;
         Context& c = entry->second;
         // What has passed covers nothing, so it goes before the item is judged.
@@ -32,6 +56,7 @@ Status Store::merge(const Item& item, int64_t now) {
         if (c.empty()) s.contexts.erase(entry);
         if (status == Status::no_room) u.refused.fetch_add(1, std::memory_order_relaxed);
     }
+    release(unused);  // an item that was not merged at all used none of it
     if (status == Status::invalid) merge_invalid_.fetch_add(1, std::memory_order_relaxed);
     if (status == Status::no_room) {
         merge_refused_.fetch_add(1, std::memory_order_relaxed);
@@ -180,8 +205,10 @@ Status Store::merge_item(Context& c, const Item& item, Ledger& ledger) {
         // The first record of a context releases the charge of the context's touch.
         if (c.records.empty() && c.touch && c.touch->charged) released += touch_cost(context.size());
     }
-    // Take what the record adds beyond what storing it frees before anything changes.
-    if (cost > released && !ledger.reserve(cost - released)) return Status::no_room;
+    // Take what the record adds beyond what storing it frees before anything
+    // changes. Nothing has been added to the ledger yet, so whatever it has
+    // reserved, the bytes of a hold, goes towards this first.
+    if (cost > released && !ledger.cover(cost - released)) return Status::no_room;
 
     Record r;
     r.value = item.value;
@@ -205,68 +232,223 @@ Status Store::merge_item(Context& c, const Item& item, Ledger& ledger) {
     return Status::ok;
 }
 
+// What is held, as the item merge would store unchanged.
+Item Store::floor_item(std::string_view context, const Tomb& floor) {
+    Item item;
+    item.kind = Item::context_tombstone;
+    item.context = context;
+    item.stamp = floor.stamp;
+    item.keep_until = floor.keep_until;
+    return item;
+}
+
+Item Store::touch_item(std::string_view context, const Touch& touch) {
+    Item item;
+    item.kind = Item::touch;
+    item.context = context;
+    item.stamp = touch.stamp;
+    item.expires = touch.expires;
+    return item;
+}
+
+Item Store::tomb_item(std::string_view context, std::string_view key, const Tomb& tomb) {
+    Item item;
+    item.kind = Item::tombstone;
+    item.context = context;
+    item.key = key;
+    item.stamp = tomb.stamp;
+    item.keep_until = tomb.keep_until;
+    return item;
+}
+
+Item Store::husk_item(std::string_view context, std::string_view key, const Husk& husk) {
+    Item item;
+    item.kind = Item::husk;
+    item.context = context;
+    item.key = key;
+    item.version = husk.version;
+    item.incarnation = husk.incarnation;
+    item.stamp = husk.stamp;
+    item.keep_until = husk.keep_until;
+    return item;
+}
+
+Item Store::record_item(std::string_view context, std::string_view key, const Record& record) {
+    Item item;
+    item.kind = Item::record;
+    item.context = context;
+    item.key = key;
+    item.value = record.value;
+    item.version = record.version;
+    item.expires = record.expires;  // its own, not the touched one
+    item.incarnation = record.incarnation;
+    item.stamp = record.stamp;
+    return item;
+}
+
+// A record that no longer matches its tag is damaged. It is not handed out:
+// whoever encodes it would tag the damage afresh and every store given it
+// would serve it as sound.
+bool Store::sound(std::string_view context, std::string_view key, const Record& record) const {
+    if (tag_of(context, key, record) == record.tag) return true;
+    corrupt_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
 void Store::for_each_item(const std::function<void(const Item&)>& fn) const {
     for (const Stripe& s : stripes_) {
         std::shared_lock lock(s.mutex);
         for (const auto& entry : s.contexts) {
             const Context& c = entry.second;
-            if (c.floor) {
-                Item item;
-                item.kind = Item::context_tombstone;
-                item.context = entry.first;
-                item.stamp = c.floor->stamp;
-                item.keep_until = c.floor->keep_until;
-                fn(item);
-            }
-            if (c.touch) {
-                Item item;
-                item.kind = Item::touch;
-                item.context = entry.first;
-                item.stamp = c.touch->stamp;
-                item.expires = c.touch->expires;
-                fn(item);
-            }
-            for (const auto& tomb : c.tombs) {
-                Item item;
-                item.kind = Item::tombstone;
-                item.context = entry.first;
-                item.key = tomb.first;
-                item.stamp = tomb.second.stamp;
-                item.keep_until = tomb.second.keep_until;
-                fn(item);
-            }
-            for (const auto& husk : c.husks) {
-                Item item;
-                item.kind = Item::husk;
-                item.context = entry.first;
-                item.key = husk.first;
-                item.version = husk.second.version;
-                item.incarnation = husk.second.incarnation;
-                item.stamp = husk.second.stamp;
-                item.keep_until = husk.second.keep_until;
-                fn(item);
-            }
-            for (const auto& record : c.records) {
-                // A record that no longer matches its tag is damaged. It is
-                // not handed out: whoever encodes it would tag the damage
-                // afresh and every store given it would serve it as sound.
-                if (tag_of(entry.first, record.first, record.second) != record.second.tag) {
-                    corrupt_.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
-                Item item;
-                item.kind = Item::record;
-                item.context = entry.first;
-                item.key = record.first;
-                item.value = record.second.value;
-                item.version = record.second.version;
-                item.expires = record.second.expires;  // its own, not the touched one
-                item.incarnation = record.second.incarnation;
-                item.stamp = record.second.stamp;
-                fn(item);
-            }
+            if (c.floor) fn(floor_item(entry.first, *c.floor));
+            if (c.touch) fn(touch_item(entry.first, *c.touch));
+            for (const auto& tomb : c.tombs) fn(tomb_item(entry.first, tomb.first, tomb.second));
+            for (const auto& husk : c.husks) fn(husk_item(entry.first, husk.first, husk.second));
+            for (const auto& record : c.records)
+                if (sound(entry.first, record.first, record.second))
+                    fn(record_item(entry.first, record.first, record.second));
         }
     }
+}
+
+std::optional<Item> Store::touch_of(std::string_view context) const {
+    const Stripe& s = stripe_of(context);
+    std::shared_lock lock(s.mutex);
+    const auto entry = s.contexts.find(context);
+    if (entry == s.contexts.end() || !entry->second.touch) return std::nullopt;
+    return touch_item(context, *entry->second.touch);
+}
+
+namespace {
+
+// Appends the item as 4 bytes of length and its encoding. Returns false and
+// appends nothing when that would take what the call has appended since start
+// past max_bytes, unless it is the call's first item.
+bool append_item(std::string_view binding, const Item& item, size_t max_bytes, size_t start, bool first,
+                 std::string& out) {
+    const size_t before = out.size();
+    out.append(4, '\0');
+    encode(binding, item, out);
+    if (!first && out.size() - start > max_bytes) {
+        out.resize(before);
+        return false;
+    }
+    // An encoded item is far below 4 GiB: see max_item.
+    const uint32_t length = static_cast<uint32_t>(out.size() - before - 4);
+    for (size_t i = 0; i < 4; ++i) out[before + i] = static_cast<char>(length >> (24 - 8 * i));
+    return true;
+}
+
+// The position of each kind within a context, per pass. A cursor holds the
+// rank and key of the last item it passed, and 0 before the first.
+constexpr uint8_t rank_floor = 1, rank_tomb = 2, rank_cover_husk = 3;  // covers
+constexpr uint8_t rank_touch = 1, rank_record = 2;                     // records
+constexpr uint8_t rank_husk = 1, rank_husk_touch = 2;                  // touches
+
+}  // namespace
+
+bool Store::export_context(const std::string& name, const Context& c, Export what, size_t max_bytes,
+                           size_t start, Cursor& cursor, std::string& out, size_t& count) const {
+    // Where the cursor stands in this context: nowhere yet unless it is the
+    // context the cursor stopped in.
+    const bool resumed = cursor.context == name;
+    const uint8_t passed = resumed ? cursor.rank : uint8_t{0};
+    const std::string after = resumed ? cursor.key : std::string();
+    const auto put = [&](const Item& item, uint8_t rank) {
+        if (!append_item(config_.binding, item, max_bytes, start, count == 0, out)) return false;
+        ++count;
+        cursor.context = name;
+        cursor.rank = rank;
+        cursor.key = item.key;
+        return true;
+    };
+    // The entries of one kind that lie after the cursor, keys ascending.
+    // make returns nothing for an entry that is left out.
+    const auto each = [&](const auto& held, uint8_t rank, const auto& make) {
+        if (passed > rank) return true;
+        for (auto it = passed == rank ? held.upper_bound(after) : held.begin(); it != held.end(); ++it) {
+            const std::optional<Item> item = make(it->first, it->second);
+            if (item && !put(*item, rank)) return false;
+        }
+        return true;
+    };
+    const auto tomb = [&](const std::string& key, const Tomb& t) {
+        return std::optional<Item>(tomb_item(name, key, t));
+    };
+    const auto husk = [&](const std::string& key, const Husk& h) {
+        return std::optional<Item>(husk_item(name, key, h));
+    };
+    const auto record = [&](const std::string& key, const Record& r) {
+        return sound(name, key, r) ? std::optional<Item>(record_item(name, key, r)) : std::nullopt;
+    };
+
+    switch (what) {
+    case Export::covers:
+        if (passed < rank_floor && c.floor && !put(floor_item(name, *c.floor), rank_floor)) return false;
+        return each(c.tombs, rank_tomb, tomb) && each(c.husks, rank_cover_husk, husk);
+    case Export::records:
+        if (passed < rank_touch && c.touch && !put(touch_item(name, *c.touch), rank_touch)) return false;
+        return each(c.records, rank_record, record);
+    case Export::touches:
+        // The husks go first: a receiver that still holds the record must
+        // take its husk before the touch, or the touch would lift the
+        // record's expiry and make it readable again.
+        if (!c.touch) return true;
+        if (!each(c.husks, rank_husk, husk)) return false;
+        return passed >= rank_husk_touch || put(touch_item(name, *c.touch), rank_husk_touch);
+    }
+    return true;
+}
+
+size_t Store::export_some(Cursor& cursor, Export what, size_t max_bytes, std::string& out) const {
+    const size_t start = out.size();
+    size_t count = 0;
+    while (!cursor.done) {
+        if (cursor.stripe >= stripe_count) {
+            cursor.done = true;
+            break;
+        }
+        const Stripe& s = stripes_[cursor.stripe];
+        {
+            std::shared_lock lock(s.mutex);
+            // The cursor's context, if it is still held, for what it has
+            // gained after the cursor's place, and then the ones after it.
+            for (auto entry = s.contexts.lower_bound(cursor.context); entry != s.contexts.end(); ++entry)
+                if (!export_context(entry->first, entry->second, what, max_bytes, start, cursor, out, count))
+                    return count;
+        }
+        ++cursor.stripe;
+        cursor.rank = 0;
+        cursor.context.clear();
+        cursor.key.clear();
+    }
+    return count;
+}
+
+size_t Store::export_touch(Cursor& cursor, size_t max_bytes, std::string& out) const {
+    if (cursor.done) return 0;
+    const size_t start = out.size();
+    size_t count = 0;
+    const Stripe& s = stripe_of(cursor.context);
+    std::shared_lock lock(s.mutex);
+    const auto entry = s.contexts.find(cursor.context);
+    if (entry != s.contexts.end()) {
+        const Context& c = entry->second;
+        // Husks before the touch, as in a pass of touches.
+        for (auto husk = c.husks.upper_bound(cursor.key); husk != c.husks.end(); ++husk) {
+            const Item item = husk_item(entry->first, husk->first, husk->second);
+            if (!append_item(config_.binding, item, max_bytes, start, count == 0, out)) return count;
+            ++count;
+            cursor.key = husk->first;
+        }
+        if (c.touch) {
+            const Item item = touch_item(entry->first, *c.touch);
+            if (!append_item(config_.binding, item, max_bytes, start, count == 0, out)) return count;
+            ++count;
+        }
+    }
+    cursor.done = true;
+    return count;
 }
 
 uint64_t Store::merge_refused() const { return merge_refused_.load(std::memory_order_relaxed); }

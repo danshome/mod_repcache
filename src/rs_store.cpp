@@ -8,6 +8,8 @@
 #include <limits>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
+#include <tuple>
 #include <utility>
 
 #include "rs_tag.hpp"
@@ -65,13 +67,23 @@ Store::Store(Config c) : config_(std::move(c)), usage_(config_.classes.size()) {
     for (size_t i = 0; i < usage_.size(); ++i) usage_[i].limit = config_.classes[i].bytes;
 }
 
-bool Store::Ledger::reserve(uint64_t bytes) {
-    uint64_t used = counters_.used.load(std::memory_order_relaxed);
+bool Store::ClassCounters::take(uint64_t bytes) {
+    uint64_t now_used = used.load(std::memory_order_relaxed);
     do {
-        if (used > counters_.limit || bytes > counters_.limit - used) return false;
-    } while (!counters_.used.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
+        if (now_used > limit || bytes > limit - now_used) return false;
+    } while (!used.compare_exchange_weak(now_used, now_used + bytes, std::memory_order_relaxed));
+    return true;
+}
+
+bool Store::Ledger::reserve(uint64_t bytes) {
+    if (!counters_.take(bytes)) return false;
     reserved_ += static_cast<int64_t>(bytes);
     return true;
+}
+
+bool Store::Ledger::cover(uint64_t bytes) {
+    const int64_t wanted = static_cast<int64_t>(bytes);
+    return wanted <= reserved_ || reserve(static_cast<uint64_t>(wanted - reserved_));
 }
 
 bool Store::Ledger::charge(uint64_t bytes) {
@@ -363,7 +375,8 @@ Status Store::check(const Op& op, int64_t now) const {
     return decide(s, op, now).status;
 }
 
-Status Store::apply(const Op& op, int64_t now, int32_t* version) {
+Status Store::apply(const Op& op, int64_t now, int32_t* version, bool* stored) {
+    if (stored != nullptr) *stored = false;
     Stripe& s = stripe_of(op.context);
     std::unique_lock lock(s.mutex);
     const Decision d = decide(s, op, now);
@@ -376,7 +389,8 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
         status = Status::no_room;
     }
     if (status == Status::ok && op.kind == Op::touch) {
-        apply_touch(s, op, now, ledger);
+        const bool kept = apply_touch(s, op, now, ledger);
+        if (stored != nullptr) *stored = kept;
         return Status::ok;
     }
     if (status == Status::ok && d.store) {
@@ -412,8 +426,7 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
         // The tombstone takes the reserve the record just released, or the place
         // of the key's older tombstone. Its keep_until is fixed here, from the
         // expiry it covers and the tombstone it replaces, and never changes after.
-        Tomb t{op.stamp, std::max(saturating_add(now, config_.tombstone_seconds),
-                                  saturating_add(d.covered_expiry, config_.clock_tolerance))};
+        Tomb t{op.stamp, removal_until(d.covered_expiry, now)};
         const auto slot = c.tombs.try_emplace(op.key);
         if (slot.second) {
             ledger.add(tombstone_cost(op.context.size(), op.key.size()));
@@ -441,13 +454,238 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
     return Status::ok;
 }
 
-bool Store::drop_context(Stripe& s, const Op& op, int64_t now, Ledger& ledger) {
-    // The stamp is newer than everything the context holds, so all of it goes
-    // and one context tombstone stays. Its keep_until is fixed here, from the
-    // expiries and tombstones it covers, and never changes after.
-    const std::string& context = op.context;
-    const auto entry = s.contexts.try_emplace(context).first;
-    Context& c = entry->second;
+Prepared Store::prepare(const Op& op, int64_t now) {
+    Prepared out;
+    if (op.kind == Op::touch) return out;  // a touch asks nobody: it is applied
+    Stripe& s = stripe_of(op.context);
+    // Nothing the lock guards changes, so the shared lock is enough. The bytes
+    // are taken from the class counters, which no lock guards.
+    std::shared_lock lock(s.mutex);
+    const Decision d = decide(s, op, now);
+    out.status = d.status;
+    out.hold.cls = d.cls;
+    if (d.status == Status::no_room) usage_[d.cls].refused.fetch_add(1, std::memory_order_relaxed);
+    if (d.status != Status::ok) return out;
+    if (op.kind == Op::create && !d.store) return out;  // already expired: nothing to store
+
+    const auto entry = s.contexts.find(op.context);
+    const Context* c = entry == s.contexts.end() ? nullptr : &entry->second;
+    Item item;
+    item.context = op.context;
+    item.stamp = op.stamp;
+    if (op.kind == Op::remove_context) {
+        item.kind = Item::context_tombstone;
+        // On a context that holds nothing the tombstone has nothing to outlast.
+        item.keep_until =
+            c != nullptr ? cover_until(*c, now) : saturating_add(now, config_.tombstone_seconds);
+    } else if (op.kind == Op::remove) {
+        item.kind = Item::tombstone;
+        item.key = op.key;
+        item.keep_until = removal_until(d.covered_expiry, now);
+        // A remove found a live record, so the context holds something.
+        const auto tomb = c->tombs.find(op.key);
+        if (tomb != c->tombs.end()) item.keep_until = std::max(item.keep_until, tomb->second.keep_until);
+    } else {
+        item.kind = Item::record;
+        item.key = op.key;
+        item.value = op.value;
+        item.version = d.version;
+        item.expires = op.expires;
+        item.incarnation = op.kind == Op::update ? d.found->incarnation : op.stamp;
+    }
+    out.status = hold_for(c, item, now, out.hold);
+    if (out.status != Status::ok) return out;
+    out.version = d.version;
+    out.items.push_back(std::move(item));
+    return out;
+}
+
+Status Store::accept(Op::Kind kind, const Item& item, int64_t now, Hold& hold) {
+    release(hold);
+    const bool writes_record = kind == Op::create || kind == Op::update;
+    const bool matches = writes_record ? item.kind == Item::record
+                         : kind == Op::remove ? item.kind == Item::tombstone
+                         : kind == Op::remove_context && item.kind == Item::context_tombstone;
+    if (!matches || validate_item(item, now) != Status::ok) return Status::invalid;
+
+    Stripe& s = stripe_of(item.context);
+    std::shared_lock lock(s.mutex);  // as in prepare
+    const auto entry = s.contexts.find(item.context);
+    const Context* c = entry == s.contexts.end() ? nullptr : &entry->second;
+    if (kind != Op::remove_context) {
+        const Record* held = nullptr;
+        if (c != nullptr) {
+            const auto record = c->records.find(item.key);
+            if (record != c->records.end()) held = &record->second;
+        }
+        const bool live = held != nullptr && effective_expires(*c, *held) > now;
+        if (kind == Op::create) {
+            if (live) return Status::exists;
+            if (c != nullptr) {
+                // Whatever would make merge drop the record.
+                const Tomb* floor = floor_in_force(*c, now);
+                if (floor != nullptr && !(floor->stamp < item.incarnation)) return Status::conflict;
+                const Tomb* tomb = tomb_in_force(*c, item.key, now);
+                if (tomb != nullptr && !(tomb->stamp < item.incarnation)) return Status::conflict;
+                const auto arriving = std::tie(item.incarnation, item.version, item.stamp);
+                if (held != nullptr && !(std::tie(held->incarnation, held->version, held->stamp) < arriving))
+                    return Status::conflict;
+                const Husk* husk = husk_in_force(*c, item.key, now);
+                if (husk != nullptr && !(std::tie(husk->incarnation, husk->version, husk->stamp) < arriving))
+                    return Status::conflict;
+            }
+        } else if (!live) {
+            return Status::missing;
+        } else if (kind == Op::update) {
+            // A record's version is at least 1, so the subtraction cannot wrap.
+            if (!(held->incarnation == item.incarnation) || held->version != item.version - 1)
+                return Status::conflict;
+        } else if (item.stamp < held->incarnation) {
+            return Status::conflict;
+        }
+    }
+    return hold_for(c, item, now, hold);
+}
+
+Status Store::hold_for(const Context* c, const Item& item, int64_t now, Hold& hold) {
+    hold.cls = class_of(item.context);
+    hold.bytes = 0;
+    const uint64_t bytes = need(c, item, now);
+    if (bytes == 0) return Status::ok;
+    ClassCounters& u = usage_[hold.cls];
+    if (!u.take(bytes)) {
+        u.refused.fetch_add(1, std::memory_order_relaxed);
+        return Status::no_room;
+    }
+    u.held.fetch_add(bytes, std::memory_order_relaxed);
+    hold.bytes = bytes;
+    return Status::ok;
+}
+
+void Store::release(Hold& hold) {
+    const uint64_t bytes = hold.bytes;
+    hold.bytes = 0;
+    if (bytes == 0 || hold.cls >= usage_.size()) return;
+    ClassCounters& u = usage_[hold.cls];
+    u.used.fetch_sub(bytes, std::memory_order_relaxed);
+    u.held.fetch_sub(bytes, std::memory_order_relaxed);
+}
+
+// This follows merge and merge_item step by step, and must be kept in step
+// with them: what has passed is dropped first, then the item is judged.
+uint64_t Store::need(const Context* context, const Item& item, int64_t now) const {
+    const bool kept = item.kind == Item::tombstone || item.kind == Item::context_tombstone ||
+                      item.kind == Item::husk;
+    if (kept && item.keep_until <= now) return 0;  // passed: merge does nothing
+    const Context nothing{};
+    const Context& c = context != nullptr ? *context : nothing;
+    const size_t context_size = item.context.size(), key_size = item.key.size();
+    const uint64_t one_tomb = tombstone_cost(context_size, key_size), one_touch = touch_cost(context_size);
+    const auto positive = [](int64_t net) { return net > 0 ? static_cast<uint64_t>(net) : uint64_t{0}; };
+
+    // What dropping the passed ones frees. It counts for every kind but a
+    // record, whose reservation is made without it.
+    int64_t net = 0;
+    const Tomb* floor = floor_in_force(c, now);
+    if (c.floor && floor == nullptr) net -= static_cast<int64_t>(one_touch);
+    const Tomb* tomb = nullptr;
+    const Husk* husk = nullptr;
+    if (!item.key.empty()) {
+        tomb = tomb_in_force(c, item.key, now);
+        if (tomb == nullptr && c.tombs.find(item.key) != c.tombs.end()) net -= static_cast<int64_t>(one_tomb);
+        husk = husk_in_force(c, item.key, now);
+        if (husk == nullptr && c.husks.find(item.key) != c.husks.end()) net -= static_cast<int64_t>(one_tomb);
+    }
+
+    if (item.kind == Item::context_tombstone) {
+        if (floor != nullptr && !(floor->stamp < item.stamp)) return 0;
+        // Everything the tombstone covers goes, passed or not.
+        size_t records_left = 0;
+        for (const auto& record : c.records) {
+            if (item.stamp < record.second.incarnation) {
+                ++records_left;
+                continue;
+            }
+            net -= static_cast<int64_t>(
+                record_cost(context_size, record.first.size(), record.second.value.size()));
+        }
+        for (const auto& held : c.tombs)
+            if (!(item.stamp < held.second.stamp))
+                net -= static_cast<int64_t>(tombstone_cost(context_size, held.first.size()));
+        for (const auto& held : c.husks)
+            if (!(item.stamp < held.second.incarnation))
+                net -= static_cast<int64_t>(tombstone_cost(context_size, held.first.size()));
+        if (c.touch) {
+            const bool stays = item.stamp < c.touch->stamp;
+            if (!stays && c.touch->charged) net -= static_cast<int64_t>(one_touch);
+            // A touch that stays is charged once the context holds no record.
+            if (stays && !c.touch->charged && records_left == 0) net += static_cast<int64_t>(one_touch);
+        }
+        if (floor == nullptr) net += static_cast<int64_t>(one_touch);
+        return positive(net);
+    }
+
+    if (item.kind == Item::touch) {
+        if (floor != nullptr && !(floor->stamp < item.stamp)) return 0;
+        // Only the first touch of a context without records is new bytes.
+        if (c.touch || !c.records.empty()) return 0;
+        return positive(net + static_cast<int64_t>(one_touch));
+    }
+
+    const auto record = c.records.find(item.key);
+    const Record* held = record == c.records.end() ? nullptr : &record->second;
+
+    if (item.kind == Item::tombstone) {
+        if (floor != nullptr && !(floor->stamp < item.stamp)) return 0;
+        if (tomb != nullptr && !(tomb->stamp < item.stamp)) return 0;
+        if (held != nullptr && !(item.stamp < held->incarnation)) {
+            net -= static_cast<int64_t>(record_cost(context_size, key_size, held->value.size()));
+            // The touch of a context whose last record goes starts to be charged.
+            if (c.touch && c.records.size() == 1) net += static_cast<int64_t>(one_touch);
+        }
+        if (husk != nullptr && !(item.stamp < husk->incarnation)) net -= static_cast<int64_t>(one_tomb);
+        if (tomb == nullptr) net += static_cast<int64_t>(one_tomb);
+        return positive(net);
+    }
+
+    // A record or a husk.
+    if (floor != nullptr && !(floor->stamp < item.incarnation)) return 0;
+    if (tomb != nullptr && !(tomb->stamp < item.incarnation)) return 0;
+    if (item.kind == Item::husk) {
+        // Beside a husk it costs nothing, and in a record's place it is paid
+        // for by what the record was charged.
+        if (husk != nullptr || held != nullptr) return 0;
+        return positive(net + static_cast<int64_t>(one_tomb));
+    }
+
+    const auto arriving = std::tie(item.incarnation, item.version, item.stamp);
+    const uint64_t cost = record_cost(context_size, key_size, item.value.size());
+    uint64_t released = 0;
+    if (held != nullptr) {
+        const auto holding = std::tie(held->incarnation, held->version, held->stamp);
+        if (arriving < holding) return 0;
+        if (!(holding < arriving)) {
+            // The same record: stored only in the place of a damaged copy.
+            if (item.value == held->value && item.expires == held->expires) return 0;
+            if (tag_of(item.context, item.key, *held) == held->tag) return 0;
+        }
+        released = record_cost(context_size, key_size, held->value.size());
+    } else {
+        if (husk != nullptr) {
+            if (!(std::tie(husk->incarnation, husk->version, husk->stamp) < arriving)) return 0;
+            released = one_tomb;
+        }
+        if (c.records.empty() && c.touch && c.touch->charged) released += one_touch;
+    }
+    return cost > released ? cost - released : 0;
+}
+
+int64_t Store::removal_until(int64_t covered_expiry, int64_t now) const {
+    return std::max(saturating_add(now, config_.tombstone_seconds),
+                    saturating_add(covered_expiry, config_.clock_tolerance));
+}
+
+int64_t Store::cover_until(const Context& c, int64_t now) const {
     int64_t keep_until = saturating_add(now, config_.tombstone_seconds);
     if (!c.records.empty()) {
         int64_t latest = std::numeric_limits<int64_t>::min();
@@ -456,17 +694,28 @@ bool Store::drop_context(Stripe& s, const Op& op, int64_t now, Ledger& ledger) {
     }
     for (const auto& tomb : c.tombs) keep_until = std::max(keep_until, tomb.second.keep_until);
     for (const auto& husk : c.husks) keep_until = std::max(keep_until, husk.second.keep_until);
+    if (c.floor) keep_until = std::max(keep_until, c.floor->keep_until);
+    return keep_until;
+}
+
+bool Store::drop_context(Stripe& s, const Op& op, int64_t now, Ledger& ledger) {
+    // The stamp is newer than everything the context holds, so all of it goes
+    // and one context tombstone stays. Its keep_until is fixed here, from the
+    // expiries and tombstones it covers, and never changes after.
+    const std::string& context = op.context;
+    const auto entry = s.contexts.try_emplace(context).first;
+    Context& c = entry->second;
+    const int64_t keep_until = cover_until(c, now);
     clear_covered(c, context, op.stamp, ledger);
 
-    if (c.floor) {
-        keep_until = std::max(keep_until, c.floor->keep_until);
-    } else if (ledger.charge(touch_cost(context.size()))) {
+    if (!c.floor) {
+        if (!ledger.charge(touch_cost(context.size()))) {
+            // Whatever the context held was charged at least one tombstone's
+            // cost, so this is refused only when there was nothing to delete.
+            s.contexts.erase(entry);
+            return false;
+        }
         ++ledger.tombstones;
-    } else {
-        // Whatever the context held was charged at least one tombstone's cost,
-        // so this is refused only when there was nothing to delete.
-        s.contexts.erase(entry);
-        return false;
     }
     c.floor = Tomb{op.stamp, keep_until};
     c.seen(op.stamp);
@@ -523,15 +772,15 @@ void Store::settle_touch(Context& c, std::string_view context, Ledger& ledger) {
     c.touch->charged = empty;
 }
 
-void Store::apply_touch(Stripe& s, const Op& op, int64_t now, Ledger& ledger) {
+bool Store::apply_touch(Stripe& s, const Op& op, int64_t now, Ledger& ledger) {
     const auto entry = s.contexts.find(op.context);
-    if (entry == s.contexts.end()) return;  // nothing is stored for a context that holds nothing
+    if (entry == s.contexts.end()) return false;  // nothing is stored for a context that holds nothing
     Context& c = entry->second;
     c.seen(op.stamp);
     const bool covers_live = std::any_of(c.records.begin(), c.records.end(), [&](const auto& record) {
         return effective_expires(c, record.second) > now;
     });
-    if (!covers_live) return;  // no live record: nothing is stored
+    if (!covers_live) return false;  // no live record: nothing is stored
     // The touch is for the records that are live now. A record that has
     // expired and not yet been swept leaves its husk first, or the touch
     // would lift its expiry and make it readable again, here and on every
@@ -541,6 +790,7 @@ void Store::apply_touch(Stripe& s, const Op& op, int64_t now, Ledger& ledger) {
         it = effective_expires(c, it->second) > now ? std::next(it) : leave_husk(c, entry->first, it, now, ledger);
     // The context holds records here, so the entry is not charged.
     c.touch = Touch{op.stamp, op.expires, false};
+    return true;
 }
 
 void Store::sweep_context(Context& c, const std::string& context, int64_t now, bool peers_current,
@@ -616,7 +866,14 @@ ClassUsage Store::usage(unsigned class_index) const {
     out.records = u.records.load(std::memory_order_relaxed);
     out.tombstones = u.tombstones.load(std::memory_order_relaxed);
     out.refused = u.refused.load(std::memory_order_relaxed);
+    out.held = u.held.load(std::memory_order_relaxed);
     return out;
+}
+
+uint64_t Store::records() const {
+    uint64_t total = 0;
+    for (const auto& u : usage_) total += u.records.load(std::memory_order_relaxed);
+    return total;
 }
 
 uint64_t Store::tombstone_count() const {

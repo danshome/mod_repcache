@@ -36,10 +36,44 @@ struct ReadResult {
     std::string value;
 };
 
-// tombstones counts record tombstones, context tombstones and husks.
+// tombstones counts record tombstones, context tombstones and husks. held is
+// the part of used that is taken for writes not yet stored: see Hold.
 struct ClassUsage {
-    uint64_t used = 0, limit = 0, records = 0, tombstones = 0, refused = 0;
+    uint64_t used = 0, limit = 0, records = 0, tombstones = 0, refused = 0, held = 0;
 };
+
+// Bytes taken from a class for a write that is not yet stored. Whoever has a
+// hold gives it to commit or to release exactly once; until then no other
+// writer can use those bytes. A hold of 0 bytes owes nothing.
+struct Hold {
+    unsigned cls = 0;
+    uint64_t bytes = 0;
+};
+
+// What prepare returns: the verdict, and when it is ok the item to store,
+// the bytes held for it and, for a create or an update, the record's version
+// after it. A create that has already expired is ok with no item.
+struct Prepared {
+    Status status = Status::invalid;
+    std::vector<Item> items;
+    Hold hold;
+    int32_t version = 0;
+};
+
+// Where an export has got to. A default one starts a pass; the store moves it,
+// and one cursor serves one pass of one kind.
+struct Cursor {
+    uint32_t stripe = 0;
+    uint8_t rank = 0;
+    std::string context, key;
+    bool done = false;
+};
+
+// What a pass of export_some reports, and in which order within a context:
+// covers the context tombstone, the record tombstones and the husks; records
+// the touch and the records; touches, only for a context that holds a touch,
+// its husks and its touch.
+enum class Export : uint8_t { covers, records, touches };
 
 // In-process store. Time is always passed in; the store never reads a clock.
 //
@@ -118,6 +152,17 @@ struct ClassUsage {
 // reserves the bytes it adds before it stores anything and gives back what it
 // does not use, and what it frees and adds reaches the counters as one change,
 // so a class never reads over its limit.
+//
+// A write can also be made in two steps, for a caller that has to ask other
+// stores before it stores anything. prepare, on the store the operation was
+// given to, and accept, on a store that is shown the resulting item, judge the
+// write and take a hold: the bytes the write would add to its class. They
+// change nothing else. commit stores the item out of the hold and release
+// gives the hold up. A class's used includes the bytes held, so a held write
+// is counted against the limit from the moment it is judged, no other writer
+// gets its bytes, and its commit fits even when the class has no other room
+// left. The store does not remember holds: the caller keeps each one and
+// hands it back once.
 struct StoreTestAccess;
 
 class Store {
@@ -177,7 +222,79 @@ public:
     //   a store that merges what this store then holds. A touch that is not
     //   stored changes nothing.
     // remove on an expired record changes nothing.
-    Status apply(const Op&, int64_t now, int32_t* version = nullptr);
+    //
+    // stored, when given, is set to true exactly when the operation was a
+    // touch and its touch was stored, and to false otherwise.
+    Status apply(const Op&, int64_t now, int32_t* version = nullptr, bool* stored = nullptr);
+    // The first step of a create, update, remove or remove_context that is
+    // stored only after others have been asked. It decides as apply would, in
+    // the same order and with the same stale-stamp rule, and changes nothing a
+    // reader can see: it stores nothing and leaves no husk. A touch is
+    // invalid here.
+    //
+    // On ok it returns the item the operation stores, to be handed to commit
+    // here and to accept and commit on the other stores, and a hold of the
+    // bytes merging that item would take from its class at this moment:
+    // - create: a record of version 1 whose incarnation is the stamp. A create
+    //   whose expiry is not after now is ok with no item and no hold.
+    // - update: a record with the held incarnation and the next version.
+    // - remove: a tombstone, and remove_context: a context tombstone, each
+    //   with the keep_until apply computes.
+    // When the hold does not fit the result is no_room, counted in the
+    // class's refused, and nothing is held.
+    //
+    // The hold is what a merge reserves, which for a record is its cost
+    // beyond what it takes the place of. A tombstone or husk of its key, or
+    // a context tombstone, whose keep_until has passed and that no sweep has
+    // removed yet is not counted in the record's favour, although the commit
+    // frees it. So until the next sweep a hold may be larger than what its
+    // commit adds, by at most what those entries are charged, and a create
+    // may be refused for want of one tombstone's cost that apply, which lets
+    // a record take a passed husk's place directly, would have found. commit
+    // gives back what it does not use.
+    Prepared prepare(const Op&, int64_t now);
+    // Judges an item that prepare made on another store, for the operation
+    // kind it was made for. A hold that is handed in is released first. The
+    // result is decided in this order:
+    //
+    // 1. invalid when merge would call the item invalid at now, or when it is
+    //    not the kind of item the operation stores: a record for create and
+    //    update, a tombstone for remove, a context tombstone for
+    //    remove_context. A touch is never accepted.
+    // 2. From the state of the key, where a key holds a live record when read
+    //    would return it at now:
+    //    - create: exists when the key holds a live record. Otherwise conflict
+    //      when merge would not store the item: a context tombstone or the
+    //      key's tombstone, in force, is not below the item's incarnation, or
+    //      the record or husk the key holds is not below the item.
+    //    - update: missing when the key holds no live record. Otherwise
+    //      conflict unless that record has the item's incarnation and the
+    //      version before the item's.
+    //    - remove: missing when the key holds no live record. Otherwise
+    //      conflict when the tombstone's stamp is below that record's
+    //      incarnation.
+    //    - remove_context passes.
+    // 3. no_room, counted in the class's refused, when the bytes merging the
+    //    item would take from its class do not fit.
+    //
+    // On ok the hold has those bytes. Nothing else changes, whatever the
+    // result. The stamp of the context's touch plays no part: unlike a local
+    // operation, an item written before a touch this store holds is accepted,
+    // and merge lets the touch apply to it.
+    Status accept(Op::Kind, const Item&, int64_t now, Hold& hold);
+    // merge, paid for out of the hold first. Bytes are taken from the class
+    // only for what the hold does not cover, so a write that was held commits
+    // even when the class has no room left beyond its hold. What the hold
+    // does not need is given back, and the hold is 0 afterwards whatever the
+    // result. Every result of merge is possible, counted as merge counts it.
+    // no_room is possible only when what the item takes the place of has
+    // shrunk or gone since the hold was taken and the difference no longer
+    // fits. A hold on another class than the item's is released and the item
+    // merged without it.
+    Status commit(const Item&, Hold& hold, int64_t now);
+    // Gives the hold's bytes back to its class and sets it to 0. Releasing a
+    // hold of 0 does nothing.
+    void release(Hold& hold);
     // Removes every record whose effective expiry lies at least sweep_grace
     // seconds before now and leaves its husk, kept until now +
     // tombstone_seconds. Frees every tombstone, context tombstone and husk
@@ -314,9 +431,45 @@ public:
     // shared lock of the context it is shown and must not call back into the
     // store.
     void for_each_item(const std::function<void(const Item&)>&) const;
+    // The context's touch as for_each_item reports it, or nothing when the
+    // context holds none.
+    std::optional<Item> touch_of(std::string_view context) const;
+    // Appends the next items of a pass to out, each as 4 bytes of big-endian
+    // length followed by its encoding, and moves the cursor past them. Returns
+    // how many it appended.
+    //
+    // The order is fixed: by lock, then by the bytes of the context, then
+    // within a context the order of the pass (see Export), keys ascending
+    // within a kind. A pass of covers and a pass of records together report
+    // exactly what for_each_item reports. A damaged record is left out and
+    // counted each time a call comes across it. A receiver that merges a pass of covers before
+    // a pass of records has taken every delete this store knows before the
+    // first record, and one that is given a context's husks before its touch
+    // never has the touch lift the expiry of a record this store has already
+    // seen expire.
+    //
+    // Every 4 + length counts against max_bytes. The call stops before the
+    // item that would take what this call appended past max_bytes, except
+    // that the first item is appended whatever its size. done is set when
+    // the pass has nothing left; a call that stopped for size leaves it
+    // unset. A pass starts with a default cursor.
+    //
+    // It copies under one shared lock at a time and calls no outside code, so
+    // other threads read and write meanwhile. What is stored behind the
+    // cursor after it has passed is not reported; the caller gets that to the
+    // receiver another way. What is held throughout a pass is reported once.
+    size_t export_some(Cursor&, Export what, size_t max_bytes, std::string& out) const;
+    // The same for one context, named in the cursor's context before the
+    // first call: its husks with keys after the cursor's key, ascending, and
+    // then its touch when it holds one. done is set after the touch, or after
+    // the last husk when there is no touch.
+    size_t export_touch(Cursor&, size_t max_bytes, std::string& out) const;
     // The counters are read one by one, so while other threads write they may
-    // not be of the same moment. used is never over limit.
+    // not be of the same moment. used is never over limit, and it includes
+    // held.
     ClassUsage usage(unsigned class_index) const;
+    // Records held now, over every class.
+    uint64_t records() const;
     // Record tombstones, context tombstones and husks held now.
     uint64_t tombstone_count() const;
     // Times a held record was found not to match the tag it was stored with:
@@ -412,7 +565,11 @@ private:
     // One class's counters, shared by every stripe.
     struct ClassCounters {
         uint64_t limit = 0;
-        std::atomic<uint64_t> used{0}, records{0}, tombstones{0}, refused{0};
+        // held is the part of used that holds have taken.
+        std::atomic<uint64_t> used{0}, records{0}, tombstones{0}, refused{0}, held{0};
+
+        // Adds the bytes to used, or returns false when they do not fit.
+        bool take(uint64_t bytes);
     };
 
     // What one operation changes in one class. The operation notes here what it
@@ -430,6 +587,12 @@ private:
 
         // Takes the bytes from the class now, or returns false when they do not fit.
         bool reserve(uint64_t bytes);
+        // Makes the reservation at least this large: takes from the class only
+        // the part of the bytes that is not reserved already, or returns false
+        // when that part does not fit.
+        bool cover(uint64_t bytes);
+        // Adds bytes the class was already charged, a hold's, to the reservation.
+        void adopt(uint64_t bytes) { reserved_ += static_cast<int64_t>(bytes); }
         // Notes the bytes as added, reserving whatever part of the net so far is
         // not yet reserved. Notes nothing and returns false when that does not fit.
         bool charge(uint64_t bytes);
@@ -469,6 +632,12 @@ private:
                                Ledger&);
     // Removes the key's husk, if it holds one, and releases its charge.
     void drop_husk(Context&, std::string_view context, std::string_view key, Ledger&);
+    // The keep_until of the tombstone a remove at now leaves for a record with
+    // this effective expiry, before the tombstone it replaces is counted in.
+    int64_t removal_until(int64_t covered_expiry, int64_t now) const;
+    // The keep_until of the context tombstone a remove_context at now leaves:
+    // past everything the context holds.
+    int64_t cover_until(const Context&, int64_t now) const;
     // Replaces everything the context holds with one context tombstone.
     // Returns false, having stored nothing, when the context held nothing and
     // the tombstone does not fit.
@@ -480,7 +649,35 @@ private:
     // invalid unless the item is well formed and within the bounds at now.
     Status validate_item(const Item&, int64_t now) const;
     Status merge_item(Context&, const Item&, Ledger&);
-    void apply_touch(Stripe&, const Op&, int64_t now, Ledger&);
+    // merge with a ledger that starts with this many bytes already taken from
+    // the item's class and counted in its held.
+    Status merge_held(const Item&, int64_t now, uint64_t held);
+    // The bytes merging the item at now would take from its class: for a
+    // record what it costs beyond what it takes the place of, for every other
+    // kind what it adds beyond everything the merge frees. context is what
+    // the store holds for the item's context, or null when it holds nothing.
+    uint64_t need(const Context* context, const Item&, int64_t now) const;
+    // Takes need from the item's class into the hold. Returns no_room, having
+    // counted it, when the bytes do not fit.
+    Status hold_for(const Context* context, const Item&, int64_t now, Hold&);
+    // Returns whether the touch was stored.
+    bool apply_touch(Stripe&, const Op&, int64_t now, Ledger&);
+    // What is held, as the item for_each_item reports for it.
+    static Item floor_item(std::string_view context, const Tomb&);
+    static Item touch_item(std::string_view context, const Touch&);
+    static Item tomb_item(std::string_view context, std::string_view key, const Tomb&);
+    static Item husk_item(std::string_view context, std::string_view key, const Husk&);
+    static Item record_item(std::string_view context, std::string_view key, const Record&);
+    // Whether the record still matches the tag it was stored with. Counts it
+    // in corrupt_count when it does not.
+    bool sound(std::string_view context, std::string_view key, const Record&) const;
+    // Appends the context's items of this pass that lie after the cursor, as
+    // export_some does, and moves the cursor. Returns false when it stopped
+    // for size, and true when the context has nothing more for the pass.
+    // start is the size of out when the call began and count the items the
+    // call has appended so far.
+    bool export_context(const std::string& name, const Context&, Export what, size_t max_bytes,
+                        size_t start, Cursor&, std::string& out, size_t& count) const;
     // Charges the context's touch entry when the context holds no records and
     // releases the charge when it holds some. Called after the context's
     // records change.

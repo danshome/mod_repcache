@@ -119,6 +119,7 @@ if(BUILD_TESTING)
   rs_test(merge)
   rs_test(isolation)
   rs_test(damage)
+  rs_test(repl)
   # In-engine read and touch figure; built with the tests, not run by CTest.
   add_executable(rs_bench tests/rs_bench.cpp)
   target_link_libraries(rs_bench PRIVATE rstore)
