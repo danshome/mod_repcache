@@ -8,6 +8,7 @@
 //   hello            proto u16, node u16, generation u64, wall_ms u64, tolerance_s u32,
 //                    chunk_bytes u32, flags u8, member count u16, members u16 each, stores u16
 //   refuse, bye, rehandshake, rehandshake_ack    code u8
+//                    (bye 1 to 3, rehandshake 1 to 2, rehandshake_ack 0 to 1)
 //   ping, pong       wall_ms u64
 //   view             count u16, then node u16 and flags u8 each
 //   key_offer, key_ack    pin, 48 bytes
@@ -271,9 +272,13 @@ bool decode(const unsigned char* data, size_t length, size_t frame_limit, Msg& o
             break;
         }
         case Type::refuse:
-        case Type::bye:
-        case Type::rehandshake:
             m.code = r.u8();
+            break;
+        case Type::bye:
+            m.code = r.ranged(1, 3);
+            break;
+        case Type::rehandshake:
+            m.code = r.ranged(1, 2);
             break;
         case Type::rehandshake_ack:
             m.code = r.ranged(0, 1);
@@ -329,7 +334,7 @@ bool decode(const unsigned char* data, size_t length, size_t frame_limit, Msg& o
             break;
         case Type::xfail:
             m.round = r.u32();
-            m.code = r.u8();
+            m.code = r.ranged(1, 1);
             break;
         case Type::xchunk:
             m.round = r.u32();

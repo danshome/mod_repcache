@@ -1,12 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
+#include <new>
 #include <string>
 #include <vector>
 
 #include "rl_msg.hpp"
 #include "rs_check.hpp"
+
+// Every byte this program asks of the heap is counted, so a test can say how
+// much one call took.
+static size_t heap_asked = 0;
+// Reached through pointers the compiler cannot see through: once it inlines
+// one of a replaced pair and not the other, it reports the two as mismatched.
+static void* (*volatile heap_take)(size_t) = std::malloc;
+static void (*volatile heap_give)(void*) = std::free;
+
+void* operator new(size_t size) {
+    heap_asked += size;
+    if (void* p = heap_take(size ? size : 1)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[](size_t size) { return operator new(size); }
+void operator delete(void* p) noexcept { heap_give(p); }
+void operator delete(void* p, size_t) noexcept { heap_give(p); }
+void operator delete[](void* p) noexcept { heap_give(p); }
+void operator delete[](void* p, size_t) noexcept { heap_give(p); }
 
 namespace {
 
@@ -485,6 +506,59 @@ void ranges() {
     m.code = 0;
     CHECK(accepted(m));
 
+    m = sample(Type::bye);
+    for (uint8_t reason : {0, 4, 9, 255}) {
+        m.code = reason;
+        CHECK(refused(m));
+    }
+    for (uint8_t reason = 1; reason <= 3; ++reason) {
+        m.code = reason;
+        CHECK(accepted(m));
+    }
+
+    m = sample(Type::rehandshake);
+    for (uint8_t reason : {0, 3, 7, 255}) {
+        m.code = reason;
+        CHECK(refused(m));
+    }
+    for (uint8_t reason = 1; reason <= 2; ++reason) {
+        m.code = reason;
+        CHECK(accepted(m));
+    }
+
+    m = sample(Type::xfail);
+    for (uint8_t reason : {0, 2, 200, 255}) {
+        m.code = reason;
+        CHECK(refused(m));
+    }
+    m.code = 1;
+    CHECK(accepted(m));
+
+    // the same three as bytes on the wire: the reason is the last byte of each
+    CHECK(decodes(std::string("\x45\x03", 2)) && !decodes(std::string("\x45\x09", 2)));
+    CHECK(decodes(std::string("\x46\x01", 2)) && !decodes(std::string("\x46\x00", 2)));
+    CHECK(decodes(std::string("\x56\x00\x00\x00\x00\x00\x01\x01", 8)));
+    CHECK(!decodes(std::string("\x56\x00\x00\x00\x00\x00\x01\xc8", 8)));
+
+    // Left to the receiver, which answers each by rule: any reason of a refusal,
+    // and the node number 0 wherever a node number stands.
+    m = sample(Type::refuse);
+    for (uint8_t reason : {0, 1, 5, 6, 255}) {
+        m.code = reason;
+        CHECK(accepted(m));
+    }
+    m = sample(Type::hello);
+    m.node = 0;
+    CHECK(accepted(m));
+    m.members = {0, 1, 2};
+    CHECK(accepted(m));
+    m = sample(Type::commit);
+    m.members = {0, 4};
+    CHECK(accepted(m));
+    m = sample(Type::view);
+    m.view = {{0, 1}};
+    CHECK(accepted(m));
+
     for (Type type : {Type::xchunk, Type::write, Type::touches}) {
         m = sample(type);
         m.items = {blob(70, 1), blob(64, 2)};
@@ -523,6 +597,112 @@ void packed_items() {
     CHECK(out.items == one.items && out.packed.empty() && out.packed_count == 0);
 }
 
+// What one decode of the frame asks of the heap, and whether it took the frame.
+size_t asked_by_decode(const std::string& frame, bool& taken) {
+    rl::Msg out;
+    const size_t before = heap_asked;
+    taken = rl::decode(bytes(frame), frame.size(), frame.size(), out);
+    return heap_asked - before;
+}
+bool within(const std::string& frame, bool expect_taken) {
+    bool taken = false;
+    const size_t asked = asked_by_decode(frame, taken);
+    return taken == expect_taken && asked <= 2 * frame.size() + rl::decode_fixed;
+}
+// A frame refused before anything is sized by what it claims.
+bool refused_cheaply(const std::string& frame) {
+    bool taken = true;
+    const size_t asked = asked_by_decode(frame, taken);
+    return !taken && asked <= rl::decode_fixed;
+}
+
+std::string items_of(size_t count, size_t size) {
+    std::string out;
+    for (size_t i = 0; i < count; ++i) out += be32(static_cast<uint32_t>(size)) + blob(size, static_cast<unsigned char>(i));
+    return out;
+}
+
+void memory() {
+    {   // the counter sees what a string takes
+        const size_t before = heap_asked;
+        std::string s(1000, 'x');
+        CHECK(heap_asked - before >= s.size());
+    }
+
+    // Every kind of message, whole and cut short at every length.
+    for (Type type : all_types) {
+        std::string buf;
+        rl::encode(sample(type), buf);
+        CHECK(within(buf, true));
+        for (size_t n = 1; n < buf.size(); ++n) CHECK(within(buf.substr(0, n), false));
+    }
+
+    // Items of the smallest size cost the most beside their bytes: many of them,
+    // in each message that carries a list of items.
+    const size_t many = 2000;
+    const std::string small = items_of(many, rl::min_item);
+    const std::string xhead = header(Type::xchunk, 0, 1);
+    const std::string thead = std::string(1, static_cast<char>(Type::touches)) + be16(0);
+    const std::string whead = std::string(1, static_cast<char>(Type::write)) + be16(0);
+    CHECK(within(xhead + be32(many) + small, true));
+    CHECK(within(thead + be32(many) + small, true));
+    CHECK(within(whead + be16(many) + small, true));
+    // refused only at the last item, after room was made for all of them
+    std::string bad_last = xhead + be32(many) + small;
+    bad_last.resize(bad_last.size() - 1);
+    CHECK(within(bad_last, false));
+    std::string short_last = xhead + be32(many) + items_of(many - 1, rl::min_item) + be32(64) + blob(69, 1);
+    CHECK(within(short_last, false));
+    // one large item, and a spread of sizes
+    CHECK(within(xhead + be32(1) + items_of(1, 300000), true));
+    for (uint64_t seed = 1; seed <= 50; ++seed) {
+        Generator g(seed);
+        const size_t count = g.below(200);
+        std::string frame = thead + be32(static_cast<uint32_t>(count));
+        for (size_t i = 0; i < count; ++i) frame += items_of(1, rl::min_item + g.below(400));
+        CHECK(within(frame, true));
+    }
+
+    // A count the bytes cannot hold is refused before room is made for it,
+    // however long the frame is.
+    CHECK(refused_cheaply(xhead + be32(many + 1) + small));
+    CHECK(refused_cheaply(xhead + be32(0xFFFFFFFFu) + small));
+    CHECK(refused_cheaply(thead + be32(many + 1) + small));
+    CHECK(refused_cheaply(whead + be16(many + 1) + small));
+    CHECK(refused_cheaply(whead + be16(0xFFFF) + small));
+    CHECK(refused_cheaply(std::string(1, static_cast<char>(Type::view)) + be16(65) + std::string(65 * 3, '\1')));
+    CHECK(refused_cheaply(std::string(1, static_cast<char>(Type::view)) + be16(64) + std::string(64 * 3 - 1, '\1')));
+    CHECK(refused_cheaply(hello_with_members(65)));
+    const std::string chead = std::string(1, static_cast<char>(Type::commit)) + be16(0) + std::string(14, '\1');
+    CHECK(refused_cheaply(chead + std::string(1, '\x40') + std::string(128, '\1')));
+    CHECK(refused_cheaply(chead + std::string(1, '\x3f') + std::string(125, '\1')));
+    // over the frame limit: nothing is read at all
+    const std::string full = xhead + be32(many) + small;
+    rl::Msg out;
+    const size_t before = heap_asked;
+    CHECK(!rl::decode(bytes(full), full.size(), full.size() - 1, out));
+    CHECK(heap_asked - before <= rl::decode_fixed);
+
+    // The lists that are not items, at their longest.
+    rl::Msg m = sample(Type::view);
+    m.view.clear();
+    for (uint16_t i = 0; i < 64; ++i) m.view.push_back({static_cast<uint16_t>(i + 1), 1});
+    std::string buf;
+    rl::encode(m, buf);
+    CHECK(within(buf, true));
+    CHECK(within(hello_with_members(64), true));
+    m = sample(Type::commit);
+    m.members = ascending(63);
+    buf.clear();
+    rl::encode(m, buf);
+    CHECK(within(buf, true));
+    m = sample(Type::store_hello);
+    m.name = std::string(64, 'n');
+    buf.clear();
+    rl::encode(m, buf);
+    CHECK(within(buf, true));
+}
+
 void flipped_bits() {
     const size_t types = sizeof(all_types) / sizeof(all_types[0]);
     for (uint64_t seed = 1; seed <= 200; ++seed) {
@@ -547,6 +727,7 @@ int main() {
     hostile_counts();
     ranges();
     packed_items();
+    memory();
     flipped_bits();
     return 0;
 }

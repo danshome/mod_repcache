@@ -55,6 +55,20 @@ void encode(const Msg&, std::string& out);
 // Never reads past `length`, and sizes nothing from a count before checking
 // that the frame is long enough to hold that many. Items are returned still
 // encoded in `items`; `packed` is left empty.
+//
+// A code is held to the values its type defines, with two exceptions that are
+// left to the receiver because it answers them by rule rather than by dropping
+// the frame: the reason of `refuse`, and node numbers (the `node` and members
+// of `hello`, the voters of `commit`, the nodes of `view`), where 0 decodes
+// although no node has that number.
+//
+// Memory: what decode allocates is the content it copies out of the frame,
+// never more than `length` bytes, and the objects that hold it: one string per
+// item and one list entry per member, voter or view entry. An item is at least
+// 4 + min_item bytes of the frame, so the whole stays under 2 * `length` plus
+// decode_fixed bytes whether the frame is accepted or not. A frame refused for
+// a count it is too short for, or one over its limit, costs decode_fixed at most.
+constexpr size_t decode_fixed = 512;
 bool decode(const unsigned char* data, size_t length, size_t frame_limit, Msg& out);
 
 }  // namespace rl
