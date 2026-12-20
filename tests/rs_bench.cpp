@@ -27,7 +27,11 @@
 namespace {
 
 constexpr int64_t now_seconds = 1000;
-constexpr int64_t lifetime = 1000000;
+constexpr int64_t lifetime = 3600;  // inside the store's default max_lifetime
+// The most cycle times kept, shared out evenly between the threads. A thread
+// that runs more cycles than its share keeps an even sample of them, so
+// neither a long run nor many threads need more memory than this.
+constexpr size_t most_samples = size_t{1} << 24;
 constexpr uint64_t create_ms = 1000000, touch_ms = 2000000;
 const std::string key = "k";
 
@@ -45,9 +49,11 @@ bool parse(const char* text, unsigned long maximum, unsigned long& out) {
     return true;
 }
 
-struct Result {
-    std::vector<uint32_t> nanos;  // one entry per cycle
-    uint64_t errors = 0;
+// One thread's results, on cache lines of its own so that the threads'
+// counters do not share one.
+struct alignas(64) Result {
+    std::vector<uint32_t> nanos;  // cycle times: all of them up to the thread's share, then a sample
+    uint64_t cycles = 0, errors = 0;
 };
 
 void work(rs::Store& store, unsigned thread, unsigned threads, unsigned contexts, size_t value_bytes,
@@ -55,7 +61,9 @@ void work(rs::Store& store, unsigned thread, unsigned threads, unsigned contexts
     rs::Clock clock(static_cast<uint16_t>(thread + 1));
     Generator random(thread);
     const unsigned share = (contexts - thread + threads - 1) / threads;  // contexts i with i % threads == thread
-    result.nanos.reserve(1u << 20);
+    Generator sampler(1000 + thread);
+    const size_t samples = most_samples / threads;  // at least 16384: there are at most 1024 threads
+    result.nanos.reserve(samples);  // all of it now, so the loop never allocates
     while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
     using steady = std::chrono::steady_clock;
     const auto end = steady::now() + duration;
@@ -71,7 +79,15 @@ void work(rs::Store& store, unsigned thread, unsigned threads, unsigned contexts
         const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(steady::now() - begin).count();
         if (read.status != rs::Status::ok || read.value.size() != value_bytes || status != rs::Status::ok)
             ++result.errors;
-        result.nanos.push_back(static_cast<uint32_t>(std::min<int64_t>(elapsed, UINT32_MAX)));
+        const uint32_t nanos = static_cast<uint32_t>(std::min<int64_t>(elapsed, UINT32_MAX));
+        ++result.cycles;
+        if (result.nanos.size() < samples) {
+            result.nanos.push_back(nanos);
+        } else {
+            // Every cycle so far has the same chance of being among those kept.
+            const uint64_t slot = sampler.next() % result.cycles;
+            if (slot < samples) result.nanos[slot] = nanos;
+        }
     }
 }
 
@@ -130,14 +146,15 @@ int main(int argc, char** argv) {
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 
     std::vector<uint32_t> all;
-    uint64_t errors = 0;
+    uint64_t cycles = 0, errors = 0;
     for (auto& result : results) {
+        cycles += result.cycles;
         errors += result.errors;
         all.insert(all.end(), result.nanos.begin(), result.nanos.end());
     }
     std::sort(all.begin(), all.end());
     std::printf("%lu,%lu,%lu,%.0f,%.2f,%.2f,%.2f,%llu\n", threads, contexts, value_bytes,
-                static_cast<double>(all.size()) / elapsed, percentile_us(all, 0.50), percentile_us(all, 0.99),
+                static_cast<double>(cycles) / elapsed, percentile_us(all, 0.50), percentile_us(all, 0.99),
                 percentile_us(all, 0.999), static_cast<unsigned long long>(errors));
     return errors > 0 ? 1 : 0;
 }
