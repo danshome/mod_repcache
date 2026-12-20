@@ -75,6 +75,7 @@ struct Peer {
     uint64_t taken_at = 0;        // mono_ms a frame was last taken from the peer, or the link came up
     uint64_t sent_at = 0;         // mono_ms a frame was last queued for the peer or taken by the carrier
     uint64_t pulled_at = 0;       // mono_ms the carrier last took a frame for the peer
+    uint64_t stream_at = 0;       // mono_ms the peer last sent a frame of a round of any store, or the link came up
     Cause refusal = Cause::none;  // the link-level refusal remembered for this peer
     uint32_t tolerance_s = 0;     // from the peer's hello
     size_t members = 0;           // how many members the peer's hello listed
@@ -129,7 +130,8 @@ struct StoreLink {
     uint8_t peer_flags = 0;         // the flags of the peer's latest store hello
     Round round;                    // the current round
     bool ended = false;             // an xend has come on this link
-    bool provisional = false;       // this node's latest xend on this link was provisional
+    bool provisional = false;       // this node's latest xend on this link was provisional, or was made so since
+    bool late = false;              // an item from another link was stored while this node's stream was on its way
     bool reopen = false;            // this node opens the next round as soon as it may
     bool force = false;             // and its next store hello asks for a copy
     bool synced = false;            // see Hosted::synced_at
@@ -159,7 +161,18 @@ struct Hosted {
     // xend through); otherwise the mono_ms that last held, or the engine's
     // start when it never did.
     std::vector<uint64_t> synced_at;
+    // For each peer: whether it has still to take this store's copy, because
+    // it was in step with a served copy this store gave up for another
+    // peer's. What it holds is of the copy given up, so until it has begun
+    // to take the new one the records it streams are passed over. It
+    // outlasts the link.
+    std::vector<uint8_t> follow;
 };
+
+// The values of Hosted::follow.
+constexpr uint8_t follow_none = 0;   // nothing is asked of the peer
+constexpr uint8_t follow_due = 1;    // it is asked for a copy round as soon as this store is Serving
+constexpr uint8_t follow_told = 2;   // this node's store hello of that round is sent
 
 struct Impl {
     Impl(NodeSpec, Host&, Now);
@@ -265,13 +278,23 @@ struct Impl {
     bool on_xend(Peer&, const Msg&, Now);
     bool on_xfail(Peer&, const Msg&, Now);
     bool on_write(Peer&, const Msg&, Now);
-    // Merges items a peer sent. False when one of them made this node drop
-    // the link.
-    bool merge_items(size_t store, Peer&, const std::vector<std::string>& items, Now);
+    // Merges items a peer sent, in a stream or as a write. False when one of
+    // them made this node drop the link.
+    bool merge_items(size_t store, Peer&, const std::vector<std::string>& items, bool stream, Now);
     // A merge of the round found no room, on this side when `here`.
     void fail_round(size_t store, Peer&, bool here, Now);
     // Reports the round once both xend are through.
     void finish(size_t store, Peer&, Now);
+    // The peer has sent something of the round.
+    void heard(Peer&, Round&, Now);
+    // Whether this node's next store hello to the peer asks for a copy. The
+    // answer is taken: what was noted for the link is cleared.
+    bool take_force(size_t store, const Peer&);
+    // The store is taking a peer's copy in a round that is still open.
+    bool taking(const Hosted&) const;
+    // A Joining store has stored an item that came from this peer: the
+    // streams it sent to its other peers that do not serve lack it.
+    void stored_from(size_t store, const Peer&);
     // The next frame the store has for the peer beside what is queued.
     bool store_frame(size_t store, Peer&, std::string& out, Now);
     // Whether the store's xend to this peer would have to be provisional:

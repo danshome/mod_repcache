@@ -183,14 +183,42 @@ bool Impl::start_round(size_t store, Peer& p, Now now) {
         drop(p, Cause::exchange_stalled, now);
         return false;
     }
-    const bool force = l.force;
+    const bool force = take_force(store, p);
     const uint32_t number = l.round.number + 1;
-    l.force = false;
     l.reopen = false;
+    l.late = false;
     l.round = Round{};
     l.round.number = number;
     l.round.in_at = now.mono_ms;
     return send_store_hello(store, p, force, now);
+}
+
+bool Impl::take_force(size_t store, const Peer& p) {
+    Hosted& s = stores[store];
+    StoreLink& l = s.links[slot(p)];
+    bool force = l.force;
+    l.force = false;
+    // A peer that has still to take this store's copy is asked for a copy
+    // round once the copy is whole and served: then this side keeps.
+    uint8_t& follow = s.follow[slot(p)];
+    if (follow != follow_none && s.state == State::serving && !taking(s)) {
+        follow = follow_told;
+        force = true;
+    }
+    return force;
+}
+
+bool Impl::taking(const Hosted& s) const {
+    for (const StoreLink& l : s.links) {
+        const Round& r = l.round;
+        if (r.number != 0 && r.mode == Mode::copy && !r.keeper && !over(r)) return true;
+    }
+    return false;
+}
+
+void Impl::heard(Peer& p, Round& r, Now now) {
+    r.in_at = now.mono_ms;
+    p.stream_at = now.mono_ms;
 }
 
 void Impl::got_hello(size_t store, Peer& p, const Msg& m, Now now) {
@@ -200,7 +228,7 @@ void Impl::got_hello(size_t store, Peer& p, const Msg& m, Now now) {
     l.round.hello_got = true;
     l.round.peer_state = m.code;
     l.round.peer_flags = m.flags;
-    l.round.in_at = now.mono_ms;
+    heard(p, l.round, now);
     if (l.round.hello_sent) begin_round(store, p, now);
 }
 
@@ -208,7 +236,12 @@ void Impl::begin_round(size_t store, Peer& p, Now now) {
     Hosted& s = stores[store];
     Round& r = s.links[slot(p)].round;
     decide(r, spec.node, p.node);
-    if (r.mode == Mode::none) return;
+    if (r.mode == Mode::none) {
+        // A copy round the peer was asked for did not come about; it is
+        // asked for again.
+        if (s.follow[slot(p)] == follow_told) s.follow[slot(p)] = follow_due;
+        return;
+    }
     // A store that was never Serving and is about to merge a copy that has
     // been out of step too long must not serve the result if a current copy
     // can be had instead. It is marked before any item of the round is
@@ -224,6 +257,7 @@ void Impl::begin_round(size_t store, Peer& p, Now now) {
 
 void Impl::discard_copy(size_t store, Peer& p, Now now) {
     Hosted& s = stores[store];
+    const bool served = s.seeded;
     if (s.state == State::serving) set_state(store, State::joining, Cause::stale_copy, now);
     host.event(Event::copy_discarded, static_cast<unsigned>(store), p.node, s.store->records(), 0);
     s.store = std::make_shared<rs::Store>(spec.stores[store].config);
@@ -234,9 +268,28 @@ void Impl::discard_copy(size_t store, Peer& p, Now now) {
     s.merged = false;
     s.reset_at = now.mono_ms;
     s.wait_until = now.mono_ms + spec.timing.startup_wait;
-    // What the other peers were told of this store no longer holds.
-    for (Peer& other : peers)
-        if (&other != &p && engaged(s, other)) s.links[slot(other)].reopen = true;
+    // The peer whose copy is taken has nothing to take from this store.
+    s.follow[slot(p)] = follow_none;
+    for (Peer& other : peers) {
+        if (&other == &p || !engaged(s, other)) continue;
+        StoreLink& l = s.links[slot(other)];
+        const Round& r = l.round;
+        // A peer that exchanged with the served copy given up here holds
+        // what that copy held, and is no fitter to be merged with the copy
+        // taken in its place: merged, it would bring back records whose
+        // deletes the keeper has forgotten. It has to take the new copy too.
+        // Between two stores that serve, the lower node keeps, so only a
+        // higher node can be made to; a lower one, if its copy is as unfit,
+        // takes the keeper's itself and then makes this node take again.
+        const bool shared = served && l.announced && r.hello_got && streams(r) &&
+                            !(r.mode == Mode::copy && !r.keeper) && l.peer_state != frozen;
+        if (shared && other.node > spec.node && s.follow[slot(other)] == follow_none)
+            s.follow[slot(other)] = follow_due;
+        // What the peer was told of the store no longer holds. The round
+        // that follows still brings the deletes of a peer that has to take
+        // the copy, which are as good as any.
+        l.reopen = true;
+    }
 }
 
 void Impl::forget(size_t store, Peer& p) {
@@ -271,9 +324,9 @@ bool Impl::on_round_hello(Peer& p, const Msg& m, Now now) {
     if (!l.round.hello_sent || !l.round.hello_got || l.round.number == UINT32_MAX ||
         m.round != l.round.number + 1)
         return false;
-    const bool force = l.force;
-    l.force = false;
+    const bool force = take_force(store, p);
     l.reopen = false;
+    l.late = false;
     l.round = Round{};
     l.round.number = m.round;
     if (!send_store_hello(store, p, force, now)) return true;
@@ -299,7 +352,9 @@ bool Impl::on_xbegin(Peer& p, const Msg& m, Now now) {
     const uint8_t expected = r.mode == Mode::merge ? mode_merge : (r.keeper ? mode_take : mode_keep);
     if (r.begin_got || m.code != expected) return false;
     r.begin_got = true;
-    r.in_at = now.mono_ms;
+    heard(p, r, now);
+    // A peer that takes this store's copy has given its own up by now.
+    if (r.mode == Mode::copy && r.keeper) stores[static_cast<size_t>(mine)].follow[slot(p)] = follow_none;
     return true;
 }
 
@@ -314,8 +369,8 @@ bool Impl::on_xchunk(Peer& p, const Msg& m, Now now) {
     if ((r.mode == Mode::copy && r.keeper) || m.items.empty()) return false;
     if (!chunk_rule(m, spec.chunk_bytes)) return false;
     r.got += m.items.size();
-    r.in_at = now.mono_ms;
-    merge_items(static_cast<size_t>(mine), p, m.items, now);
+    heard(p, r, now);
+    merge_items(static_cast<size_t>(mine), p, m.items, true, now);
     return true;
 }
 
@@ -328,7 +383,7 @@ bool Impl::on_xend(Peer& p, const Msg& m, Now now) {
     if (!r.begin_got || r.end_got || r.fail_got || m.count != r.got) return false;
     r.end_got = true;
     r.provisional_got = (m.flags & 0x01) != 0;
-    r.in_at = now.mono_ms;
+    heard(p, r, now);
     l.ended = true;
     finish(static_cast<size_t>(mine), p, now);
     return true;
@@ -343,7 +398,7 @@ bool Impl::on_xfail(Peer& p, const Msg& m, Now now) {
     // starts empty.
     if (r.mode != Mode::merge || !r.begin_got || r.fail_got) return false;
     r.fail_got = true;
-    r.in_at = now.mono_ms;
+    heard(p, r, now);
     fail_round(static_cast<size_t>(mine), p, false, now);
     return true;
 }
@@ -354,7 +409,7 @@ bool Impl::on_write(Peer& p, const Msg& m, Now now) {
     Round& r = stores[static_cast<size_t>(mine)].links[slot(p)].round;
     // What the peer writes while its stream is on its way is part of what
     // it sends.
-    if (streams(r) && !over(r)) r.in_at = now.mono_ms;
+    if (streams(r) && !over(r)) heard(p, r, now);
     // The side that takes a copy gives up all it holds, and with it what it
     // wrote before it learned that it takes one. Those writes come after its
     // store hello of the round and before its xbegin. They are passed over
@@ -363,15 +418,16 @@ bool Impl::on_write(Peer& p, const Msg& m, Now now) {
     // made of it. What came before that store hello was merged before this
     // node's stream began, and is sent with it.
     if (r.mode == Mode::copy && r.keeper && !r.begin_got) return true;
-    merge_items(static_cast<size_t>(mine), p, m.items, now);
+    merge_items(static_cast<size_t>(mine), p, m.items, false, now);
     return true;
 }
 
-bool Impl::merge_items(size_t store, Peer& p, const std::vector<std::string>& items, Now now) {
+bool Impl::merge_items(size_t store, Peer& p, const std::vector<std::string>& items, bool stream, Now now) {
     Hosted& s = stores[store];
     const rs::Config& c = spec.stores[store].config;
     const int64_t seconds = static_cast<int64_t>(now.wall_ms / 1000);
     const uint64_t tolerance = static_cast<uint64_t>(c.clock_tolerance) * 1000 + 999;
+    bool noted = false;
     for (const std::string& bytes : items) {
         rs::Item item;
         size_t used = 0;
@@ -394,8 +450,17 @@ bool Impl::merge_items(size_t store, Peer& p, const std::vector<std::string>& it
         if (round.failed && streams(round) && !over(round) &&
             (item.kind == rs::Item::record || item.kind == rs::Item::touch))
             continue;
+        // Nor are the records a peer streams that has still to take this
+        // store's copy: they are of the copy that was given up. What such a
+        // peer writes meanwhile is stored, as it is by every other node the
+        // peer sends it to.
+        if (stream && s.follow[slot(p)] != follow_none &&
+            (item.kind == rs::Item::record || item.kind == rs::Item::touch))
+            continue;
         const rs::Status merged = s.store->merge(item, seconds);
         if (merged == rs::Status::ok) {
+            if (!noted) stored_from(store, p);
+            noted = true;
             s.merged = true;
             continue;
         }
@@ -423,6 +488,37 @@ bool Impl::merge_items(size_t store, Peer& p, const std::vector<std::string>& it
         }
     }
     return true;
+}
+
+void Impl::stored_from(size_t store, const Peer& from) {
+    Hosted& s = stores[store];
+    // Only what a Serving peer sends counts here. Between stores that are
+    // all Joining the rule would never come to rest: every round stores
+    // something, were it only a delete both sides hold already.
+    if (s.state != State::joining || s.links[slot(from)].peer_state != serving) return;
+    // A peer that is not Serving may become so on this node's word alone,
+    // once this node serves, with what the round between the two gave it. A
+    // stream that has ended lacks the item, and one that is on its way may
+    // be past its place: either is made provisional, and the round is run
+    // again when no more can come. A peer that serves is sent what its
+    // other peers hold by them, with one exception: the peer whose copy this
+    // store is taking, when the item comes from a lower node. That round
+    // sends the keeper nothing, the keeper may have passed over what the
+    // sender streams, and between stores that serve the lower node's copy
+    // is the one that is kept, so the keeper is to hold what it holds. What
+    // a higher node sent is not passed back: its copy may be one the keeper
+    // was right to pass over.
+    for (const Peer& other : peers) {
+        if (&other == &from || !accepted(s, other)) continue;
+        StoreLink& l = s.links[slot(other)];
+        if (!streams(l.round)) continue;
+        const bool taken_from = l.round.mode == Mode::copy && !l.round.keeper && from.node < other.node;
+        if (l.peer_state == serving && !taken_from) continue;
+        if (l.round.end_sent)
+            l.provisional = true;
+        else if (l.round.out != Out::begin)   // a stream that has not begun will carry the item
+            l.late = true;
+    }
 }
 
 void Impl::fail_round(size_t store, Peer& p, bool here, Now) {
@@ -517,7 +613,8 @@ bool Impl::store_frame(size_t store, Peer& p, std::string& out, Now now) {
                 m.count = r.sent;
                 // More may still reach this node over another link; the peer
                 // must not take what it was sent for all there is.
-                l.provisional = s.state == State::joining && awaiting_other(store, p);
+                l.provisional = l.late || (s.state == State::joining && awaiting_other(store, p));
+                l.late = false;
                 m.flags = l.provisional ? 0x01 : 0x00;
                 r.end_sent = true;
                 r.out = Out::done;
@@ -679,6 +776,12 @@ void Impl::review(Now now) {
                 // What was sent as provisional is sent again once nothing
                 // more can reach this node over another link.
                 if (l.provisional && r.finished && !awaiting_other(store, p)) l.reopen = true;
+                // A peer that has still to take this store's copy is asked
+                // to, now that the copy is whole and served. A Frozen one
+                // opens a round itself when it has thawed.
+                if (s.follow[k] == follow_due && s.state == State::serving && l.announced &&
+                    l.peer_state != frozen && !taking(s))
+                    l.reopen = true;
                 if (l.reopen && r.hello_sent && r.hello_got) {
                     start_round(store, p, now);
                     again = true;
@@ -703,11 +806,16 @@ void Impl::join_tick(Now now) {
             const Round& r = s.links[k].round;
             if (!live(p.phase) || r.number == 0 || over(r)) continue;
             bool stalled = false;
+            // What the peer still owes this round is waited for as long as
+            // it sends something of any round on the link: it sends the
+            // streams of its stores one after the other, so a round whose
+            // turn has not come hears nothing of its own meanwhile.
+            const uint64_t heard_at = std::max(r.in_at, p.stream_at);
             if (!r.hello_got) {
                 // The answer to round 1 has the wait for store hellos.
-                stalled = r.number > 1 && since(now, r.in_at) >= stall;
+                stalled = r.number > 1 && since(now, heard_at) >= stall;
             } else if (streams(r)) {
-                if (!r.end_got && !r.fail_got && since(now, r.in_at) >= stall) stalled = true;
+                if (!r.end_got && !r.fail_got && since(now, heard_at) >= stall) stalled = true;
                 if (!r.end_sent && !r.fail_sent && since(now, std::max(r.out_at, p.pulled_at)) >= stall)
                     stalled = true;
             }
@@ -731,10 +839,11 @@ uint64_t Impl::join_deadline() const {
             if (r.number == 0 || over(r)) continue;
             open = true;
             if (!live(p.phase)) continue;
+            const uint64_t heard_at = std::max(r.in_at, p.stream_at);
             if (!r.hello_got) {
-                if (r.number > 1) earliest = std::min(earliest, r.in_at + stall);
+                if (r.number > 1) earliest = std::min(earliest, heard_at + stall);
             } else if (streams(r)) {
-                if (!r.end_got && !r.fail_got) earliest = std::min(earliest, r.in_at + stall);
+                if (!r.end_got && !r.fail_got) earliest = std::min(earliest, heard_at + stall);
                 if (!r.end_sent && !r.fail_sent)
                     earliest = std::min(earliest, std::max(r.out_at, p.pulled_at) + stall);
             }

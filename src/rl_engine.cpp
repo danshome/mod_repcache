@@ -222,6 +222,7 @@ Impl::Impl(NodeSpec given, Host& h, Now now)
         by_wire.push_back(static_cast<int>(i));
         s.links.resize(peers.size());
         s.synced_at.assign(peers.size(), now.mono_ms);
+        s.follow.assign(peers.size(), follow_none);
         s.swept_at = now.mono_ms;
         s.reset_at = now.mono_ms;
         s.wait_until = now.mono_ms + spec.timing.startup_wait;
@@ -298,7 +299,22 @@ void Impl::lose(Peer& p, bool farewell) {
         Hosted& s = stores[static_cast<size_t>(i)];
         // From here on the two stores are no longer in step.
         if (s.links[slot(p)].synced) s.synced_at[slot(p)] = at.mono_ms;
+        // A copy that was being taken over this link stays a part of one.
+        // The store then holds less than the peers that were to take it
+        // after, so nothing is asked of them any more and their records are
+        // merged again, in a round of their own.
+        const Round& r = s.links[slot(p)].round;
+        if (r.number != 0 && r.mode == Mode::copy && !r.keeper && !r.finished) {
+            for (size_t k = 0; k < peers.size(); ++k) {
+                if (s.follow[k] == follow_none) continue;
+                s.follow[k] = follow_none;
+                s.links[k].reopen = true;
+            }
+        }
         s.links[slot(p)] = StoreLink{};
+        // A copy round the peer was asked for went with the link, and is
+        // asked for again on the next.
+        if (s.follow[slot(p)] == follow_told) s.follow[slot(p)] = follow_due;
     }
     p.owed = 0;
     p.announced = 0;
@@ -490,6 +506,7 @@ void Engine::link_up(uint16_t peer, Now now) {
     p->deadline = now.mono_ms + e.spec.timing.peer_wait;
     p->taken_at = now.mono_ms;
     p->pulled_at = now.mono_ms;
+    p->stream_at = now.mono_ms;
     e.send_link(*p, e.hello(now), now);
 }
 
