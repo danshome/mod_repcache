@@ -86,10 +86,13 @@ void Stream::feed(const Byte* data, size_t n) {
         impl->eof = true;
         return;
     }
-    // A delayed consumer can leave a frame waiting. Bound the input BIO
-    // even if the caller continues feeding before taking that frame.
+    // While one frame waits, allow one more in encrypted form plus one
+    // feed. Our writer sends the 8-byte header separately, then 16 KiB
+    // chunks. Each TLS 1.3 record adds a 5-byte header, type and 16-byte tag.
+    const uint64_t records = 1 + (uint64_t{impl->limit} + 16383) / 16384;
+    const uint64_t encrypted = 8 + uint64_t{impl->limit} + 22 * records;
     require(!closed() && data && n <= 16384 &&
-            BIO_ctrl_pending(impl->input) <= impl->limit, "invalid encrypted input");
+            BIO_ctrl_pending(impl->input) <= encrypted + (16384 - n), "invalid encrypted input");
     require(BIO_write(impl->input, data, static_cast<int>(n)) == static_cast<int>(n),
             "invalid encrypted input");
     impl->advance();

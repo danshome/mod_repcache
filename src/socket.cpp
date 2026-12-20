@@ -323,8 +323,17 @@ Wake::Wake() {
 }
 
 void Wake::signal() {
-    Byte byte = 1;
-    require(send_now(channel, &byte, 1) >= 0, "wake failed");
+    // Unlike the stream writer there is no pending suffix to retry on
+    // the next poll. An interruption must not silently lose this signal.
+    const char byte = 1;
+    for (;;) {
+        if (::send(handle(channel.get()), &byte, 1, 0) == 1) return;
+#ifdef _WIN32
+        require(WSAGetLastError() == WSAEINTR, "wake failed");
+#else
+        require(errno == EINTR, "wake failed");
+#endif
+    }
 }
 
 void Wake::drain() {

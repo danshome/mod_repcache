@@ -22,7 +22,8 @@ static void pump(Stream& a, Stream& b, size_t step) {
 }
 
 static void frames(const Identity& a, const Identity& b, size_t step) {
-    Stream server(a, true, b.pin, {}, 1 << 20), client(b, false, a.pin, {}, 1 << 20);
+    // Hold the first frame while a full-size second frame arrives in pieces.
+    Stream server(a, true, b.pin, {}, 300000), client(b, false, a.pin, {}, 1 << 20);
     CHECK(!client.can_send() && !server.established());
     pump(server, client, step);
     CHECK(server.established() && client.established());
