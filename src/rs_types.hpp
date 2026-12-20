@@ -2,6 +2,8 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace rs {
 
@@ -34,6 +36,33 @@ struct Item {
     Stamp incarnation;                // record only: stamp of its create
     Stamp stamp;                      // record: value stamp; tombstones and touch: their own stamp
     int64_t keep_until = 0;           // tombstones only
+};
+
+// A budget class: a byte budget and the largest value a record may hold.
+struct ClassConfig {
+    std::string name;
+    uint64_t bytes;
+    uint32_t max_value;
+};
+
+struct Config {
+    std::string binding;                                     // 1..255 bytes
+    std::vector<ClassConfig> classes;                        // at least one
+    std::vector<std::pair<std::string, unsigned>> contexts;  // exact context name -> class index
+    unsigned default_class = 0;                              // every other context
+    uint32_t max_context = 255, max_key = 1024;
+    int64_t tombstone_seconds = 0;                           // required, > 0
+    int64_t clock_tolerance = 5;
+};
+
+// One operation on the store. The stamp is assigned by the caller's Clock.
+struct Op {
+    enum Kind : uint8_t { create = 1, update, remove, remove_context, touch };
+    Kind kind = create;
+    std::string context, key, value;
+    int64_t expires = 0;
+    int32_t expected_version = 0;  // update only; 0 means unconditional
+    Stamp stamp;
 };
 
 // Hybrid logical clock. Not thread-safe; the caller supplies wall time.
