@@ -604,10 +604,18 @@ size_t asked_by_decode(const std::string& frame, bool& taken) {
     taken = rl::decode(bytes(frame), frame.size(), frame.size(), out);
     return heap_asked - before;
 }
-bool within(const std::string& frame, bool expect_taken) {
+// The most that holding one item may take beside the item's own bytes: the
+// string object, and what a library adds to a string's storage (a terminator,
+// rounding up, a record for checked iterators).
+const size_t holder = sizeof(std::string) + 32;
+// Two bounds on a frame that carries, or claims and has room for, `items`
+// items. The frame's bytes are copied at most once and nothing is taken beside
+// them but one holder per item; and the whole is under twice the frame.
+bool within(const std::string& frame, size_t items, bool expect_taken) {
     bool taken = false;
     const size_t asked = asked_by_decode(frame, taken);
-    return taken == expect_taken && asked <= 2 * frame.size() + rl::decode_fixed;
+    return taken == expect_taken && asked <= frame.size() + items * holder + rl::decode_fixed &&
+           asked <= 2 * frame.size() + rl::decode_fixed;
 }
 // A frame refused before anything is sized by what it claims.
 bool refused_cheaply(const std::string& frame) {
@@ -631,10 +639,11 @@ void memory() {
 
     // Every kind of message, whole and cut short at every length.
     for (Type type : all_types) {
+        const size_t items = sample(type).items.size();
         std::string buf;
         rl::encode(sample(type), buf);
-        CHECK(within(buf, true));
-        for (size_t n = 1; n < buf.size(); ++n) CHECK(within(buf.substr(0, n), false));
+        CHECK(within(buf, items, true));
+        for (size_t n = 1; n < buf.size(); ++n) CHECK(within(buf.substr(0, n), items, false));
     }
 
     // Items of the smallest size cost the most beside their bytes: many of them,
@@ -644,23 +653,31 @@ void memory() {
     const std::string xhead = header(Type::xchunk, 0, 1);
     const std::string thead = std::string(1, static_cast<char>(Type::touches)) + be16(0);
     const std::string whead = std::string(1, static_cast<char>(Type::write)) + be16(0);
-    CHECK(within(xhead + be32(many) + small, true));
-    CHECK(within(thead + be32(many) + small, true));
-    CHECK(within(whead + be16(many) + small, true));
+    CHECK(within(xhead + be32(many) + small, many, true));
+    CHECK(within(thead + be32(many) + small, many, true));
+    CHECK(within(whead + be16(many) + small, many, true));
     // refused only at the last item, after room was made for all of them
     std::string bad_last = xhead + be32(many) + small;
     bad_last.resize(bad_last.size() - 1);
-    CHECK(within(bad_last, false));
+    CHECK(within(bad_last, many, false));
     std::string short_last = xhead + be32(many) + items_of(many - 1, rl::min_item) + be32(64) + blob(69, 1);
-    CHECK(within(short_last, false));
-    // one large item, and a spread of sizes
-    CHECK(within(xhead + be32(1) + items_of(1, 300000), true));
+    CHECK(within(short_last, many, false));
+    // large items are copied once: beside their bytes there is one holder each
+    CHECK(within(xhead + be32(1) + items_of(1, 300000), 1, true));
+    CHECK(within(thead + be32(3) + items_of(3, 100000), 3, true));
+    CHECK(within(whead + be16(3) + items_of(3, 100000), 3, true));
+    rl::Msg large = sample(Type::propose);
+    large.items = {blob(300000, 9)};
+    std::string proposal;
+    rl::encode(large, proposal);
+    CHECK(within(proposal, 1, true));
+    // a spread of sizes
     for (uint64_t seed = 1; seed <= 50; ++seed) {
         Generator g(seed);
         const size_t count = g.below(200);
         std::string frame = thead + be32(static_cast<uint32_t>(count));
         for (size_t i = 0; i < count; ++i) frame += items_of(1, rl::min_item + g.below(400));
-        CHECK(within(frame, true));
+        CHECK(within(frame, count, true));
     }
 
     // A count the bytes cannot hold is refused before room is made for it,
@@ -683,24 +700,25 @@ void memory() {
     CHECK(!rl::decode(bytes(full), full.size(), full.size() - 1, out));
     CHECK(heap_asked - before <= rl::decode_fixed);
 
-    // The lists that are not items, at their longest.
+    // The lists that are not items, at their longest: no holders, so the frame's
+    // length and the fixed part cover them.
     rl::Msg m = sample(Type::view);
     m.view.clear();
     for (uint16_t i = 0; i < 64; ++i) m.view.push_back({static_cast<uint16_t>(i + 1), 1});
     std::string buf;
     rl::encode(m, buf);
-    CHECK(within(buf, true));
-    CHECK(within(hello_with_members(64), true));
+    CHECK(within(buf, 0, true));
+    CHECK(within(hello_with_members(64), 0, true));
     m = sample(Type::commit);
     m.members = ascending(63);
     buf.clear();
     rl::encode(m, buf);
-    CHECK(within(buf, true));
+    CHECK(within(buf, 0, true));
     m = sample(Type::store_hello);
     m.name = std::string(64, 'n');
     buf.clear();
     rl::encode(m, buf);
-    CHECK(within(buf, true));
+    CHECK(within(buf, 0, true));
 }
 
 void flipped_bits() {

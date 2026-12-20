@@ -62,12 +62,17 @@ void encode(const Msg&, std::string& out);
 // of `hello`, the voters of `commit`, the nodes of `view`), where 0 decodes
 // although no node has that number.
 //
-// Memory: what decode allocates is the content it copies out of the frame,
-// never more than `length` bytes, and the objects that hold it: one string per
-// item and one list entry per member, voter or view entry. An item is at least
-// 4 + min_item bytes of the frame, so the whole stays under 2 * `length` plus
-// decode_fixed bytes whether the frame is accepted or not. A frame refused for
-// a count it is too short for, or one over its limit, costs decode_fixed at most.
+// Memory: the decoded message is separate from the frame it was read from, so
+// a caller that bounds its memory counts both. What decode allocates is the
+// content it copies out of the frame, each byte once and never more than
+// `length` bytes in all, and the objects that hold it: one string per item and
+// one list entry per member, voter or view entry. Only those holders can take
+// the total past `length`: a message without items stays within `length` plus
+// decode_fixed bytes, and one with items adds one string object for each. An
+// item is at least 4 + min_item bytes of the frame, so the whole stays under
+// 2 * `length` plus decode_fixed bytes whether the frame is accepted or not. A
+// frame refused for a count it is too short for, or one over its limit, costs
+// decode_fixed at most.
 constexpr size_t decode_fixed = 512;
 bool decode(const unsigned char* data, size_t length, size_t frame_limit, Msg& out);
 
