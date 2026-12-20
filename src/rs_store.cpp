@@ -2,6 +2,7 @@
 #include "rs_store.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <set>
@@ -66,8 +67,21 @@ uint64_t Store::tag_of(const std::string& context, const std::string& key, const
     return item_tag(config_.binding, item);
 }
 
+int64_t Store::effective_expires(std::string_view context, const Record& r) const {
+    const auto t = touches_.find(context);
+    return t != touches_.end() && r.stamp < t->second.stamp ? t->second.expires : r.expires;
+}
+
 Store::Decision Store::decide(const Op& op, int64_t now) const {
     Decision d;
+    if (op.kind == Op::remove_context) {
+        d.status = Status::ok;
+        return d;
+    }
+    if (op.kind == Op::touch) {
+        if (!op.context.empty() && op.context.size() <= config_.max_context) d.status = Status::ok;
+        return d;
+    }
     if (op.kind != Op::create && op.kind != Op::update && op.kind != Op::remove) return d;
     if (!within_limits(op)) return d;
     d.cls = class_of(op.context);
@@ -79,7 +93,7 @@ Store::Decision Store::decide(const Op& op, int64_t now) const {
             d.old_cost = record_cost(op.context.size(), op.key.size(), it->second.value.size());
         }
     }
-    const bool live = d.found != nullptr && d.found->expires > now;
+    const bool live = d.found != nullptr && effective_expires(op.context, *d.found) > now;
     const ClassUsage& u = usage_[d.cls];
     const auto fits = [&](bool frees_old) {
         const uint64_t base = u.used - (frees_old ? d.old_cost : 0);
@@ -142,8 +156,10 @@ ReadResult Store::read(std::string_view context, std::string_view key, int64_t n
     const auto table = records_.find(context);
     if (table == records_.end()) return out;
     const auto it = table->second.find(key);
-    if (it == table->second.end() || it->second.expires <= now) return out;
+    if (it == table->second.end()) return out;
     const Record& r = it->second;
+    const int64_t expires = effective_expires(table->first, r);
+    if (expires <= now) return out;
     if (tag_of(table->first, it->first, r) != r.tag) {
         corrupt_.fetch_add(1, std::memory_order_relaxed);
         out.status = Status::corrupt;
@@ -151,7 +167,7 @@ ReadResult Store::read(std::string_view context, std::string_view key, int64_t n
     }
     out.status = Status::ok;
     out.version = r.version;
-    out.expires = r.expires;
+    out.expires = expires;
     out.value = r.value;
     return out;
 }
@@ -164,6 +180,14 @@ Status Store::check(const Op& op, int64_t now) const {
 Status Store::apply(const Op& op, int64_t now, int32_t* version) {
     std::unique_lock lock(mutex_);
     const Decision d = decide(op, now);
+    if (d.status == Status::ok && op.kind == Op::remove_context) {
+        drop_context(op.context);
+        return Status::ok;
+    }
+    if (d.status == Status::ok && op.kind == Op::touch) {
+        apply_touch(op, now);
+        return Status::ok;
+    }
     ClassUsage& u = usage_[d.cls];
     if (d.status == Status::no_room) ++u.refused;
     if (d.status != Status::ok) return d.status;
@@ -191,6 +215,49 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
     ++u.records;
     if (version != nullptr) *version = d.version;
     return Status::ok;
+}
+
+void Store::drop_context(const std::string& context) {
+    const auto table = records_.find(context);
+    if (table == records_.end()) return;
+    ClassUsage& u = usage_[class_of(context)];
+    for (const auto& entry : table->second) {
+        u.used -= record_cost(context.size(), entry.first.size(), entry.second.value.size());
+        --u.records;
+    }
+    records_.erase(table);
+}
+
+void Store::apply_touch(const Op& op, int64_t now) {
+    const auto old = touches_.find(op.context);
+    if (old != touches_.end() && op.stamp < old->second.stamp) return;  // older: ignored
+    const auto table = records_.find(op.context);
+    if (table == records_.end()) return;
+    const bool covers_live = std::any_of(table->second.begin(), table->second.end(), [&](const auto& e) {
+        return effective_expires(op.context, e.second) > now;
+    });
+    if (!covers_live) return;  // a touch never outlives the records it covers
+    touches_[op.context] = Touch{op.stamp, op.expires};
+}
+
+void Store::sweep(int64_t now) {
+    std::unique_lock lock(mutex_);
+    for (auto table = records_.begin(); table != records_.end();) {
+        ClassUsage& u = usage_[class_of(table->first)];
+        for (auto it = table->second.begin(); it != table->second.end();) {
+            if (effective_expires(table->first, it->second) <= now) {
+                u.used -= record_cost(table->first.size(), it->first.size(), it->second.value.size());
+                --u.records;
+                it = table->second.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        table = table->second.empty() ? records_.erase(table) : std::next(table);
+    }
+    for (auto t = touches_.begin(); t != touches_.end();) {
+        t = records_.count(t->first) == 0 && t->second.expires <= now ? touches_.erase(t) : std::next(t);
+    }
 }
 
 ClassUsage Store::usage(unsigned class_index) const {

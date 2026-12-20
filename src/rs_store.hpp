@@ -41,6 +41,9 @@ public:
     // The verdict apply would give; changes nothing.
     Status check(const Op&, int64_t now) const;
     Status apply(const Op&, int64_t now, int32_t* version = nullptr);
+    // Frees every record whose effective expiry is <= now, and every context
+    // touch that has no records left and has itself expired.
+    void sweep(int64_t now);
     ClassUsage usage(unsigned class_index) const;
     uint64_t corrupt_count() const;
 
@@ -53,6 +56,11 @@ private:
         uint64_t tag = 0;
     };
     using Table = std::map<std::string, Record, std::less<>>;
+    // The latest touch of one context.
+    struct Touch {
+        Stamp stamp;
+        int64_t expires = 0;
+    };
 
     // The outcome of an operation, decided without changing anything.
     struct Decision {
@@ -68,6 +76,11 @@ private:
 
     unsigned class_of(std::string_view context) const;
     bool within_limits(const Op&) const;
+    // The record's own expiry, or the context touch's when that touch is newer
+    // than the record's value stamp. The caller holds the lock.
+    int64_t effective_expires(std::string_view context, const Record&) const;
+    void drop_context(const std::string& context);
+    void apply_touch(const Op&, int64_t now);
     Decision decide(const Op&, int64_t now) const;  // caller holds the lock
     uint64_t tag_of(const std::string& context, const std::string& key, const Record&) const;
 
@@ -75,6 +88,7 @@ private:
     std::map<std::string, unsigned, std::less<>> class_by_context_;
     mutable std::shared_mutex mutex_;
     std::map<std::string, Table, std::less<>> records_;
+    std::map<std::string, Touch, std::less<>> touches_;
     std::vector<ClassUsage> usage_;
     mutable std::atomic<uint64_t> corrupt_{0};
 };
