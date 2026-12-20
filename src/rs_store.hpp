@@ -177,10 +177,23 @@ public:
     // Records are then removed as before, but only a record that was updated
     // (its value stamp is after its incarnation) leaves a husk; a record that
     // expires as it was created leaves nothing, so that a store that was cut
-    // off does not end records that were kept alive on the other side. The
-    // cost: a record whose expiry a touch had shortened, and that expired
-    // during the separation, can return from the other side when contact is
-    // restored. Deletes are not affected.
+    // off does not end records that were kept alive on the other side.
+    //
+    // The cost is every cover that record gave. While it was held it ranked
+    // above every earlier incarnation of its key, and it had taken the place
+    // of any husk the key held. Once it is gone without a husk the key holds
+    // nothing in their way, so a copy that arrives afterwards, late or from
+    // the other side when contact is restored, is stored and read with the
+    // expiry it carries:
+    // - the record itself with the expiry it was created with, when a touch
+    //   had shortened it here;
+    // - any earlier incarnation of the key that has not passed its own
+    //   expiry. That includes one whose lifetime an update had shortened and
+    //   whose husk the record had replaced, which then returns as it was
+    //   before the update, and one the record had replaced while it was live.
+    // A sweep with peers_current true leaves the husk and none of these
+    // returns. Deletes are not affected: a tombstone stays beside the record
+    // that follows it and still covers what it covered.
     //
     // While its context holds records a touch is free, since those records are
     // charged; once the context holds none it is charged touch_cost to the

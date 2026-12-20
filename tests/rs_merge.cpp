@@ -1185,6 +1185,68 @@ void sweep_out_of_reach() {
     CHECK(items(g).empty());
 }
 
+// What a sweep with peers_current false gives up, with no touch involved. A
+// record that expires as it was created leaves nothing, so every earlier
+// incarnation of its key loses its cover: a copy of one that arrives
+// afterwards is stored and read with its own expiry. The same sweep with
+// peers_current true leaves the husk and the copy is dropped.
+void out_of_reach_ends_cover() {
+    for (const bool current : {false, true}) {
+        // A record updated to a short expiry leaves its husk even when the
+        // store is cut off. A later incarnation takes the husk's place and
+        // expires as created.
+        rs::Store s(cfg());
+        CHECK(s.apply(op(C, "s", "k", "long", 900, 1), 10) == ok);
+        const std::vector<rs::Item> first = items(s);  // the copy another store is late with
+        CHECK(first.size() == 1);
+        CHECK(s.apply(op(U, "s", "k", "short", 20, 2), 10) == ok);
+        s.sweep(20, current);
+        std::vector<rs::Item> left = items(s);
+        CHECK(left.size() == 1 && left[0].kind == rs::Item::husk && left[0].version == 2);
+        CHECK(s.merge(first[0], 20) == ok && s.read("s", "k", 20).status == missing);
+        CHECK(s.merge(record_item("s", "k", "again", 1, 7, 30), 20) == ok);
+        CHECK(s.read("s", "k", 20).value == "again" && s.tombstone_count() == 0);
+        s.sweep(30, current);
+        left = items(s);
+        if (current) {
+            CHECK(left.size() == 1 && left[0].kind == rs::Item::husk && left[0].stamp.ms == 7);
+            CHECK(s.merge(first[0], 30) == ok && s.read("s", "k", 30).status == missing);
+            CHECK(s.usage(0).records == 0);
+        } else {
+            // Nothing is held for the key, and the shortened record is back
+            // as it was before the update.
+            CHECK(left.empty() && s.usage(0).used == 0 && s.tombstone_count() == 0);
+            CHECK(s.merge(first[0], 30) == ok);
+            const rs::ReadResult back = s.read("s", "k", 30);
+            CHECK(back.status == ok && back.value == "long" && back.version == 1 && back.expires == 900);
+        }
+
+        // The same without any husk: an earlier incarnation that the later
+        // one replaced while it was live.
+        rs::Store m(cfg());
+        const rs::Item early = record_item("s", "k", "early", 1, 3, 900);
+        CHECK(m.merge(early, 10) == ok && m.merge(record_item("s", "k", "later", 1, 7, 30), 10) == ok);
+        CHECK(m.read("s", "k", 10).value == "later");
+        m.sweep(30, current);
+        CHECK(items(m).size() == (current ? 1u : 0u));
+        CHECK(m.merge(early, 30) == ok);
+        CHECK(m.read("s", "k", 30).status == (current ? missing : ok));
+
+        // A delete keeps its cover either way: the tombstone stays beside
+        // the record that follows it.
+        rs::Store d(cfg());
+        CHECK(d.apply(op(C, "s", "k", "long", 900, 3), 10) == ok);
+        const std::vector<rs::Item> deleted = items(d);
+        CHECK(d.apply(op(D, "s", "k", "", 0, 5), 10) == ok);
+        CHECK(d.merge(record_item("s", "k", "again", 1, 7, 30), 10) == ok);
+        d.sweep(30, current);
+        left = items(d);
+        CHECK(left.size() == (current ? 2u : 1u) && left[0].kind == rs::Item::tombstone);
+        CHECK(d.merge(deleted[0], 30) == ok && d.read("s", "k", 30).status == missing);
+        CHECK(d.usage(0).records == 0);
+    }
+}
+
 // A tombstone or context tombstone still held after its keep_until covers
 // nothing, on the local path and the merge path, before any sweep removes it.
 void passed_tombstones_cover_nothing() {
@@ -1892,6 +1954,7 @@ int main(int argc, char** argv) {
         {"unseen_update_survives", unseen_update_survives},
         {"sweep_grace", sweep_grace},
         {"sweep_out_of_reach", sweep_out_of_reach},
+        {"out_of_reach_ends_cover", out_of_reach_ends_cover},
         {"passed_tombstones_cover_nothing", passed_tombstones_cover_nothing},
         {"bounds", bounds},
         {"newest_stamp_held", newest_stamp_held},
