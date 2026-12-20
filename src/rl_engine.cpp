@@ -1,1 +1,685 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "rl_engine.hpp"
+
+#include <algorithm>
+#include <initializer_list>
+#include <utility>
+
+#include "rl_impl.hpp"
+#include "rs_tag.hpp"
+
+namespace rl {
+namespace {
+
+void put(std::string& out, uint64_t v, int width) {
+    for (int i = width - 1; i >= 0; --i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
+}
+
+// Two bytes of length, then the text. Only the low 16 bits of a longer
+// length are written; no text a store accepts is that long.
+void put_text(std::string& out, std::string_view text) {
+    put(out, text.size() & 0xffff, 2);
+    out.append(text);
+}
+
+uint64_t hashed(const std::string& bytes) {
+    return rs::siphash24(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
+}
+
+Result result_of(rs::Status status) {
+    switch (status) {
+        case rs::Status::ok: return Result::ok;
+        case rs::Status::missing: return Result::missing;
+        case rs::Status::exists: return Result::exists;
+        case rs::Status::conflict: return Result::conflict;
+        case rs::Status::no_room: return Result::no_room;
+        case rs::Status::too_large: return Result::too_large;
+        case rs::Status::invalid: return Result::invalid;
+        case rs::Status::corrupt: return Result::corrupt;
+    }
+    return Result::invalid;
+}
+
+// The reason a refuse carries on the wire, and back. A reason this version
+// does not define comes from a later one, and is taken as a version refusal.
+uint8_t wire_reason(Cause cause) {
+    switch (cause) {
+        case Cause::version: return 1;
+        case Cause::node: return 2;
+        case Cause::members: return 3;
+        case Cause::setting: return 4;
+        default: return 5;   // clock
+    }
+}
+Cause refusal_of(uint8_t reason) {
+    switch (reason) {
+        case 2: return Cause::node;
+        case 3: return Cause::members;
+        case 4: return Cause::setting;
+        case 5: return Cause::clock;
+        default: return Cause::version;
+    }
+}
+
+// The reason of a store_refuse is 1 for absent and 2 to 8 for the seven
+// shape words; the causes are declared in that order.
+Cause store_cause(unsigned wire) {
+    return static_cast<Cause>(static_cast<unsigned>(Cause::absent) + wire - 1);
+}
+uint8_t store_reason(Cause cause) {
+    return static_cast<uint8_t>(static_cast<unsigned>(cause) - static_cast<unsigned>(Cause::absent) + 1);
+}
+
+// The store core's freshness rule: nothing may reach a store more than half
+// the tombstone retention after its sender last held it, and these three
+// bounds are the longest an item can wait in a link before the link is
+// dropped. In milliseconds: 500 * tombstone_seconds must exceed their sum.
+bool fresh_enough(const rs::Config& c, const Timing& t) {
+    const uint64_t longest = uint64_t{t.exchange_stall} + t.resume_wait + 2 * uint64_t{t.keepalive};
+    return c.tombstone_seconds > 0 && static_cast<uint64_t>(c.tombstone_seconds) > longest / 500;
+}
+
+uint64_t since(Now now, uint64_t then) { return now.mono_ms > then ? now.mono_ms - then : 0; }
+
+// A connection exists and this engine has not dropped it.
+bool live(Phase phase) { return phase == Phase::hello || phase == Phase::stores || phase == Phase::up; }
+
+}  // namespace
+
+Read read_gated(State state, const rs::Store* store, std::string_view context, std::string_view key,
+                int64_t now) {
+    Read out;
+    if (state != State::serving || !store) return out;
+    rs::ReadResult found = store->read(context, key, now);
+    out.result = result_of(found.status);
+    out.version = found.version;
+    out.expires = found.expires;
+    out.value = std::move(found.value);
+    return out;
+}
+
+uint32_t backoff_ms(unsigned attempt, const Timing& timing, uint64_t random) {
+    const uint64_t base =
+        std::min<uint64_t>(timing.backoff_max, uint64_t{timing.backoff_min} << std::min(attempt, 16u));
+    const uint64_t half = base / 2;
+    return static_cast<uint32_t>(half + random % (half + 1));
+}
+
+std::array<uint64_t, 7> shape_of(const rs::Config& c) {
+    std::array<uint64_t, 7> shape{};
+    std::string bytes;
+    put_text(bytes, c.binding);
+    shape[0] = hashed(bytes);
+
+    bytes.clear();
+    for (const rs::ClassConfig& k : c.classes) {
+        put_text(bytes, k.name);
+        put(bytes, k.bytes, 8);
+        put(bytes, k.max_value, 8);
+    }
+    shape[1] = hashed(bytes);
+
+    bytes.clear();
+    std::vector<std::pair<std::string, unsigned>> rules = c.contexts;
+    std::sort(rules.begin(), rules.end());
+    for (const auto& rule : rules) {
+        put_text(bytes, rule.first);
+        put(bytes, rule.second, 8);
+    }
+    put(bytes, c.default_class, 8);
+    shape[2] = hashed(bytes);
+
+    bytes.clear();
+    put(bytes, c.max_context, 8);
+    put(bytes, c.max_key, 8);
+    shape[3] = hashed(bytes);
+
+    bytes.clear();
+    put(bytes, static_cast<uint64_t>(c.tombstone_seconds), 8);
+    put(bytes, c.sweep_grace, 8);
+    shape[4] = hashed(bytes);
+
+    bytes.clear();
+    put(bytes, c.max_lifetime, 8);
+    shape[5] = hashed(bytes);
+
+    bytes.clear();
+    put(bytes, static_cast<uint64_t>(c.clock_tolerance), 8);
+    shape[6] = hashed(bytes);
+    return shape;
+}
+
+Cause Engine::validate(const NodeSpec& n) {
+    if (n.node == 0 || n.generation == 0) return Cause::config;
+    if (n.members.empty() || n.members.size() > max_members) return Cause::config;
+    std::vector<uint16_t> members = n.members;
+    std::sort(members.begin(), members.end());
+    if (members.front() == 0) return Cause::config;
+    if (std::adjacent_find(members.begin(), members.end()) != members.end()) return Cause::config;
+    if (!std::binary_search(members.begin(), members.end(), n.node)) return Cause::config;
+    if (n.strict && members.size() != 2) return Cause::config;
+
+    if (n.stores.size() > max_stores) return Cause::config;
+    std::vector<std::string_view> names;
+    names.reserve(n.stores.size());
+    for (const StoreSpec& s : n.stores) {
+        if (s.name.empty() || s.name.size() > max_name) return Cause::config;
+        names.push_back(s.name);
+    }
+    std::sort(names.begin(), names.end());
+    if (std::adjacent_find(names.begin(), names.end()) != names.end()) return Cause::config;
+
+    if (n.chunk_bytes < min_frame_limit) return Cause::config;
+    const Timing& t = n.timing;
+    for (uint32_t bound : {t.peer_wait, t.startup_wait, t.backoff_min, t.backoff_max, t.touch_batch,
+                           t.keepalive, t.refresh, t.refresh_stagger, t.resume_wait, t.exchange_stall,
+                           t.busy_retry, t.sweep})
+        if (bound == 0) return Cause::config;
+    // An outcome is remembered for 8 * peer_wait, which must outlast a planned
+    // gap and the questions asked after it.
+    if (uint64_t{t.resume_wait} >= 6 * uint64_t{t.peer_wait}) return Cause::config;
+    return Cause::none;
+}
+
+Impl::Impl(NodeSpec given, Host& h) : spec(std::move(given)), host(h) {
+    valid = Engine::validate(spec) == Cause::none;
+    stores.resize(spec.stores.size());
+    if (!valid) return;   // every store stays Failed with cause config
+
+    members = spec.members;
+    std::sort(members.begin(), members.end());
+    for (uint16_t member : members) {
+        if (member == spec.node) continue;
+        Peer p;
+        p.node = member;
+        peers.push_back(std::move(p));
+    }
+
+    // The frame limit is the largest any store with a sound configuration
+    // needs, whether or not its link allowance then holds.
+    std::vector<bool> sound(stores.size(), false);
+    for (size_t i = 0; i < stores.size(); ++i) {
+        const rs::Config& c = spec.stores[i].config;
+        if (rs::Store::validate(c) != rs::Status::ok || !fresh_enough(c, spec.timing)) continue;
+        sound[i] = true;
+        uint64_t largest = 0;
+        for (const rs::ClassConfig& k : c.classes) largest = std::max<uint64_t>(largest, k.max_value);
+        stores[i].item_max = min_item + uint64_t{c.max_context} + c.max_key + largest;
+        frame_limit = std::max(frame_limit, std::max<uint64_t>(spec.chunk_bytes, stores[i].item_max) + 64);
+    }
+
+    const uint64_t fixed = peers.size() * (4 * frame_limit + fixed_per_peer);
+    bool any = false;
+    for (size_t i = 0; i < stores.size(); ++i) {
+        if (!sound[i]) continue;
+        Hosted& s = stores[i];
+        const rs::Config& c = spec.stores[i].config;
+        uint64_t budget = 0;
+        for (const rs::ClassConfig& k : c.classes)
+            budget = k.bytes > UINT64_MAX - budget ? UINT64_MAX : budget + k.bytes;
+        s.usage.allowance = spec.stores[i].link_allowance
+                                ? spec.stores[i].link_allowance
+                                : std::max<uint64_t>(uint64_t{1} << 20, budget / 8);
+        s.usage.fixed = fixed;
+        // Beside the fixed part there must be room for two items.
+        if (fixed > s.usage.allowance || 2 * s.item_max > s.usage.allowance - fixed) {
+            s.cause = Cause::link_allowance;
+            continue;
+        }
+        s.state = State::joining;
+        s.cause = Cause::start;
+        s.store = std::make_shared<rs::Store>(c);
+        s.shape = shape_of(c);
+        s.wire = static_cast<int>(by_wire.size());
+        by_wire.push_back(static_cast<int>(i));
+        s.links.resize(peers.size());
+        const uint32_t tolerance = static_cast<uint32_t>(std::min<int64_t>(c.clock_tolerance, UINT32_MAX));
+        tolerance_s = any ? std::min(tolerance_s, tolerance) : tolerance;
+        any = true;
+    }
+}
+
+Peer* Impl::find(uint16_t node) {
+    for (Peer& p : peers)
+        if (p.node == node) return &p;
+    return nullptr;
+}
+const Peer* Impl::find(uint16_t node) const {
+    for (const Peer& p : peers)
+        if (p.node == node) return &p;
+    return nullptr;
+}
+
+bool Impl::charge(Hosted& s, uint64_t bytes) {
+    if (bytes > s.usage.allowance - s.usage.fixed - s.usage.used) {
+        ++s.usage.refused;
+        return false;
+    }
+    s.usage.used += bytes;
+    s.usage.peak = std::max(s.usage.peak, s.usage.used);
+    return true;
+}
+
+void Impl::release(Hosted& s, uint64_t bytes) { s.usage.used -= std::min(bytes, s.usage.used); }
+
+void Impl::send_link(Peer& p, const Msg& m, Now now) {
+    std::string bytes;
+    encode(m, bytes);
+    p.sent_at = now.mono_ms;
+    for (Frame& queued : p.queue) {
+        if (queued.type != m.type) continue;
+        queued.bytes = std::move(bytes);
+        host.ready(p.node);
+        return;
+    }
+    Frame f;
+    f.type = m.type;
+    f.bytes = std::move(bytes);
+    p.queue.push_back(std::move(f));
+    host.ready(p.node);
+}
+
+void Impl::send(Peer& p, Frame f, Now now) {
+    if (f.counted) ++p.answers;
+    p.queue.push_back(std::move(f));
+    p.sent_at = now.mono_ms;
+    host.ready(p.node);
+}
+
+Msg Impl::hello(Now now) const {
+    Msg m;
+    m.type = Type::hello;
+    m.proto = protocol;
+    m.node = spec.node;
+    m.generation = spec.generation;
+    m.wall_ms = now.wall_ms;
+    m.tolerance_s = tolerance_s;
+    m.chunk_bytes = spec.chunk_bytes;
+    m.flags = spec.strict ? 0x01 : 0x00;
+    m.members = members;
+    m.stores = static_cast<uint16_t>(by_wire.size());
+    return m;
+}
+
+Msg Impl::store_hello(size_t store) const {
+    const Hosted& s = stores[store];
+    Msg m;
+    m.type = Type::store_hello;
+    m.store = static_cast<uint16_t>(s.wire);
+    m.round = 1;
+    m.name = spec.stores[store].name;
+    m.shape = s.shape;
+    m.code = static_cast<uint8_t>(s.state);
+    m.flags = 0x08;   // no round has completed for this store
+    m.count = s.store->records();
+    return m;
+}
+
+void Impl::lose(Peer& p, bool farewell) {
+    for (int i : by_wire) stores[static_cast<size_t>(i)].links[slot(p)] = StoreLink{};
+    p.owed = 0;
+    p.announced = 0;
+    p.tolerance_s = 0;
+    std::vector<int>().swap(p.theirs);
+    std::deque<Frame> kept;
+    for (Frame& f : p.queue) {
+        if (f.charged) release(stores[static_cast<size_t>(f.store)], f.charged);
+        if (farewell && (f.type == Type::hello || f.type == Type::refuse || f.type == Type::bye)) {
+            f.charged = 0;
+            f.counted = false;
+            kept.push_back(std::move(f));
+        }
+    }
+    p.queue.swap(kept);
+    p.answers = 0;
+}
+
+void Impl::drop(Peer& p, Cause cause, Now, bool reconnect_now) {
+    host.event(Event::link_down, 0, p.node, static_cast<uint64_t>(cause), 0);
+    lose(p, true);
+    p.phase = Phase::dropped;
+    host.drop(p.node, cause, reconnect_now);
+}
+
+void Impl::bad_frame(Peer& p, const unsigned char* frame, size_t length, Now now) {
+    host.event(Event::dropped_frame, 0, p.node, length ? frame[0] : 0, length);
+    drop(p, Cause::bad_frame, now);
+}
+
+void Impl::refuse_link(Peer& p, Cause cause, Now now) {
+    Msg m;
+    m.type = Type::refuse;
+    m.code = wire_reason(cause);
+    send_link(p, m, now);
+    p.refusal = cause;
+    host.event(Event::link_refused, 0, p.node, static_cast<uint64_t>(cause), 0);
+    drop(p, cause, now);
+}
+
+void Impl::refuse_store(size_t store, Peer& p, Cause cause, bool tell, Now) {
+    StoreLink& link = stores[store].links[slot(p)];
+    link.refused = cause;
+    if (tell) {
+        // The store_refuse is built when the carrier asks for it, after every
+        // store hello, so nothing waits in the queue for it.
+        link.owed = true;
+        ++p.owed;
+        host.ready(p.node);
+    }
+    host.event(Event::store_refused, static_cast<unsigned>(store), p.node, static_cast<uint64_t>(cause), 0);
+}
+
+bool Impl::clock_ok(const Peer& p, uint64_t peer_wall_ms, Now now) const {
+    const uint64_t apart =
+        now.wall_ms > peer_wall_ms ? now.wall_ms - peer_wall_ms : peer_wall_ms - now.wall_ms;
+    return apart <= 1000 * uint64_t{std::min(tolerance_s, p.tolerance_s)};
+}
+
+void Impl::on_hello(Peer& p, const Msg& m, Now now) {
+    if (m.proto != protocol) return refuse_link(p, Cause::version, now);
+    if (m.node != p.node) return refuse_link(p, Cause::node, now);
+    // Equal, or one number apart while a member is being added or removed.
+    size_t apart = 0, mine = 0, theirs = 0;
+    while (mine < members.size() || theirs < m.members.size()) {
+        if (theirs == m.members.size() || (mine < members.size() && members[mine] < m.members[theirs])) {
+            ++apart;
+            ++mine;
+        } else if (mine == members.size() || m.members[theirs] < members[mine]) {
+            ++apart;
+            ++theirs;
+        } else {
+            ++mine;
+            ++theirs;
+        }
+    }
+    if (apart > 1) return refuse_link(p, Cause::members, now);
+    if (((m.flags & 0x01) != 0) != spec.strict || m.chunk_bytes != spec.chunk_bytes)
+        return refuse_link(p, Cause::setting, now);
+    p.tolerance_s = m.tolerance_s;
+    if (!clock_ok(p, m.wall_ms, now)) return refuse_link(p, Cause::clock, now);
+
+    p.refusal = Cause::none;
+    p.announced = m.stores;
+    p.phase = Phase::stores;
+    p.deadline = now.mono_ms + spec.timing.peer_wait;
+    host.event(Event::link_up, 0, p.node, m.stores, 0);
+    for (int i : by_wire) {
+        const size_t store = static_cast<size_t>(i);
+        Frame f;
+        f.type = Type::store_hello;
+        encode(store_hello(store), f.bytes);
+        f.store = i;
+        f.charged = f.bytes.size();
+        if (!charge(stores[store], f.charged)) return drop(p, Cause::queue_full, now);
+        send(p, std::move(f), now);
+    }
+    if (p.announced == 0) stores_complete(p, now);
+}
+
+void Impl::on_refuse(Peer& p, const Msg& m, Now now) {
+    const Cause cause = refusal_of(m.code);
+    p.refusal = cause;
+    host.event(Event::link_refused, 0, p.node, static_cast<uint64_t>(cause), 0);
+    drop(p, cause, now);
+}
+
+bool Impl::on_store_hello(Peer& p, const Msg& m, Now now) {
+    // Round 1 follows the hello, one store after the other.
+    if (p.phase != Phase::stores || m.store != p.theirs.size() || m.round != 1) return false;
+    int mine = no_store;
+    for (int i : by_wire) {
+        if (spec.stores[static_cast<size_t>(i)].name == m.name) {
+            mine = i;
+            break;
+        }
+    }
+    if (mine != no_store) {
+        StoreLink& link = stores[static_cast<size_t>(mine)].links[slot(p)];
+        if (link.announced) return false;   // the same name twice
+        link.announced = true;
+    }
+    if (p.theirs.empty()) p.theirs.reserve(p.announced);
+    p.theirs.push_back(mine);
+    if (mine != no_store) {
+        const std::array<uint64_t, 7>& shape = stores[static_cast<size_t>(mine)].shape;
+        for (unsigned word = 0; word < shape.size(); ++word) {
+            if (shape[word] == m.shape[word]) continue;
+            refuse_store(static_cast<size_t>(mine), p, store_cause(2 + word), true, now);
+            break;
+        }
+    }
+    if (p.theirs.size() == p.announced) stores_complete(p, now);
+    return true;
+}
+
+bool Impl::on_store_refuse(Peer& p, const Msg& m, Now now) {
+    // It names one of the peer's own stores, by its place among its hellos.
+    if (p.phase != Phase::up || m.store >= p.theirs.size()) return false;
+    const int mine = p.theirs[m.store];
+    if (mine == no_store) return true;   // a store this node does not host
+    if (stores[static_cast<size_t>(mine)].links[slot(p)].refused != Cause::none) return true;
+    refuse_store(static_cast<size_t>(mine), p, store_cause(m.code), false, now);
+    return true;
+}
+
+void Impl::stores_complete(Peer& p, Now now) {
+    p.phase = Phase::up;
+    for (int i : by_wire) {
+        const StoreLink& link = stores[static_cast<size_t>(i)].links[slot(p)];
+        if (!link.announced && link.refused == Cause::none)
+            refuse_store(static_cast<size_t>(i), p, Cause::absent, true, now);
+    }
+}
+
+Engine::Engine(NodeSpec spec, Host& host, Now) : impl_(std::make_unique<Impl>(std::move(spec), host)) {
+    Impl& e = *impl_;
+    for (size_t i = 0; i < e.stores.size(); ++i) {
+        e.host.store(static_cast<unsigned>(i), e.stores[i].store);
+        e.host.state(static_cast<unsigned>(i), e.stores[i].state, e.stores[i].cause, 0);
+    }
+}
+
+Engine::~Engine() = default;
+
+void Engine::link_up(uint16_t peer, Now now) {
+    Impl& e = *impl_;
+    Peer* p = e.find(peer);
+    if (!p) {
+        // Not a member this node links with, or no usable configuration.
+        const Cause cause = e.valid ? Cause::node : Cause::config;
+        e.host.event(Event::link_refused, 0, peer, static_cast<uint64_t>(cause), 0);
+        e.host.event(Event::link_down, 0, peer, static_cast<uint64_t>(cause), 0);
+        e.host.drop(peer, cause, false);
+        return;
+    }
+    // The carrier brings a link up only when the one before is closed.
+    if (live(p->phase)) link_down(peer, Cause::lost, now);
+    e.lose(*p, false);
+    p->phase = Phase::hello;
+    p->deadline = now.mono_ms + e.spec.timing.peer_wait;
+    p->taken_at = now.mono_ms;
+    e.send_link(*p, e.hello(now), now);
+}
+
+void Engine::link_down(uint16_t peer, Cause cause, Now) {
+    Impl& e = *impl_;
+    Peer* p = e.find(peer);
+    if (!p) return;
+    if (cause == Cause::pin) {
+        p->refusal = Cause::pin;
+        e.host.event(Event::link_refused, 0, peer, static_cast<uint64_t>(cause), 0);
+    }
+    if (live(p->phase)) e.host.event(Event::link_down, 0, peer, static_cast<uint64_t>(cause), 0);
+    e.lose(*p, false);
+    p->phase = Phase::down;
+}
+
+bool Engine::can_receive(uint16_t peer) const {
+    const Peer* p = impl_->find(peer);
+    return p && p->answers <= max_answers;
+}
+
+void Engine::received(uint16_t peer, const unsigned char* frame, size_t length, Now now) {
+    Impl& e = *impl_;
+    Peer* p = e.find(peer);
+    if (!p || !live(p->phase)) return;
+    // A carrier that keeps the contract never gets here; one that does not
+    // must not be able to make the queue grow.
+    if (p->answers > max_answers) return e.drop(*p, Cause::queue_full, now);
+    p->taken_at = now.mono_ms;
+    Msg m;
+    if (!decode(frame, length, static_cast<size_t>(e.frame_limit), m)) return e.bad_frame(*p, frame, length, now);
+
+    bool allowed = false;
+    if (p->phase == Phase::hello) {
+        if (m.type == Type::hello) {
+            allowed = true;
+            e.on_hello(*p, m, now);
+        }
+    } else {
+        switch (m.type) {
+            case Type::ping:
+                allowed = true;
+                if (!e.clock_ok(*p, m.wall_ms, now)) {
+                    e.drop(*p, Cause::clock, now);
+                } else {
+                    Msg pong;
+                    pong.type = Type::pong;
+                    pong.wall_ms = now.wall_ms;
+                    e.send_link(*p, pong, now);
+                }
+                break;
+            case Type::pong:
+                allowed = true;
+                if (!e.clock_ok(*p, m.wall_ms, now)) e.drop(*p, Cause::clock, now);
+                break;
+            case Type::refuse:
+                allowed = true;
+                e.on_refuse(*p, m, now);
+                break;
+            case Type::store_hello:
+                allowed = e.on_store_hello(*p, m, now);
+                break;
+            case Type::store_refuse:
+                allowed = e.on_store_refuse(*p, m, now);
+                break;
+            default:
+                break;
+        }
+    }
+    if (!allowed) e.bad_frame(*p, frame, length, now);
+}
+
+bool Engine::next_frame(uint16_t peer, std::string& out, Now now) {
+    Impl& e = *impl_;
+    Peer* p = e.find(peer);
+    if (!p) return false;
+    if (!p->queue.empty()) {
+        Frame f = std::move(p->queue.front());
+        p->queue.pop_front();
+        if (f.charged) e.release(e.stores[static_cast<size_t>(f.store)], f.charged);
+        if (f.counted) --p->answers;
+        out = std::move(f.bytes);
+        p->sent_at = now.mono_ms;
+        return true;
+    }
+    if (p->owed == 0) return false;
+    for (int i : e.by_wire) {
+        Hosted& s = e.stores[static_cast<size_t>(i)];
+        StoreLink& link = s.links[e.slot(*p)];
+        if (!link.owed) continue;
+        link.owed = false;
+        --p->owed;
+        Msg m;
+        m.type = Type::store_refuse;
+        m.store = static_cast<uint16_t>(s.wire);
+        m.code = store_reason(link.refused);
+        out.clear();
+        encode(m, out);
+        p->sent_at = now.mono_ms;
+        return true;
+    }
+    p->owed = 0;
+    return false;
+}
+
+void Engine::tick(Now now) {
+    Impl& e = *impl_;
+    const Timing& t = e.spec.timing;
+    for (Peer& p : e.peers) {
+        if (p.phase == Phase::hello || p.phase == Phase::stores) {
+            if (now.mono_ms >= p.deadline) e.drop(p, Cause::hello_timeout, now);
+        } else if (p.phase == Phase::up) {
+            if (since(now, p.taken_at) >= 2 * uint64_t{t.keepalive}) {
+                e.drop(p, Cause::keepalive, now);
+            } else if (since(now, p.sent_at) >= t.keepalive) {
+                Msg ping;
+                ping.type = Type::ping;
+                ping.wall_ms = now.wall_ms;
+                e.send_link(p, ping, now);
+            }
+        }
+    }
+}
+
+uint64_t Engine::next_deadline() const {
+    const Impl& e = *impl_;
+    const Timing& t = e.spec.timing;
+    uint64_t earliest = UINT64_MAX;
+    for (const Peer& p : e.peers) {
+        if (p.phase == Phase::hello || p.phase == Phase::stores) {
+            earliest = std::min(earliest, p.deadline);
+        } else if (p.phase == Phase::up) {
+            earliest = std::min(earliest, p.taken_at + 2 * uint64_t{t.keepalive});
+            earliest = std::min(earliest, p.sent_at + t.keepalive);
+        }
+    }
+    return earliest;
+}
+
+void Engine::submit(unsigned, rs::Op, Done done, Now) {
+    if (done) done(Result::unavailable, 0);
+}
+
+Result Engine::touch(unsigned, std::string_view, int64_t, Now) { return Result::unavailable; }
+
+void Engine::serve_alone(Now) {}
+
+void Engine::leave(Now) {}
+
+void Engine::request_rehandshake(uint16_t, uint8_t, Now) {}
+
+State Engine::state(unsigned store) const {
+    return store < impl_->stores.size() ? impl_->stores[store].state : State::failed;
+}
+
+Cause Engine::reason(unsigned store) const {
+    const Impl& e = *impl_;
+    if (store >= e.stores.size()) return Cause::config;
+    const Hosted& s = e.stores[store];
+    if (s.state != State::joining) return s.cause;
+    for (const Peer& p : e.peers)
+        if (p.refusal != Cause::none) return p.refusal;
+    for (size_t k = 0; k < e.peers.size(); ++k) {
+        const Phase phase = e.peers[k].phase;
+        if ((phase == Phase::stores || phase == Phase::up) && s.links[k].refused != Cause::none)
+            return s.links[k].refused;
+    }
+    return s.cause;
+}
+
+LinkUsage Engine::link_usage(unsigned store) const {
+    return store < impl_->stores.size() ? impl_->stores[store].usage : LinkUsage{};
+}
+
+size_t Engine::frame_limit() const { return static_cast<size_t>(impl_->frame_limit); }
+
+bool Engine::idle() const {
+    for (const Peer& p : impl_->peers) {
+        if (p.phase == Phase::hello || p.phase == Phase::stores) return false;
+        if (!p.queue.empty() || p.owed != 0) return false;
+    }
+    return true;
+}
+
+}  // namespace rl

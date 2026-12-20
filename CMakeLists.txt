@@ -130,6 +130,7 @@ if(BUILD_TESTING)
     add_test(NAME rs_link_${name} COMMAND check_rl_${name})
   endfunction()
   rl_test(msg)
+  rl_test(hello)
   # In-engine read and touch figure; built with the tests, not run by CTest.
   add_executable(rs_bench tests/rs_bench.cpp)
   target_link_libraries(rs_bench PRIVATE rstore)
