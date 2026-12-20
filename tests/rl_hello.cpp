@@ -41,6 +41,14 @@ unsigned downs(const Sim& sim, unsigned node, Cause cause) {
     return total;
 }
 
+// The node's latest event of that kind.
+Sim::Seen last_of(const Sim& sim, unsigned node, Event event) {
+    Sim::Seen found{};
+    for (const Sim::Seen& s : sim.seen(node))
+        if (!s.is_state && s.event == event) found = s;
+    return found;
+}
+
 std::string xchunk_for_store(uint16_t store) {
     rl::Msg m;
     m.type = rl::Type::xchunk;
@@ -152,6 +160,21 @@ bool refused_as(void (*change)(rl::Msg&), Cause cause, unsigned wire) {
     return !a.accepted && a.cause == cause && a.wire == wire;
 }
 
+// What node 1's store makes, at node 1's present time, of a record that
+// carries the stamp given.
+rs::Status merged_from(Sim& sim, const rs::Stamp& stamp, unsigned number) {
+    rs::Item item;
+    item.kind = rs::Item::record;
+    item.context = "c";
+    item.key = "k" + std::to_string(number);
+    item.value = "v";
+    item.version = 1;
+    item.stamp = stamp;
+    item.incarnation = stamp;
+    item.expires = static_cast<int64_t>(sim.wall(1) / 1000) + 60;
+    return sim.store(1).merge(item, static_cast<int64_t>(sim.wall(1) / 1000));
+}
+
 // A store whose own store hello is larger than the two smallest items its
 // link allowance must have room for: the name is as long as a name may be and
 // an item is at most 68 bytes. `room` is what the allowance leaves beside the
@@ -255,6 +278,10 @@ void link_refusals() {
         CHECK(w.engine(1).reason(0) == Cause::members);
         Sim t(1, {}); t.edit(2, [](rl::NodeSpec& n) { n.strict = true; }); t.start(1); t.start(2); t.run(2000);
         CHECK(t.engine(1).reason(0) == Cause::setting);
+        SimOptions both; both.strict = true;                               // the setting is told, so two nodes that share it link
+        Sim p(1, both); p.start(1); p.start(2);
+        CHECK(p.settle() && p.linked(1, 2) && p.count(1, Event::link_refused) == 0 && p.count(2, Event::link_refused) == 0);
+        CHECK(p.engine(1).reason(0) == Cause::start && p.engine(2).reason(0) == Cause::start);
     }
     {   // a refusal that only one side makes is remembered by the other, under the same cause
         Sim s(1, {}); s.start(1); s.start(2); s.run(0);                    // linked, both hellos still on their way
@@ -276,24 +303,66 @@ void link_refusals() {
 }
 
 void clocks() {
-    {   // clocks are compared in whole seconds, as a store compares a stamp: under a second past the tolerance passes
-        Sim in(1, {}); in.skew(2, 5998); in.start(1); in.start(2); in.run(2000);    // node 2 sees 5999 ms
+    {   // the tolerance is the bound to the millisecond: at it the hello is taken, one past it refused
+        Sim in(1, {}); in.skew(2, 4999); in.start(1); in.start(2); in.run(2000);    // node 2 reads 5000 ms
         CHECK(in.linked(1, 2) && in.count(1, Event::link_refused) == 0 && in.count(2, Event::link_refused) == 0);
-        Sim out(1, {}); out.skew(2, 5999); out.start(1); out.start(2); out.run(2000);   // node 2 sees 6000 ms
+        Sim out(1, {}); out.skew(2, 5000); out.start(1); out.start(2); out.run(2000);   // node 2 reads 5001 ms
         CHECK(!out.linked(1, 2) && out.count(2, Event::link_up) == 0 && out.engine(2).reason(0) == Cause::clock);
         CHECK(out.engine(1).reason(0) == Cause::clock);
+        Sim part(1, {}); part.skew(2, 5600); part.start(1); part.start(2); part.run(2000);   // no part of a second is given on top
+        CHECK(!part.linked(1, 2) && part.count(1, Event::link_up) == 0 && part.count(2, Event::link_up) == 0);
+        CHECK(part.engine(1).reason(0) == Cause::clock && part.engine(2).reason(0) == Cause::clock);
     }
-    {   // a tolerance of 0 links nodes whose clocks agree to the second, and keeps them linked
+    {   // clocks that link are clocks whose stamps a store takes: at the widest difference, through every part of a second
+        Sim s(1, {}); s.skew(2, 4999); s.start(1); s.start(2); s.run(100);
+        CHECK(s.linked(1, 2));
+        rs::Clock theirs(2);
+        for (unsigned part = 0; part < 1000; ++part) {
+            CHECK(merged_from(s, theirs.next(wall_of(s, 2)), part) == rs::Status::ok);
+            s.run(1);
+        }
+        CHECK(s.linked(1, 2) && s.store(1).records() == 1000);
+        // One millisecond wider and there is a moment in each second at which the stamp is not taken.
+        while (wall_of(s, 1) % 1000 != 998) s.run(1);
+        CHECK(merged_from(s, theirs.next(wall_of(s, 1) + 5001), 2000) == rs::Status::ok);
+        s.run(1);
+        CHECK(merged_from(s, theirs.next(wall_of(s, 1) + 5000), 2001) == rs::Status::ok);
+        CHECK(merged_from(s, theirs.next(wall_of(s, 1) + 5001), 2002) == rs::Status::invalid);
+    }
+    {   // a store with a tolerance of 0 cannot share with a peer: it is Failed, and the node's other stores link without it
         const auto exact = [](rl::NodeSpec& n) { n.stores[0].config.clock_tolerance = 0; };
-        Sim s(1, {}); s.edit(1, exact); s.edit(2, exact); s.start(1); s.start(2);
-        CHECK(s.state(1) == State::joining && s.settle() && s.linked(1, 2) && s.now() <= 10);
+        SimOptions o; o.stores = {plain("s"), plain("t")};
+        Sim s(1, o); s.edit(1, exact); s.edit(2, exact); s.skew(2, 3000); s.start(1); s.start(2);
+        CHECK(s.state(1, 0) == State::failed && s.engine(1).reason(0) == Cause::config && s.state(1, 1) == State::joining);
+        CHECK(s.engine(1).link_usage(0).allowance == 0 && s.engine(1).link_usage(1).allowance > 0);
+        CHECK(s.settle() && s.linked(1, 2) && s.count(1, Event::link_refused) == 0 && s.count(2, Event::link_refused) == 0);
+        s.run(60000);                               // the tolerance of the stores that are left is the node's
+        CHECK(s.linked(1, 2) && s.count(1, Event::link_down) == 0 && s.count(2, Event::link_down) == 0);
+        CHECK(s.frames(1, 2, rl::Type::store_hello) == 1 && s.state(1, 0) == State::failed && s.engine(1).reason(1) == Cause::start);
+        Sim half(1, o); half.edit(1, exact); half.start(1); half.start(2); half.run(2000);   // the peer finds it absent
+        CHECK(half.state(1, 0) == State::failed && half.state(2, 0) == State::joining && half.linked(1, 2));
+        CHECK(half.engine(2).reason(0) == Cause::absent && half.engine(2).reason(1) == Cause::start);
+        Sim spent(1, o);                            // nor does any other Failed store count towards the node's tolerance
+        spent.edit(1, [](rl::NodeSpec& n) { n.stores[0].config.clock_tolerance = 1; n.stores[0].link_allowance = 4096; });
+        spent.skew(2, 3000); spent.start(1); spent.start(2); spent.run(2000);
+        CHECK(spent.engine(1).reason(0) == Cause::link_allowance && spent.linked(1, 2) && spent.count(2, Event::link_refused) == 0);
+        SimOptions lone; lone.nodes = 1;            // a node that is the only member has no clock to differ from
+        Sim a(1, lone); a.edit(1, exact); a.start(1);
+        CHECK(a.state(1) == State::joining && a.engine(1).reason(0) == Cause::start && a.settle());
+    }
+    {   // a frame that waited in a slow link reads old, and is not taken for a wrong clock
+        const auto tight = [](rl::NodeSpec& n) { n.stores[0].config.clock_tolerance = 2; };
+        Sim s(1, {}); s.edit(1, tight); s.edit(2, tight); s.start(1); s.start(2); s.run(4000);
+        const size_t pongs = s.frames(2, 1, rl::Type::pong);
+        s.stall(1, 2, true); s.run(4500);           // node 1's ping and its pong wait more than twice the tolerance
+        CHECK(s.frames(1, 2, rl::Type::ping) == 0 && s.frames(1, 2, rl::Type::pong) == 0);
+        s.stall(1, 2, false); s.run(5);
+        CHECK(s.frames(1, 2, rl::Type::ping) == 1 && s.frames(2, 1, rl::Type::pong) == pongs + 1);   // and the late ping is answered
+        CHECK(s.linked(1, 2) && s.count(1, Event::link_down) == 0 && s.count(2, Event::link_down) == 0);
         s.run(60000);
-        CHECK(s.linked(1, 2) && s.count(1, Event::link_refused) == 0 && s.count(1, Event::link_down) == 0);
-        CHECK(s.count(2, Event::link_down) == 0 && s.frames(1, 2, rl::Type::pong) >= 10 && s.engine(1).reason(0) == Cause::start);
-        Sim in(1, {}); in.edit(1, exact); in.edit(2, exact); in.skew(2, 998); in.start(1); in.start(2); in.run(2000);
-        CHECK(in.linked(1, 2) && in.count(2, Event::link_refused) == 0);
-        Sim out(1, {}); out.edit(1, exact); out.edit(2, exact); out.skew(2, 999); out.start(1); out.start(2); out.run(2000);
-        CHECK(!out.linked(1, 2) && out.count(2, Event::link_up) == 0 && out.engine(2).reason(0) == Cause::clock);
+        CHECK(s.linked(1, 2) && s.count(1, Event::link_down) == 0 && s.count(2, Event::link_down) == 0);
+        s.stall(1, 2, true); s.run(10100);          // a link that stays silent is ended for that, under its own name
+        CHECK(downs(s, 2, Cause::keepalive) == 1 && downs(s, 2, Cause::clock) == 0 && downs(s, 1, Cause::clock) == 0);
     }
     {   // the smaller of the two tolerances decides, whichever side has it: neither accepts the other's hello
         for (unsigned stricter : {1u, 2u}) {
@@ -316,10 +385,18 @@ void clocks() {
         // Both pings are in and were answered; both pongs are on their way.
         CHECK(s.now() < 5100 && s.frames(2, 1, rl::Type::ping) == 1);
         CHECK(s.frames(1, 2, rl::Type::pong) == 0 && s.frames(2, 1, rl::Type::pong) == 0);
-        s.skew(2, 6001); s.run(1);                  // node 2's clock jumps; only a pong reaches it after that
+        s.skew(2, -5002); s.run(1);                 // node 2's clock falls back; only a pong reaches it after that
         CHECK(s.frames(1, 2, rl::Type::pong) == 1 && s.frames(1, 2, rl::Type::ping) == 1);
         CHECK(downs(s, 2, Cause::clock) == 1 && downs(s, 1, Cause::clock) == 0 && s.count(2, Event::link_refused) == 0);
         CHECK(s.count(2, Event::dropped_frame) == 0 && last_down(s, 1) == Cause::closed);
+        Sim in(1, {}); in.start(1); in.start(2); in.run(100);   // a pong that reads the whole tolerance ahead is taken
+        while (in.frames(1, 2, rl::Type::ping) == 0) in.run(1);
+        in.skew(2, -5001); in.run(1);
+        CHECK(in.frames(1, 2, rl::Type::pong) == 1 && in.count(2, Event::link_down) == 0);
+        Sim old(1, {}); old.start(1); old.start(2); old.run(100);   // and one that reads behind is not judged at all
+        while (old.frames(1, 2, rl::Type::ping) == 0) old.run(1);
+        old.skew(2, 60000); old.run(1);
+        CHECK(old.frames(1, 2, rl::Type::pong) == 1 && old.count(2, Event::link_down) == 0);
     }
 }
 
@@ -416,7 +493,10 @@ void refusal_rules() {
         CHECK(refused_as([](rl::Msg& m) { m.chunk_bytes = 32768; }, Cause::setting, 4));
         CHECK(refused_as([](rl::Msg& m) { m.wall_ms += 6000; }, Cause::clock, 5));
         CHECK(refused_as([](rl::Msg& m) { m.wall_ms -= 6000; }, Cause::clock, 5));
-        CHECK(answer_to([](rl::Msg& m) { m.wall_ms += 5999; }).accepted);
+        CHECK(refused_as([](rl::Msg& m) { m.wall_ms += 5001; }, Cause::clock, 5));
+        CHECK(refused_as([](rl::Msg& m) { m.wall_ms -= 5001; }, Cause::clock, 5));
+        CHECK(answer_to([](rl::Msg& m) { m.wall_ms += 5000; }).accepted);
+        CHECK(answer_to([](rl::Msg& m) { m.wall_ms -= 5000; }).accepted);
     }
     {   // a hello wrong in two ways is refused for the earlier of them: version, node, members, setting, clock
         CHECK(refused_as([](rl::Msg& m) { m.proto = 2; m.node = 3; m.members = {1, 2, 3}; }, Cause::version, 1));
@@ -488,17 +568,18 @@ void refusal_rules() {
     {   // the clock is checked on a ping whatever is checked on a pong: only the side that gets the ping drops
         Sim s(1, {}); s.start(1); s.start(2); s.run(100);
         const size_t pongs = s.frames(1, 2, rl::Type::pong);
-        inject(s, 2, 1, ping_frame(wall_of(s, 1) + 5999)); s.run(10);      // within the tolerance: answered
+        inject(s, 2, 1, ping_frame(wall_of(s, 1) + 5000)); s.run(10);      // within the tolerance: answered
         CHECK(s.count(1, Event::link_down) == 0 && s.frames(1, 2, rl::Type::pong) == pongs + 1);
-        inject(s, 2, 1, ping_frame(wall_of(s, 1) + 6000));
+        inject(s, 2, 1, ping_frame(wall_of(s, 1) + 5001));
         CHECK(downs(s, 1, Cause::clock) == 1 && s.count(1, Event::link_down) == 1);
         CHECK(s.count(1, Event::link_refused) == 0 && s.count(1, Event::dropped_frame) == 0);
         s.run(10);
         CHECK(s.frames(1, 2, rl::Type::pong) == pongs + 1);                // and it is not answered
         CHECK(downs(s, 2, Cause::clock) == 0 && last_down(s, 2) == Cause::closed && s.count(2, Event::link_down) == 1);
-        Sim early(1, {}); early.start(1); early.start(2); early.run(100);  // a clock behind is as wrong as one ahead
-        inject(early, 2, 1, ping_frame(wall_of(early, 1) - 6000));
-        CHECK(downs(early, 1, Cause::clock) == 1);
+        Sim early(1, {}); early.start(1); early.start(2); early.run(100);  // one that reads behind may only have been long on its way
+        const size_t before = early.frames(1, 2, rl::Type::pong);
+        inject(early, 2, 1, ping_frame(wall_of(early, 1) - 60000)); early.run(10);
+        CHECK(early.count(1, Event::link_down) == 0 && early.frames(1, 2, rl::Type::pong) == before + 1);
     }
 }
 
@@ -539,6 +620,44 @@ void engine_alone() {
         CHECK(s.count(1, Event::store_refused) == 1 && s.engine(1).reason(0) == Cause::absent);
         CHECK(take(s, rl::Type::hello) && take(s, rl::Type::store_hello) && !s.engine(1).idle());
         CHECK(take(s, rl::Type::store_refuse) && s.engine(1).idle() && nothing(s));
+    }
+    {   // what a node says of itself and of a store it hosts
+        struct Quiet : rl::Host {
+            std::shared_ptr<rs::Store> held;
+            void ready(uint16_t) override {}
+            void drop(uint16_t, Cause, bool) override {}
+            void state(unsigned, State, Cause, uint64_t) override {}
+            void store(unsigned, std::shared_ptr<rs::Store> given) override { held = std::move(given); }
+            void event(Event, unsigned, uint16_t, uint64_t, uint64_t) override {}
+        } host;
+        rl::NodeSpec spec = spec_of(1);
+        spec.generation = 0x1122334455667788ull;
+        const rl::Now now{Sim::wall_base, 0};
+        rl::Engine engine(spec, host, now);
+        CHECK(host.held && engine.can_receive(2) && !engine.can_receive(9));   // nothing is taken from a node that is no member
+        rs::Clock clock(1);
+        for (const char* key : {"k", "l"}) {
+            rs::Op op; op.kind = rs::Op::create; op.context = "c"; op.key = key; op.value = "v";
+            op.expires = static_cast<int64_t>(now.wall_ms / 1000) + 60; op.stamp = clock.next(now.wall_ms);
+            CHECK(host.held->apply(op, static_cast<int64_t>(now.wall_ms / 1000)) == rs::Status::ok);
+        }
+        engine.link_up(2, now);
+        rl::Msg m; m.type = rl::Type::hello; m.proto = rl::protocol; m.node = 2; m.generation = 5; m.wall_ms = now.wall_ms;
+        m.tolerance_s = 5; m.chunk_bytes = spec.chunk_bytes; m.members = {1, 2}; m.stores = 1;
+        const std::string hello = encoded(m);
+        engine.received(2, reinterpret_cast<const unsigned char*>(hello.data()), hello.size(), now);
+        std::string frame; rl::Msg got;
+        CHECK(engine.next_frame(2, frame, now));
+        CHECK(rl::decode(reinterpret_cast<const unsigned char*>(frame.data()), frame.size(), engine.frame_limit(), got));
+        CHECK(got.type == rl::Type::hello && got.proto == 1 && got.node == 1 && got.generation == 0x1122334455667788ull);
+        CHECK(got.wall_ms == now.wall_ms && got.tolerance_s == 5 && got.chunk_bytes == 65536 && got.flags == 0);
+        CHECK(got.members == std::vector<uint16_t>({1, 2}) && got.stores == 1);
+        CHECK(engine.next_frame(2, frame, now));
+        got = rl::Msg{};
+        CHECK(rl::decode(reinterpret_cast<const unsigned char*>(frame.data()), frame.size(), engine.frame_limit(), got));
+        CHECK(got.type == rl::Type::store_hello && got.store == 0 && got.round == 1 && got.name == "s");
+        CHECK(got.code == 1 && got.flags == 0x08 && got.count == 2 && got.shape == rl::shape_of(spec.stores[0].config));
+        CHECK(!engine.next_frame(2, frame, now));
     }
     {   // a store refusal is taken only once every store hello has come
         SimOptions o; o.stores = {plain("s"), plain("t")};
@@ -665,6 +784,26 @@ void store_refusals() {
         CHECK(s.engine(2).reason(0) == Cause::shape_lifetime && s.engine(2).reason(1) == Cause::start && s.engine(2).reason(2) == Cause::absent);
         CHECK(s.linked(1, 2) && s.count(1, Event::dropped_frame) == 0 && s.count(2, Event::dropped_frame) == 0);
     }
+    {   // a store is named on a link by its place among the store hellos sent, which a Failed store ahead of it shifts
+        SimOptions o; o.stores = {plain("a"), plain("s"), plain("t"), plain("u")};
+        Sim s(1, o);
+        s.edit(1, [](rl::NodeSpec& n) { n.stores[0].config.tombstone_seconds = 0; });
+        s.edit(2, [](rl::NodeSpec& n) { n.stores[2].config.max_lifetime = 60; });
+        s.start(1); s.start(2); s.run(2000);
+        CHECK(s.state(1, 0) == State::failed && s.state(1, 1) == State::joining && s.linked(1, 2) && s.settle());
+        CHECK(s.count(1, Event::dropped_frame) == 0 && s.count(2, Event::dropped_frame) == 0);
+        CHECK(s.count(1, Event::link_down) == 0 && s.count(2, Event::link_down) == 0);
+        const Cause first[] = {Cause::config, Cause::start, Cause::shape_lifetime, Cause::start};
+        const Cause second[] = {Cause::absent, Cause::start, Cause::shape_lifetime, Cause::start};
+        for (unsigned store = 0; store < 4; ++store) {
+            CHECK(s.engine(1).reason(store) == first[store] && s.engine(2).reason(store) == second[store]);
+            CHECK(s.count(1, Event::store_refused, store) == (store == 2 ? 1u : 0u));
+            CHECK(s.count(2, Event::store_refused, store) == (store == 0 || store == 2 ? 1u : 0u));
+        }
+        CHECK(last_of(s, 1, Event::link_up).a == 4 && last_of(s, 2, Event::link_up).a == 3);   // what each was told to expect
+        CHECK(s.frames(1, 2, rl::Type::store_hello) == 3 && s.frames(2, 1, rl::Type::store_hello) == 4);
+        CHECK(s.frames(1, 2, rl::Type::store_refuse) == 1 && s.frames(2, 1, rl::Type::store_refuse) == 2);
+    }
 }
 
 void configuration() {
@@ -760,6 +899,21 @@ void configuration() {
         CHECK(rl::shape_of(one) == rl::shape_of(two) && rl::shape_of(one)[2] != rl::shape_of(base)[2]);
         rs::Config grace = base; grace.sweep_grace += 1;
         CHECK(rl::shape_of(grace)[4] != rl::shape_of(base)[4]);
+        const auto differ_in = [](const rs::Config& one, const rs::Config& other, int only) {
+            const auto a = rl::shape_of(one), b = rl::shape_of(other);
+            for (int word = 0; word < 7; ++word)
+                if ((a[word] != b[word]) != (word == only)) return false;
+            return true;
+        };
+        rs::Config longer = base; longer.max_context += 1;                  // the other limit of the two
+        CHECK(differ_in(base, longer, 3));
+        rs::Config pair = base;                     // the same classes and rules, with other contexts sent elsewhere
+        pair.classes.push_back(rs::ClassConfig{"second", uint64_t{1} << 20, 4096});
+        pair.contexts = {{"special", 0u}};
+        rs::Config rest = pair; rest.default_class = 1;
+        CHECK(differ_in(pair, rest, 2));
+        rs::Config moved = pair; moved.contexts[0].second = 1;              // or one named context
+        CHECK(differ_in(pair, moved, 2) && rl::shape_of(moved)[2] != rl::shape_of(rest)[2]);
         rs::Config split = base, joined = base;     // a name cannot run into the one after it
         split.classes = {rs::ClassConfig{"ab", 1, 1}, rs::ClassConfig{"c", 1, 1}};
         joined.classes = {rs::ClassConfig{"a", 1, 1}, rs::ClassConfig{"bc", 1, 1}};
@@ -785,7 +939,12 @@ void hostile_frames() {
         Sim s(1, {}); s.start(1); s.start(2); s.run(100);
         inject(s, /*from*/ 2, /*to*/ 1, xchunk_for_store(9));  s.run(10); CHECK(last_down(s, 1) == Cause::bad_frame);
         CHECK(s.count(1, Event::dropped_frame) == 1 && downs(s, 2, Cause::closed) == 1);
+        CHECK(last_of(s, 1, Event::dropped_frame).a == 84 && last_of(s, 1, Event::dropped_frame).b == xchunk_for_store(9).size());
+        Sim none(1, {}); none.start(1); none.start(2); none.run(100);       // of an empty frame there is nothing to tell
+        inject(none, 2, 1, std::string());
+        CHECK(none.count(1, Event::dropped_frame) == 1 && last_of(none, 1, Event::dropped_frame).a == 0 && last_of(none, 1, Event::dropped_frame).b == 0);
         Sim k(1, {}); k.start(1); k.start(2); k.run(100); k.stall(2, 1, true); k.run(10500); CHECK(downs(k, 1, Cause::keepalive) == 1);
+        CHECK(k.count(1, Event::link_down) == 1 && downs(k, 2, Cause::clock) == 0);
         rl::NodeSpec slow = spec_of(1); slow.timing.resume_wait = 6 * slow.timing.peer_wait; CHECK(rl::Engine::validate(slow) == Cause::config);
         Sim h(1, {}); h.edit(1, [](rl::NodeSpec& n) { n.stores[0].config.tombstone_seconds = 40; n.stores[0].config.sweep_grace = 1; });   // half of 40 s is under the 23 s the default timings need
         h.start(1); CHECK(h.state(1) == State::failed && h.engine(1).reason(0) == Cause::config);
@@ -845,11 +1004,18 @@ void hostile_frames() {
         CHECK(!dropped_for([](rl::Msg& m) { m.name = "elsewhere"; }));
     }
     {   // a clock that drifts apart after the hello is caught by the keepalive
-        Sim s(1, {}); s.start(1); s.start(2); s.run(100); s.skew(2, 6001); s.run(4910);
-        CHECK(downs(s, 1, Cause::clock) == 1 && downs(s, 2, Cause::clock) == 1 && s.count(1, Event::link_refused) == 0);
-        CHECK(s.engine(1).reason(0) == Cause::start);                       // a drop is not a refusal until a hello is refused
-        s.run(1000);
-        CHECK(s.count(1, Event::link_refused) >= 1 && s.engine(1).reason(0) == Cause::clock);
+        // by the node whose clock is behind, to which the other reads ahead
+        for (unsigned behind : {1u, 2u}) {
+            const unsigned ahead = 3 - behind;
+            Sim s(1, {}); s.start(1); s.start(2); s.run(100); s.skew(2, behind == 1 ? 6001 : -6001); s.run(4910);
+            CHECK(downs(s, behind, Cause::clock) == 1 && s.count(behind, Event::link_down) == 1);
+            CHECK(downs(s, ahead, Cause::clock) == 0 && downs(s, ahead, Cause::closed) == 1 && s.count(ahead, Event::link_down) == 1);
+            CHECK(s.count(1, Event::link_refused) == 0 && s.count(2, Event::link_refused) == 0);
+            CHECK(s.engine(1).reason(0) == Cause::start);                   // a drop is not a refusal until a hello is refused
+            s.run(1000);                                                    // which the next one is, by both
+            CHECK(s.count(1, Event::link_refused) >= 1 && s.engine(1).reason(0) == Cause::clock);
+            CHECK(s.count(2, Event::link_refused) >= 1 && s.engine(2).reason(0) == Cause::clock);
+        }
     }
     {   // a peer that says hello and then nothing is dropped, not waited for
         Sim s(1, {}); s.start(1); s.start(2); s.hold_type(2, 1, rl::Type::store_hello, true); s.run(2000);

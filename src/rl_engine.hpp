@@ -106,13 +106,27 @@ struct Host {
 // was made for, member lists that differ in more than one number, a different
 // strict setting or chunk size, or clocks further apart than the smaller of
 // the two tolerances. A node's tolerance is the smallest clock_tolerance of
-// its stores that are not Failed, and the difference is judged in whole
-// seconds, as a store judges a stamp: with a tolerance of t seconds, clocks
-// up to 1000 * t + 999 ms apart pass. The same check is made on every ping
-// and pong. The refusal is remembered for that peer, and given by
-// `reason`, until a hello from it is accepted. A store is refused on one link
-// when the peer does not host it or describes it differently; the other
-// stores of the link are not affected.
+// its stores that are not Failed, or 5 seconds when it has none. With a
+// tolerance of t seconds the time in the peer's hello may differ from this
+// node's clock by at most 1000 * t ms, either way: that is the widest bound
+// under which a store takes every stamp the peer issues. The refusal is
+// remembered for that peer, and given by `reason`, until a hello from it is
+// accepted.
+//
+// Every ping and pong carries the sender's clock too. One that reads more
+// than the tolerance ahead drops the link with cause clock; the next hello is
+// then refused. One that reads behind is not judged: the time a frame spent
+// on its way makes it read behind, by any amount on a slow link, and never
+// ahead. A clock that has fallen behind is caught by its own node, to which
+// every other clock reads ahead, and a link too slow to use is ended by the
+// keepalive bound.
+//
+// A store whose clock_tolerance is 0 is Failed with cause config on a node
+// that has other members: it would take nothing stamped by a clock that is any
+// part of a second ahead of its own.
+//
+// A store is refused on one link when the peer does not host it or describes
+// it differently; the other stores of the link are not affected.
 struct Impl;   // the engine's state; rl_impl.hpp
 struct EngineTestAccess;
 

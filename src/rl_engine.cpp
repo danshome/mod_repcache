@@ -201,6 +201,10 @@ Impl::Impl(NodeSpec given, Host& h) : spec(std::move(given)), host(h) {
     for (size_t i = 0; i < stores.size(); ++i) {
         const rs::Config& c = spec.stores[i].config;
         if (rs::Store::validate(c) != rs::Status::ok || !fresh_enough(c, spec.timing)) continue;
+        // With a tolerance of 0 a store takes no stamp from a clock that is
+        // any part of a second ahead of its own, so it cannot share with a
+        // peer. A node that is the only member has no peer to differ from.
+        if (c.clock_tolerance == 0 && !peers.empty()) continue;
         sound[i] = true;
         uint64_t largest = 0;
         for (const rs::ClassConfig& k : c.classes) largest = std::max<uint64_t>(largest, k.max_value);
@@ -369,10 +373,10 @@ void Impl::refuse_store(size_t store, Peer& p, Cause cause, bool tell, Now) {
     host.event(Event::store_refused, static_cast<unsigned>(store), p.node, static_cast<uint64_t>(cause), 0);
 }
 
-bool Impl::clock_ok(const Peer& p, uint64_t peer_wall_ms, Now now) const {
-    const uint64_t apart =
-        now.wall_ms > peer_wall_ms ? now.wall_ms - peer_wall_ms : peer_wall_ms - now.wall_ms;
-    return apart <= 1000 * uint64_t{std::min(tolerance_s, p.tolerance_s)} + clock_slack_ms;
+bool Impl::clock_ok(const Peer& p, uint64_t peer_wall_ms, Now now, bool behind_too) const {
+    const uint64_t limit = 1000 * uint64_t{std::min(tolerance_s, p.tolerance_s)};
+    if (peer_wall_ms > now.wall_ms) return peer_wall_ms - now.wall_ms <= limit;
+    return !behind_too || now.wall_ms - peer_wall_ms <= limit;
 }
 
 void Impl::on_hello(Peer& p, const Msg& m, Now now) {
@@ -396,7 +400,7 @@ void Impl::on_hello(Peer& p, const Msg& m, Now now) {
     if (((m.flags & 0x01) != 0) != spec.strict || m.chunk_bytes != spec.chunk_bytes)
         return refuse_link(p, Cause::setting, now);
     p.tolerance_s = m.tolerance_s;
-    if (!clock_ok(p, m.wall_ms, now)) return refuse_link(p, Cause::clock, now);
+    if (!clock_ok(p, m.wall_ms, now, true)) return refuse_link(p, Cause::clock, now);
 
     p.refusal = Cause::none;
     p.announced = m.stores;
@@ -538,9 +542,12 @@ void Engine::received(uint16_t peer, const unsigned char* frame, size_t length, 
         }
     } else {
         switch (m.type) {
+            // A ping or pong reads behind by however long it was on its way,
+            // so only one that reads ahead is judged; a link that is too slow
+            // is ended by the keepalive bound instead.
             case Type::ping:
                 allowed = true;
-                if (!e.clock_ok(*p, m.wall_ms, now)) {
+                if (!e.clock_ok(*p, m.wall_ms, now, false)) {
                     e.drop(*p, Cause::clock, now);
                 } else {
                     Msg pong;
@@ -551,7 +558,7 @@ void Engine::received(uint16_t peer, const unsigned char* frame, size_t length, 
                 break;
             case Type::pong:
                 allowed = true;
-                if (!e.clock_ok(*p, m.wall_ms, now)) e.drop(*p, Cause::clock, now);
+                if (!e.clock_ok(*p, m.wall_ms, now, false)) e.drop(*p, Cause::clock, now);
                 break;
             case Type::refuse:
                 allowed = true;
