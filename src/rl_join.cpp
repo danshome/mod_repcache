@@ -355,6 +355,14 @@ bool Impl::on_write(Peer& p, const Msg& m, Now now) {
     // What the peer writes while its stream is on its way is part of what
     // it sends.
     if (streams(r) && !over(r)) r.in_at = now.mono_ms;
+    // The side that takes a copy gives up all it holds, and with it what it
+    // wrote before it learned that it takes one. Those writes come after its
+    // store hello of the round and before its xbegin. They are passed over
+    // here: this node's stream may be past their place already, and merged
+    // they would be held by the copy that is kept and missing from the one
+    // made of it. What came before that store hello was merged before this
+    // node's stream began, and is sent with it.
+    if (r.mode == Mode::copy && r.keeper && !r.begin_got) return true;
     merge_items(static_cast<size_t>(mine), p, m.items, now);
     return true;
 }
@@ -773,9 +781,16 @@ void Impl::submit(size_t store, rs::Op op, Done done, Now now) {
             for (Peer& p : peers) {
                 if (!accepted(s, p)) continue;
                 StoreLink& l = s.links[slot(p)];
-                // A serving peer is sent every write, and so is a peer with
-                // a round open: the stream may already be past its place.
-                if (l.peer_state != serving && (l.round.number == 0 || over(l.round))) continue;
+                // Every peer the store is exchanged with is sent every
+                // write, whatever it last said of itself and wherever its
+                // round stands. A stream may already be past the place, and
+                // a peer whose round is over becomes Serving on that round
+                // without another, at a moment this node learns of only
+                // later. A peer whose store hello has still to come is sent
+                // it by the stream, which begins after that hello. Only a
+                // Frozen peer is left out: by its own account it is out of
+                // step, and it is put in step by a round once it has thawed.
+                if (l.peer_state == frozen) continue;
                 Frame f;
                 f.type = Type::write;
                 encode(m, f.bytes);
