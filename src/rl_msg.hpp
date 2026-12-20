@@ -52,9 +52,8 @@ void encode(const Msg&, std::string& out);
 // Reads one whole frame. False, with `out` untouched, when the frame is empty,
 // longer than `frame_limit`, of an unknown type, cut short, followed by extra
 // bytes, or holds a count, length, code or flag outside what its type allows.
-// Never reads past `length`, and sizes nothing from a count before checking
-// that the frame is long enough to hold that many. Items are returned still
-// encoded in `items`; `packed` is left empty.
+// Never reads past `length`. Items are returned still encoded in `items`;
+// `packed` is left empty.
 //
 // A code is held to the values its type defines, with two exceptions that are
 // left to the receiver because it answers them by rule rather than by dropping
@@ -62,18 +61,15 @@ void encode(const Msg&, std::string& out);
 // of `hello`, the voters of `commit`, the nodes of `view`), where 0 decodes
 // although no node has that number.
 //
-// Memory: the decoded message is separate from the frame it was read from, so
-// a caller that bounds its memory counts both. What decode allocates is the
-// content it copies out of the frame, each byte once and never more than
-// `length` bytes in all, and the objects that hold it: one string per item and
-// one list entry per member, voter or view entry. Only those holders can take
-// the total past `length`: a message without items stays within `length` plus
-// decode_fixed bytes, and one with items adds one string object for each. An
-// item is at least 4 + min_item bytes of the frame, so the whole stays under
-// 2 * `length` plus decode_fixed bytes whether the frame is accepted or not. A
-// frame refused for a count it is too short for, or one over its limit, costs
-// decode_fixed at most.
-constexpr size_t decode_fixed = 512;
+// Memory. A frame that is refused takes nothing from the heap: the whole frame
+// is checked before any of it is kept, so no count, length or content of a
+// frame that does not decode sizes or fills an allocation. A frame that is
+// accepted is copied into a message separate from it, so a caller that bounds
+// its memory counts both. The content is copied once and is never more than
+// `length` bytes; beside it the message holds one string object for each item,
+// and a `view` entry takes four bytes for the three it has in the frame. An
+// item is at least 4 + min_item bytes of the frame, so the number of string
+// objects is at most `length` / (4 + min_item).
 bool decode(const unsigned char* data, size_t length, size_t frame_limit, Msg& out);
 
 }  // namespace rl

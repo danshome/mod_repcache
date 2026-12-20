@@ -184,9 +184,18 @@ std::string hello_with_members(size_t count) {
     return hello_with_members(members);
 }
 
+// rl::decode, with one rule held on every call any test makes through it: a
+// frame that is refused has asked nothing of the heap.
+bool checked(const unsigned char* data, size_t length, size_t limit, rl::Msg& out) {
+    const size_t before = heap_asked;
+    const bool taken = rl::decode(data, length, limit, out);
+    CHECK(taken || heap_asked == before);
+    return taken;
+}
+
 bool decodes(const std::string& frame) {
     rl::Msg out;
-    return rl::decode(bytes(frame), frame.size(), big, out);
+    return checked(bytes(frame), frame.size(), big, out);
 }
 
 // Whether the message, encoded as it stands, is taken back and comes back equal.
@@ -194,7 +203,7 @@ bool accepted(const rl::Msg& m) {
     std::string buf;
     rl::encode(m, buf);
     rl::Msg out;
-    return rl::decode(bytes(buf), buf.size(), big, out) && same(out, m);
+    return checked(bytes(buf), buf.size(), big, out) && same(out, m);
 }
 bool refused(const rl::Msg& m) {
     std::string buf;
@@ -213,7 +222,7 @@ void every_type() {
         rl::Msg m;
         if (!known(t)) {
             unsigned char b = static_cast<unsigned char>(t);
-            CHECK(!rl::decode(&b, 1, 1 << 20, m));
+            CHECK(!checked(&b, 1, 1 << 20, m));
             // An unknown type is refused whatever follows it, not only for being short.
             std::string longer(40, '\0');
             longer[0] = static_cast<char>(t);
@@ -223,12 +232,12 @@ void every_type() {
         std::string buf;
         rl::encode(sample(static_cast<Type>(t)), buf);
         rl::Msg out;
-        CHECK(rl::decode(bytes(buf), buf.size(), 1 << 20, out) && same(out, sample(static_cast<Type>(t))));
-        for (size_t n = 0; n < buf.size(); ++n) CHECK(!rl::decode(bytes(buf), n, 1 << 20, out));  // every truncation
+        CHECK(checked(bytes(buf), buf.size(), 1 << 20, out) && same(out, sample(static_cast<Type>(t))));
+        for (size_t n = 0; n < buf.size(); ++n) CHECK(!checked(bytes(buf), n, 1 << 20, out));  // every truncation
         std::string more = buf + '\0';
-        CHECK(!rl::decode(bytes(more), more.size(), 1 << 20, out));   // trailing byte
-        CHECK(!rl::decode(bytes(buf), buf.size(), buf.size() - 1, out));  // over the frame limit
-        CHECK(rl::decode(bytes(buf), buf.size(), buf.size(), out));       // exactly at the limit
+        CHECK(!checked(bytes(more), more.size(), 1 << 20, out));   // trailing byte
+        CHECK(!checked(bytes(buf), buf.size(), buf.size() - 1, out));  // over the frame limit
+        CHECK(checked(bytes(buf), buf.size(), buf.size(), out));       // exactly at the limit
         // encode appends: what was in the buffer stays in front of the frame
         std::string kept = "ab";
         rl::encode(sample(static_cast<Type>(t)), kept);
@@ -285,11 +294,11 @@ void hostile_counts() {
     // hostile counts: no allocation sized by the peer
     std::string x = header(Type::xchunk, /*store*/ 0, /*round*/ 1) + be32(0xFFFFFFFFu);
     rl::Msg out;
-    CHECK(!rl::decode(bytes(x), x.size(), 1 << 20, out));
+    CHECK(!checked(bytes(x), x.size(), 1 << 20, out));
     std::string h = hello_with_members(65);
-    CHECK(!rl::decode(bytes(h), h.size(), 1 << 20, out));
+    CHECK(!checked(bytes(h), h.size(), 1 << 20, out));
     std::string d = hello_with_members({3, 3});
-    CHECK(!rl::decode(bytes(d), d.size(), 1 << 20, out));
+    CHECK(!checked(bytes(d), d.size(), 1 << 20, out));
     // the same frames within the limits are taken, so it is the count that refused them
     CHECK(decodes(hello_with_members(64)));
     CHECK(decodes(hello_with_members({3, 4})));
@@ -333,13 +342,13 @@ void hostile_counts() {
 
     // a failed decode leaves the caller's message as it was
     rl::Msg kept = sample(Type::verdict);
-    CHECK(!rl::decode(bytes(x), x.size(), big, kept) && same(kept, sample(Type::verdict)));
-    CHECK(!rl::decode(nullptr, 0, big, kept) && same(kept, sample(Type::verdict)));
+    CHECK(!checked(bytes(x), x.size(), big, kept) && same(kept, sample(Type::verdict)));
+    CHECK(!checked(nullptr, 0, big, kept) && same(kept, sample(Type::verdict)));
     // and a good one replaces every field of it, leaving nothing of the earlier message
     std::string p;
     rl::encode(sample(Type::ping), p);
     rl::Msg reused = sample(Type::xchunk);
-    CHECK(rl::decode(bytes(p), p.size(), big, reused) && same(reused, sample(Type::ping)));
+    CHECK(checked(bytes(p), p.size(), big, reused) && same(reused, sample(Type::ping)));
 }
 
 void ranges() {
@@ -593,7 +602,7 @@ void packed_items() {
     rl::encode(sample(Type::touches), b4);
     CHECK(b3 == b4);
     rl::Msg out;
-    CHECK(rl::decode(bytes(b3), b3.size(), big, out));
+    CHECK(checked(bytes(b3), b3.size(), big, out));
     CHECK(out.items == one.items && out.packed.empty() && out.packed_count == 0);
 }
 
@@ -608,20 +617,24 @@ size_t asked_by_decode(const std::string& frame, bool& taken) {
 // string object, and what a library adds to a string's storage (a terminator,
 // rounding up, a record for checked iterators).
 const size_t holder = sizeof(std::string) + 32;
-// Two bounds on a frame that carries, or claims and has room for, `items`
-// items. The frame's bytes are copied at most once and nothing is taken beside
-// them but one holder per item; and the whole is under twice the frame.
+// What a library may add to the lists, the name and the message itself.
+const size_t slack = 512;
+// A frame that carries, or claims and has room for, `items` items. Refused, it
+// takes nothing. Accepted, its bytes are copied at most once and nothing is
+// taken beside them but one holder per item, and the whole is under twice the
+// frame.
 bool within(const std::string& frame, size_t items, bool expect_taken) {
     bool taken = false;
     const size_t asked = asked_by_decode(frame, taken);
-    return taken == expect_taken && asked <= frame.size() + items * holder + rl::decode_fixed &&
-           asked <= 2 * frame.size() + rl::decode_fixed;
+    if (taken != expect_taken) return false;
+    if (!taken) return asked == 0;
+    return asked <= frame.size() + items * holder + slack && asked <= 2 * frame.size() + slack;
 }
-// A frame refused before anything is sized by what it claims.
-bool refused_cheaply(const std::string& frame) {
+// A frame refused without a byte asked of the heap.
+bool refused_free(const std::string& frame) {
     bool taken = true;
     const size_t asked = asked_by_decode(frame, taken);
-    return !taken && asked <= rl::decode_fixed;
+    return !taken && asked == 0;
 }
 
 std::string items_of(size_t count, size_t size) {
@@ -656,12 +669,65 @@ void memory() {
     CHECK(within(xhead + be32(many) + small, many, true));
     CHECK(within(thead + be32(many) + small, many, true));
     CHECK(within(whead + be16(many) + small, many, true));
-    // refused only at the last item, after room was made for all of them
+    // A fault found only at the last item, or after it: the frame is refused
+    // and the sound items in front of the fault were not kept on the way.
     std::string bad_last = xhead + be32(many) + small;
     bad_last.resize(bad_last.size() - 1);
-    CHECK(within(bad_last, many, false));
+    CHECK(refused_free(bad_last));
     std::string short_last = xhead + be32(many) + items_of(many - 1, rl::min_item) + be32(64) + blob(69, 1);
-    CHECK(within(short_last, many, false));
+    CHECK(refused_free(short_last));
+    CHECK(refused_free(xhead + be32(many) + small + '\0'));
+    CHECK(refused_free(thead + be32(many) + small + '\0'));
+    CHECK(refused_free(whead + be16(many) + small + '\0'));
+    CHECK(refused_free(xhead + be32(1) + items_of(1, 300000) + '\0'));
+    CHECK(refused_free(xhead + be32(2) + items_of(1, 300000) + be32(64) + blob(64, 1)));
+    {   // a proposal of an unknown kind, and one followed by a second item
+        rl::Msg bad = sample(Type::propose);
+        bad.items = {blob(300000, 9)};
+        bad.code = 5;
+        std::string frame;
+        rl::encode(bad, frame);
+        CHECK(refused_free(frame));
+        bad.code = 1;
+        bad.items.push_back(blob(70, 1));
+        frame.clear();
+        rl::encode(bad, frame);
+        CHECK(refused_free(frame));
+    }
+    {   // lists that are sound until their last entry, and a name with a fault after it
+        std::vector<uint16_t> members = ascending(64);
+        members[63] = members[62];
+        CHECK(refused_free(hello_with_members(members)));
+        std::string stores = hello_with_members(64);
+        stores[stores.size() - 2] = '\x01';
+        stores[stores.size() - 1] = '\x01';
+        CHECK(refused_free(stores));
+        rl::Msg bad = sample(Type::commit);
+        bad.members = ascending(63);
+        bad.members[62] = bad.members[61];
+        std::string frame;
+        rl::encode(bad, frame);
+        CHECK(refused_free(frame));
+        bad = sample(Type::view);
+        bad.view.clear();
+        for (uint16_t i = 0; i < 64; ++i) bad.view.push_back({static_cast<uint16_t>(i + 1), 1});
+        bad.view[63].second = 8;
+        frame.clear();
+        rl::encode(bad, frame);
+        CHECK(refused_free(frame));
+        bad = sample(Type::store_hello);
+        bad.name = std::string(64, 'n');
+        bad.code = 4;
+        frame.clear();
+        rl::encode(bad, frame);
+        CHECK(refused_free(frame));
+    }
+    // The reverse holds too: an accepted frame of items does take memory, so
+    // the zero above is a measurement and not a blind counter.
+    {
+        bool taken = false;
+        CHECK(asked_by_decode(xhead + be32(many) + small, taken) >= many * rl::min_item && taken);
+    }
     // large items are copied once: beside their bytes there is one holder each
     CHECK(within(xhead + be32(1) + items_of(1, 300000), 1, true));
     CHECK(within(thead + be32(3) + items_of(3, 100000), 3, true));
@@ -682,23 +748,23 @@ void memory() {
 
     // A count the bytes cannot hold is refused before room is made for it,
     // however long the frame is.
-    CHECK(refused_cheaply(xhead + be32(many + 1) + small));
-    CHECK(refused_cheaply(xhead + be32(0xFFFFFFFFu) + small));
-    CHECK(refused_cheaply(thead + be32(many + 1) + small));
-    CHECK(refused_cheaply(whead + be16(many + 1) + small));
-    CHECK(refused_cheaply(whead + be16(0xFFFF) + small));
-    CHECK(refused_cheaply(std::string(1, static_cast<char>(Type::view)) + be16(65) + std::string(65 * 3, '\1')));
-    CHECK(refused_cheaply(std::string(1, static_cast<char>(Type::view)) + be16(64) + std::string(64 * 3 - 1, '\1')));
-    CHECK(refused_cheaply(hello_with_members(65)));
+    CHECK(refused_free(xhead + be32(many + 1) + small));
+    CHECK(refused_free(xhead + be32(0xFFFFFFFFu) + small));
+    CHECK(refused_free(thead + be32(many + 1) + small));
+    CHECK(refused_free(whead + be16(many + 1) + small));
+    CHECK(refused_free(whead + be16(0xFFFF) + small));
+    CHECK(refused_free(std::string(1, static_cast<char>(Type::view)) + be16(65) + std::string(65 * 3, '\1')));
+    CHECK(refused_free(std::string(1, static_cast<char>(Type::view)) + be16(64) + std::string(64 * 3 - 1, '\1')));
+    CHECK(refused_free(hello_with_members(65)));
     const std::string chead = std::string(1, static_cast<char>(Type::commit)) + be16(0) + std::string(14, '\1');
-    CHECK(refused_cheaply(chead + std::string(1, '\x40') + std::string(128, '\1')));
-    CHECK(refused_cheaply(chead + std::string(1, '\x3f') + std::string(125, '\1')));
+    CHECK(refused_free(chead + std::string(1, '\x40') + std::string(128, '\1')));
+    CHECK(refused_free(chead + std::string(1, '\x3f') + std::string(125, '\1')));
     // over the frame limit: nothing is read at all
     const std::string full = xhead + be32(many) + small;
     rl::Msg out;
     const size_t before = heap_asked;
-    CHECK(!rl::decode(bytes(full), full.size(), full.size() - 1, out));
-    CHECK(heap_asked - before <= rl::decode_fixed);
+    CHECK(!checked(bytes(full), full.size(), full.size() - 1, out));
+    CHECK(heap_asked == before);
 
     // The lists that are not items, at their longest: no holders, so the frame's
     // length and the fixed part cover them.
@@ -730,7 +796,7 @@ void flipped_bits() {
         const size_t bit = g.below(buf.size() * 8);
         buf[bit / 8] = static_cast<char>(buf[bit / 8] ^ (1u << (bit % 8)));
         rl::Msg out;
-        if (!rl::decode(bytes(buf), buf.size(), big, out)) continue;
+        if (!checked(bytes(buf), buf.size(), big, out)) continue;
         std::string again;
         rl::encode(out, again);
         CHECK(again == buf);
