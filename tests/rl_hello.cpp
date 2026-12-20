@@ -398,6 +398,35 @@ void clocks() {
         old.skew(2, 60000); old.run(1);
         CHECK(old.frames(1, 2, rl::Type::pong) == 1 && old.count(2, Event::link_down) == 0);
     }
+    {   // a node's tolerance is the smallest among its own stores, wherever that store stands
+        for (unsigned strictest : {0u, 1u}) {
+            SimOptions o; o.stores = {plain("s"), plain("t")};
+            o.stores[strictest].config.clock_tolerance = 2;
+            o.stores[1 - strictest].config.clock_tolerance = 10;
+            Sim out(1, o); out.skew(2, 2000); out.start(1); out.start(2); out.run(2000);   // node 2 reads 2001 ms
+            CHECK(!out.linked(1, 2) && out.count(2, Event::link_up) == 0 && out.count(2, Event::link_refused) >= 1);
+            CHECK(out.engine(1).reason(0) == Cause::clock && out.engine(2).reason(0) == Cause::clock);
+            Sim far(1, o); far.skew(2, 5000); far.start(1); far.start(2); far.run(2000);   // nor is it any value between the two
+            CHECK(far.count(1, Event::link_up) == 0 && far.count(2, Event::link_up) == 0);
+            CHECK(far.engine(1).reason(0) == Cause::clock && far.engine(2).reason(0) == Cause::clock);
+            Sim in(1, o); in.skew(2, 1999); in.start(1); in.start(2); in.run(2000);
+            CHECK(in.linked(1, 2) && in.count(1, Event::link_refused) == 0 && in.count(2, Event::link_refused) == 0);
+            Sim told(1, o); told.start(1);          // and it is what the node says in its hello
+            const rl::Now now{wall_of(told, 1), told.now()};
+            told.engine(1).link_up(2, now);
+            std::string frame; rl::Msg got;
+            CHECK(told.engine(1).next_frame(2, frame, now));
+            CHECK(rl::decode(reinterpret_cast<const unsigned char*>(frame.data()), frame.size(),
+                             told.engine(1).frame_limit(), got));
+            CHECK(got.type == rl::Type::hello && got.tolerance_s == 2);
+        }
+    }
+    {   // a ping carries its sender's clock: a node that is behind and gets no pong learns it from the peer's ping
+        Sim s(1, {}); s.start(1); s.start(2); s.run(100);
+        s.hold_type(2, 1, rl::Type::pong, true); s.skew(2, 6001); s.run(4910);
+        CHECK(s.frames(2, 1, rl::Type::ping) == 1 && s.frames(2, 1, rl::Type::pong) == 0);
+        CHECK(downs(s, 1, Cause::clock) == 1 && s.count(1, Event::link_down) == 1 && downs(s, 2, Cause::clock) == 0);
+    }
 }
 
 void dropped_links() {
@@ -658,6 +687,21 @@ void engine_alone() {
         CHECK(got.type == rl::Type::store_hello && got.store == 0 && got.round == 1 && got.name == "s");
         CHECK(got.code == 1 && got.flags == 0x08 && got.count == 2 && got.shape == rl::shape_of(spec.stores[0].config));
         CHECK(!engine.next_frame(2, frame, now));
+        // And of its clock: once it has sent nothing for the keepalive time it
+        // queues a ping, which carries the time it was queued at.
+        m = rl::Msg{}; m.type = rl::Type::store_hello; m.round = 1; m.name = "s"; m.code = 1;
+        m.shape = rl::shape_of(spec.stores[0].config);
+        const std::string theirs = encoded(m);
+        engine.received(2, reinterpret_cast<const unsigned char*>(theirs.data()), theirs.size(), now);
+        const rl::Now early{now.wall_ms + 4999, 4999}, due{now.wall_ms + 5000, 5000}, later{now.wall_ms + 5007, 5007};
+        engine.tick(early);
+        CHECK(!engine.next_frame(2, frame, early));
+        engine.tick(due);
+        CHECK(engine.next_frame(2, frame, later));
+        got = rl::Msg{};
+        CHECK(rl::decode(reinterpret_cast<const unsigned char*>(frame.data()), frame.size(), engine.frame_limit(), got));
+        CHECK(got.type == rl::Type::ping && got.wall_ms == due.wall_ms);
+        CHECK(!engine.next_frame(2, frame, later));
     }
     {   // a store refusal is taken only once every store hello has come
         SimOptions o; o.stores = {plain("s"), plain("t")};
