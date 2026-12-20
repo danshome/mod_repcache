@@ -75,7 +75,7 @@ int main() {
     bigctx[2] = static_cast<char>(0xFF);
     CHECK(rs::decode("b1", bytes(bigctx), bigctx.size(), out, used) == rs::Status::invalid);
     // Unknown kinds are refused.
-    for (int kind : {0, 5, 255}) {
+    for (int kind : {0, 6, 255}) {
         std::string k = buf;
         k[0] = static_cast<char>(kind);
         CHECK(rs::decode("b1", bytes(k), k.size(), out, used) == rs::Status::invalid);
@@ -122,6 +122,36 @@ int main() {
     touch.expires = 777;
     touch.stamp = {11, 2, 4};
     round_trip(touch);
+
+    // A husk: a record's identity and a keep_until, without value or expiry.
+    rs::Item husk;
+    husk.kind = rs::Item::husk;
+    husk.context = "ctx";
+    husk.key = std::string("k\0\xff", 3);
+    husk.version = INT32_MAX;
+    husk.incarnation = {12, 3, 5};
+    husk.stamp = {UINT64_MAX, UINT32_MAX, UINT16_MAX};
+    husk.keep_until = INT64_MAX;
+    round_trip(husk);
+    std::string wire;
+    rs::encode("b1", husk, wire);
+    CHECK(static_cast<unsigned char>(wire[0]) == 5);  // the kind on the wire
+    CHECK(rs::decode("b1", bytes(wire), wire.size(), out, used) == rs::Status::ok);
+    CHECK(out.kind == rs::Item::husk && out.value.empty() && out.expires == 0);
+    CHECK(rs::decode("b2", bytes(wire), wire.size(), out, used) == rs::Status::corrupt);
+    for (size_t n = 0; n < wire.size(); ++n)  // every truncation is refused
+        CHECK(rs::decode("b1", bytes(wire), n, out, used) == rs::Status::invalid);
+    for (size_t i = 0; i < wire.size(); ++i) {  // every single-bit flip is refused
+        for (int bit = 0; bit < 8; ++bit) {
+            std::string bad = wire;
+            bad[i] = static_cast<char>(bad[i] ^ (1 << bit));
+            CHECK(rs::decode("b1", bytes(bad), bad.size(), out, used) != rs::Status::ok);
+        }
+    }
+    // The tag covers the kind: a husk is not its record without a value.
+    rs::Item bare = husk;
+    bare.kind = rs::Item::record;
+    CHECK(rs::item_tag("b1", bare) != rs::item_tag("b1", husk));
 
     rs::Item empty;  // zero-length fields survive the codec; the store polices them
     round_trip(empty);

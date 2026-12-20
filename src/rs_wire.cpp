@@ -63,7 +63,7 @@ Status decode(std::string_view binding, const unsigned char* data, size_t length
               size_t& consumed) {
     if (data == nullptr || length < header_size + tag_size) return Status::invalid;
     const unsigned kind = data[0];
-    if (kind < Item::record || kind > Item::touch) return Status::invalid;
+    if (kind < Item::record || kind > Item::husk) return Status::invalid;
     const uint64_t context_len = get(data + 1, 2);
     const uint64_t key_len = get(data + 3, 2);
     const uint64_t value_len = get(data + 5, 4);
