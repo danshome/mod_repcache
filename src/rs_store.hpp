@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <shared_mutex>
 #include <string>
@@ -18,9 +19,12 @@ constexpr uint64_t record_overhead = 128, tombstone_overhead = 64;
 // Bytes a live record charges to its class: its own cost plus the reserve that
 // lets its tombstone fit later.
 uint64_t record_cost(size_t context, size_t key, size_t value);
-// Bytes a context's touch entry charges to the context's class while the
-// context holds no records: one tombstone's cost. It is never more than the
-// cost of the record whose removal left the context empty, so it always fits.
+// Bytes a record tombstone charges: the reserve inside record_cost.
+uint64_t tombstone_cost(size_t context, size_t key);
+// One tombstone's cost for a context: what a context tombstone charges to the
+// context's class, and what the context's touch entry charges while the
+// context holds no records. It is never more than the cost of the record whose
+// removal left the context empty, so it always fits then.
 uint64_t touch_cost(size_t context);
 
 struct ReadResult {
@@ -35,6 +39,18 @@ struct ClassUsage {
 };
 
 // In-process store. Time is always passed in; the store never reads a clock.
+//
+// A context holds at most one context tombstone (the floor), at most one touch
+// with a stamp greater than the floor's, and per key at most one tombstone with
+// a stamp greater than the floor's and at most one record whose incarnation is
+// greater than the floor's stamp and the key's tombstone stamp. The record kept
+// is the greatest by (incarnation, version, value stamp). Every comparison is
+// strict, and what does not satisfy its condition is dropped whole. Operations
+// and merged items both leave this shape, so stores that were given the same
+// items hold the same state. The bytes charged to a class follow from the
+// state alone: record_cost for each record, one tombstone's cost for each
+// record tombstone and each context tombstone, and touch_cost for the touch of
+// a context that holds no records.
 class Store {
 public:
     // invalid when the configuration breaks any rule the store depends on.
@@ -44,21 +60,57 @@ public:
     ReadResult read(std::string_view context, std::string_view key, int64_t now) const;
     // The verdict apply would give; changes nothing.
     Status check(const Op&, int64_t now) const;
+    // An operation's stamp must be strictly greater than every stamp held for
+    // what it affects, or the result is invalid and nothing changes: for create,
+    // update and remove the context tombstone's stamp, the key's tombstone stamp
+    // and the held record's incarnation and value stamp; for touch and
+    // remove_context every stamp held in the context. A caller that passes each
+    // merged item's stamps to Clock::observe before its next operation never
+    // sees this.
     Status apply(const Op&, int64_t now, int32_t* version = nullptr);
     // Frees every record whose effective expiry is <= now and every tombstone
-    // whose keep_until is <= now, then drops a context's
-    // touch entry only when the context has no records and the touch's own
-    // expiry is <= now. Nothing else drops a touch entry: it outlives
-    // remove_context and the removal of the context's last record, so a record
-    // arriving later with an older stamp is still covered. While its context
-    // holds records a touch entry is free, since those records are charged; once
-    // the context is empty it is charged touch_cost to the context's class, so
-    // kept touch entries stay inside the class budget.
+    // whose keep_until is <= now, then drops a context's touch entry when the
+    // context has no records and the touch's own expiry is <= now. Besides a
+    // later context tombstone, nothing else drops a touch entry: it outlives the
+    // removal of the context's last record, so a record arriving later with an
+    // older stamp is still covered. While its context holds records a touch
+    // entry is free, since those records are charged; once the context is empty
+    // it is charged touch_cost to the context's class, so kept touch entries
+    // stay inside the class budget.
     void sweep(int64_t now);
+    // Folds one item from another store into this one. Returns ok when the item
+    // was stored or correctly dropped, invalid for an item no legal history
+    // produces (a malformed item, or a twin of a held record or touch that
+    // differs in value or expiry), and no_room when it does not fit its class.
+    //
+    // As long as no merge returns no_room or invalid, no sweep runs between the
+    // deliveries and now is held fixed, the resulting state depends only on the
+    // set of distinct items delivered, not on their order or repetition. now
+    // never decides between items: it only makes a tombstone whose keep_until
+    // is <= now have no effect at all. A tombstone first removes what it covers
+    // and is then charged, so the removal stands even when the result is
+    // no_room.
+    //
+    // A deleted record stays deleted only while its tombstone is held. The
+    // caller must not deliver an item that has been in flight longer than the
+    // tombstone retention; a store that has lagged longer takes a full copy
+    // instead of merging.
+    Status merge(const Item&, int64_t now);
+    // Calls the function for every context tombstone, touch, record tombstone
+    // and record held, each as the item that merge would store unchanged. Stores
+    // that hold the same state produce the same items. The function runs under
+    // the store's lock and must not call back into the store.
+    void for_each_item(const std::function<void(const Item&)>&) const;
     ClassUsage usage(unsigned class_index) const;
     // Record tombstones plus context tombstones held now.
     uint64_t tombstone_count() const;
     uint64_t corrupt_count() const;
+    // Merges that returned no_room; each is also counted in its class's refused.
+    uint64_t merge_refused() const;
+    // The part of merge_refused that were tombstones or context tombstones.
+    uint64_t merge_refused_tombstones() const;
+    // Merges that returned invalid.
+    uint64_t merge_invalid() const;
 
 private:
     struct Record {
@@ -76,19 +128,16 @@ private:
         bool charged = false;  // true exactly while the context holds no records
     };
 
-    // A deleted record. Its space is the reserve the record made at create; it
-    // stays until keep_until, so an older create arriving later is refused.
+    // A deleted record. It stays until keep_until, beside any later record of
+    // its key, so an older copy of the record arriving later is dropped.
     struct Tomb {
         Stamp stamp;
         int64_t keep_until = 0;
     };
-    // A deleted context: covers every record of the context with an older stamp.
-    // charge is the reserves of the records and tombstones it replaced, or one
-    // tombstone's cost when there were none.
+    // A deleted context: covers everything in the context that is not newer.
     struct ContextTomb {
         Stamp stamp;
         int64_t keep_until = 0;
-        uint64_t charge = 0;
     };
 
     // The outcome of an operation, decided without changing anything.
@@ -109,12 +158,21 @@ private:
     // The record's own expiry, or the context touch's when that touch is newer
     // than the record's value stamp. The caller holds the lock.
     int64_t effective_expires(std::string_view context, const Record&) const;
-    // Replaces the context's records and record tombstones with one context
-    // tombstone. Stores nothing when the context held neither and the floor does
-    // not fit; the caller holds the lock.
+    // Replaces everything the context holds with one context tombstone. Stores
+    // nothing when the context held nothing and the tombstone does not fit; the
+    // caller holds the lock.
     void drop_context(const Op&, int64_t now);
-    // The stamp of the newest tombstone covering the record, or nullptr.
-    const Stamp* covering_stamp(std::string_view context, std::string_view key) const;
+    // Whether the stamp is strictly greater than every stamp held for the key
+    // (the last three: for the whole context). The caller holds the lock.
+    bool newer_than_key(std::string_view context, std::string_view key, const Stamp&) const;
+    bool newer_than_context(std::string_view context, const Stamp&) const;
+    // Removes the touch, the record tombstones and the records of the context
+    // that a context tombstone with this stamp covers, and releases what they
+    // were charged. The caller holds the lock.
+    void clear_covered(const std::string& context, const Stamp& floor);
+    // Adds the bytes to the class when they fit. The caller holds the lock.
+    static bool charge(ClassUsage&, uint64_t bytes);
+    Status merge_item(const Item&, int64_t now);  // caller holds the lock
     void apply_touch(const Op&, int64_t now);
     // Charges the context's touch entry when the context holds no records and
     // releases the charge when it holds some. Called after the context's
@@ -131,6 +189,7 @@ private:
     std::map<std::string, std::map<std::string, Tomb, std::less<>>, std::less<>> tombs_;
     std::map<std::string, ContextTomb, std::less<>> context_tombs_;
     std::vector<ClassUsage> usage_;
+    uint64_t merge_refused_ = 0, merge_refused_tombstones_ = 0, merge_invalid_ = 0;
     mutable std::atomic<uint64_t> corrupt_{0};
 };
 

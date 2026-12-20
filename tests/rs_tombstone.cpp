@@ -119,8 +119,8 @@ void context_tombstone() {
     CHECK(s.apply(op(X, "n", "", "", 0, 4), 10) == rs::Status::ok);
     CHECK(s.tombstone_count() == 1 && s.usage(0).records == 0);
     CHECK(s.read("n", "a", 10).status == rs::Status::missing);
-    // Charged the reserves of what it replaced, nothing more.
-    CHECK(s.usage(0).used == reserve(1, 1) + reserve(1, 1));
+    // Charged one tombstone's cost, whatever it replaced.
+    CHECK(s.usage(0).used == rs::touch_cost(1));
     CHECK(s.apply(op(C, "n", "a", "late", 1000, 3), 10) == rs::Status::invalid);
     CHECK(s.apply(op(C, "n", "b", "late", 1000, 3), 10) == rs::Status::invalid);
     CHECK(s.apply(op(C, "n", "c", "ok", 1000, 5), 10) == rs::Status::ok);  // higher stamp

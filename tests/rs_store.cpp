@@ -99,6 +99,8 @@ void basics() {
     r = s.read("s1", "k", 10);
     CHECK(r.value == "two" && r.version == 2 && r.expires == 600);
     u.expected_version = 0;  // unconditional
+    CHECK(s.apply(u, 10) == rs::Status::invalid);  // its stamp is the held value's: stale
+    u.stamp = rs::Stamp{4, 0, 1};
     CHECK(s.apply(u, 10, &v) == rs::Status::ok && v == 3);
     CHECK(s.apply(op(U, "s1", "nope", "x", 600, 4), 10) == rs::Status::missing);
     CHECK(s.apply(op(R, "s1", "nope", "", 0, 5), 10) == rs::Status::missing);

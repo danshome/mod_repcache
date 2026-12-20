@@ -17,12 +17,11 @@ uint64_t record_cost(size_t context, size_t key, size_t value) {
     return record_overhead + context + key + value + tombstone_overhead + context + key;
 }
 
+uint64_t tombstone_cost(size_t context, size_t key) { return tombstone_overhead + context + key; }
+
 uint64_t touch_cost(size_t context) { return tombstone_overhead + context; }
 
 namespace {
-
-// What a record's tombstone holds: the reserve inside record_cost.
-uint64_t reserve_of(size_t context, size_t key) { return tombstone_overhead + context + key; }
 
 int64_t saturating_add(int64_t a, int64_t b) {
     return b > 0 && a > std::numeric_limits<int64_t>::max() - b ? std::numeric_limits<int64_t>::max() : a + b;
@@ -87,16 +86,15 @@ int64_t Store::effective_expires(std::string_view context, const Record& r) cons
 
 Store::Decision Store::decide(const Op& op, int64_t now) const {
     Decision d;
-    if (op.kind == Op::remove_context) {
-        if (!op.context.empty() && op.context.size() <= config_.max_context) d.status = Status::ok;
-        return d;
-    }
-    if (op.kind == Op::touch) {
-        if (!op.context.empty() && op.context.size() <= config_.max_context) d.status = Status::ok;
+    if (op.kind == Op::remove_context || op.kind == Op::touch) {
+        if (!op.context.empty() && op.context.size() <= config_.max_context &&
+            newer_than_context(op.context, op.stamp))
+            d.status = Status::ok;
         return d;
     }
     if (op.kind != Op::create && op.kind != Op::update && op.kind != Op::remove) return d;
     if (!within_limits(op)) return d;
+    if (!newer_than_key(op.context, op.key, op.stamp)) return d;  // invalid: a stale stamp
     d.cls = class_of(op.context);
     const auto table = records_.find(op.context);
     if (table != records_.end()) {
@@ -129,8 +127,6 @@ Store::Decision Store::decide(const Op& op, int64_t now) const {
             d.status = Status::exists;
             return d;
         }
-        const Stamp* covering = covering_stamp(op.context, op.key);
-        if (covering != nullptr && op.stamp < *covering) return d;  // invalid: older than a tombstone
         if (op.value.size() > config_.classes[d.cls].max_value) {
             d.status = Status::too_large;
             return d;
@@ -168,17 +164,43 @@ Store::Decision Store::decide(const Op& op, int64_t now) const {
     return d;
 }
 
-const Stamp* Store::covering_stamp(std::string_view context, std::string_view key) const {
-    const Stamp* newest = nullptr;
-    const auto table = tombs_.find(context);
-    if (table != tombs_.end()) {
-        const auto it = table->second.find(key);
-        if (it != table->second.end()) newest = &it->second.stamp;
+bool Store::newer_than_key(std::string_view context, std::string_view key, const Stamp& stamp) const {
+    const auto floor = context_tombs_.find(context);
+    if (floor != context_tombs_.end() && !(floor->second.stamp < stamp)) return false;
+    const auto tombs = tombs_.find(context);
+    if (tombs != tombs_.end()) {
+        const auto tomb = tombs->second.find(key);
+        if (tomb != tombs->second.end() && !(tomb->second.stamp < stamp)) return false;
     }
-    const auto c = context_tombs_.find(context);
-    if (c != context_tombs_.end() && (newest == nullptr || *newest < c->second.stamp))
-        newest = &c->second.stamp;
-    return newest;
+    const auto table = records_.find(context);
+    if (table != records_.end()) {
+        const auto r = table->second.find(key);
+        if (r != table->second.end() && !(r->second.incarnation < stamp && r->second.stamp < stamp))
+            return false;
+    }
+    return true;
+}
+
+bool Store::newer_than_context(std::string_view context, const Stamp& stamp) const {
+    const auto floor = context_tombs_.find(context);
+    if (floor != context_tombs_.end() && !(floor->second.stamp < stamp)) return false;
+    const auto touch = touches_.find(context);
+    if (touch != touches_.end() && !(touch->second.stamp < stamp)) return false;
+    const auto tombs = tombs_.find(context);
+    if (tombs != tombs_.end())
+        for (const auto& entry : tombs->second)
+            if (!(entry.second.stamp < stamp)) return false;
+    const auto table = records_.find(context);
+    if (table != records_.end())
+        for (const auto& entry : table->second)
+            if (!(entry.second.incarnation < stamp && entry.second.stamp < stamp)) return false;
+    return true;
+}
+
+bool Store::charge(ClassUsage& u, uint64_t bytes) {
+    if (u.used > u.limit || bytes > u.limit - u.used) return false;
+    u.used += bytes;
+    return true;
 }
 
 ReadResult Store::read(std::string_view context, std::string_view key, int64_t now) const {
@@ -236,23 +258,19 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
         if (table->second.empty()) records_.erase(table);  // the touch entry stays: see sweep
     }
     if (op.kind == Op::remove) {
-        // The record's reserve stays charged as the tombstone. An older tombstone
-        // of the same key is replaced and its reserve released, since the new
-        // record made a reserve of its own.
-        const uint64_t held = reserve_of(op.context.size(), op.key.size());
-        auto& slot = tombs_[op.context];
-        const auto old = slot.find(op.key);
+        // The tombstone takes the reserve the record just released, or the place
+        // of the key's older tombstone. Its keep_until is fixed here, from the
+        // expiry it covers and the tombstone it replaces, and never changes after.
         Tomb t{op.stamp, std::max(saturating_add(now, config_.tombstone_seconds),
                                   saturating_add(d.covered_expiry, config_.clock_tolerance))};
-        if (old != slot.end()) {
-            if (t.stamp < old->second.stamp) t.stamp = old->second.stamp;
-            t.keep_until = std::max(t.keep_until, old->second.keep_until);
-            u.used -= held;
-            --u.tombstones;
+        const auto slot = tombs_[op.context].try_emplace(op.key);
+        if (slot.second) {
+            u.used += tombstone_cost(op.context.size(), op.key.size());
+            ++u.tombstones;
+        } else {
+            t.keep_until = std::max(t.keep_until, slot.first->second.keep_until);
         }
-        slot[op.key] = t;
-        u.used += held;
-        ++u.tombstones;
+        slot.first->second = t;
     }
     if (!d.store) {
         settle_touch(op.context);
@@ -275,59 +293,70 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
 }
 
 void Store::drop_context(const Op& op, int64_t now) {
-    // The records go and a context tombstone takes their reserves. The touch
-    // entry stays until sweep drops it, and is charged from here on.
+    // The stamp is newer than everything the context holds, so all of it goes
+    // and one context tombstone stays. Its keep_until is fixed here, from the
+    // expiries and tombstones it covers, and never changes after.
     const std::string& context = op.context;
     ClassUsage& u = usage_[class_of(context)];
-    const auto existing = context_tombs_.find(context);
-    const auto table = records_.find(context);
-    const auto tombs = tombs_.find(context);
-
-    uint64_t charge = 0;
     int64_t keep_until = saturating_add(now, config_.tombstone_seconds);
+    const auto table = records_.find(context);
     if (table != records_.end()) {
         int64_t latest = 0;
-        for (const auto& entry : table->second) {
+        for (const auto& entry : table->second)
             latest = std::max(latest, effective_expires(context, entry.second));
-            charge += reserve_of(context.size(), entry.first.size());
-        }
         keep_until = std::max(keep_until, saturating_add(latest, config_.clock_tolerance));
     }
-    if (tombs != tombs_.end()) {
-        for (const auto& entry : tombs->second) {
-            charge += reserve_of(context.size(), entry.first.size());
-            keep_until = std::max(keep_until, entry.second.keep_until);
-        }
-    }
-    // Nothing to take over: the tombstone needs a charge of its own. This is the
-    // only tombstone cost that can be refused, and then there was nothing to delete.
-    const uint64_t floor = existing == context_tombs_.end() && charge == 0 ? touch_cost(context.size()) : 0;
-    if (floor != 0 && (u.used > u.limit || floor > u.limit - u.used)) return;
+    const auto tombs = tombs_.find(context);
+    if (tombs != tombs_.end())
+        for (const auto& entry : tombs->second) keep_until = std::max(keep_until, entry.second.keep_until);
+    clear_covered(context, op.stamp);
 
+    const auto existing = context_tombs_.find(context);
+    if (existing != context_tombs_.end()) {
+        existing->second = ContextTomb{op.stamp, std::max(keep_until, existing->second.keep_until)};
+        return;
+    }
+    // Whatever the context held was charged at least one tombstone's cost, so
+    // this is refused only when there was nothing to delete.
+    if (!charge(u, touch_cost(context.size()))) return;
+    ++u.tombstones;
+    context_tombs_.emplace(context, ContextTomb{op.stamp, keep_until});
+}
+
+void Store::clear_covered(const std::string& context, const Stamp& floor) {
+    ClassUsage& u = usage_[class_of(context)];
+    const auto table = records_.find(context);
     if (table != records_.end()) {
-        for (const auto& entry : table->second) {
-            // The reserve stays charged, now as part of the context tombstone.
-            u.used -= record_cost(context.size(), entry.first.size(), entry.second.value.size()) -
-                      reserve_of(context.size(), entry.first.size());
+        for (auto it = table->second.begin(); it != table->second.end();) {
+            if (floor < it->second.incarnation) {
+                ++it;
+                continue;
+            }
+            u.used -= record_cost(context.size(), it->first.size(), it->second.value.size());
             --u.records;
+            it = table->second.erase(it);
         }
-        records_.erase(table);
+        if (table->second.empty()) records_.erase(table);
     }
+    const auto tombs = tombs_.find(context);
     if (tombs != tombs_.end()) {
-        u.tombstones -= tombs->second.size();
-        tombs_.erase(tombs);
+        for (auto it = tombs->second.begin(); it != tombs->second.end();) {
+            if (floor < it->second.stamp) {
+                ++it;
+                continue;
+            }
+            u.used -= tombstone_cost(context.size(), it->first.size());
+            --u.tombstones;
+            it = tombs->second.erase(it);
+        }
+        if (tombs->second.empty()) tombs_.erase(tombs);
     }
-    ContextTomb& ct = context_tombs_[context];
-    if (existing == context_tombs_.end()) {
-        ct.stamp = op.stamp;
-        ++u.tombstones;
-    } else if (ct.stamp < op.stamp) {
-        ct.stamp = op.stamp;
+    const auto touch = touches_.find(context);
+    if (touch != touches_.end() && !(floor < touch->second.stamp)) {
+        if (touch->second.charged) u.used -= touch_cost(context.size());
+        touches_.erase(touch);
     }
-    ct.keep_until = std::max(ct.keep_until, keep_until);
-    ct.charge += charge + floor;
-    u.used += floor;
-    settle_touch(context);
+    settle_touch(context);  // a newer touch is charged once its context is empty
 }
 
 void Store::settle_touch(std::string_view context) {
@@ -347,8 +376,6 @@ void Store::settle_touch(std::string_view context) {
 }
 
 void Store::apply_touch(const Op& op, int64_t now) {
-    const auto old = touches_.find(op.context);
-    if (old != touches_.end() && op.stamp < old->second.stamp) return;  // older: ignored
     const auto table = records_.find(op.context);
     if (table == records_.end()) return;
     const bool covers_live = std::any_of(table->second.begin(), table->second.end(), [&](const auto& e) {
@@ -378,7 +405,7 @@ void Store::sweep(int64_t now) {
         ClassUsage& u = usage_[class_of(table->first)];
         for (auto it = table->second.begin(); it != table->second.end();) {
             if (it->second.keep_until <= now) {
-                u.used -= reserve_of(table->first.size(), it->first.size());
+                u.used -= tombstone_cost(table->first.size(), it->first.size());
                 --u.tombstones;
                 it = table->second.erase(it);
             } else {
@@ -390,15 +417,15 @@ void Store::sweep(int64_t now) {
     for (auto it = context_tombs_.begin(); it != context_tombs_.end();) {
         if (it->second.keep_until <= now) {
             ClassUsage& u = usage_[class_of(it->first)];
-            u.used -= it->second.charge;
+            u.used -= touch_cost(it->first.size());
             --u.tombstones;
             it = context_tombs_.erase(it);
         } else {
             ++it;
         }
     }
-    // The only place a touch entry is dropped, and by state alone, so every
-    // store keeps or drops it by the same rule.
+    // A touch entry is dropped here by state alone, so every store keeps or
+    // drops it by the same rule.
     // A kept entry whose context was just emptied starts to be charged.
     for (auto t = touches_.begin(); t != touches_.end();) {
         settle_touch(t->first);
