@@ -121,6 +121,8 @@ Status Store::merge_item(Context& c, const Item& item, Ledger& ledger) {
         if (arriving < holding) return Status::ok;
         if (!(holding < arriving))  // the same record: anything else in it must agree
             return item.value == held.value && item.expires == held.expires ? Status::ok : Status::invalid;
+        // The held record goes without a tombstone, even if it has expired: see
+        // the limits described on merge.
         released = record_cost(context.size(), item.key.size(), held.value.size());
     } else if (c.records.empty() && c.touch && c.touch->charged) {
         // The first record of a context releases the charge of the context's touch.

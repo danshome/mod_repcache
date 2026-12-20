@@ -704,6 +704,161 @@ void plain_expiry_leaves_nothing() {
     CHECK(s.read("s", "j", 20).status == missing);
 }
 
+// A local touch applies to the records that are live when it is issued. One
+// that has expired and not yet been swept stays gone, with or without a sweep
+// before the touch, and stays gone on a store that still holds it.
+void touch_leaves_expired_records() {
+    {
+        // Expired by an update that shortened it.
+        rs::Store s(cfg()), swept(cfg()), peer(cfg());
+        for (rs::Store* x : {&s, &swept}) {
+            CHECK(x->apply(op(C, "s", "j", "j1", 900, 1), 10) == ok);
+            CHECK(x->apply(op(C, "s", "k", "k1", 900, 2), 10) == ok);
+            CHECK(x->apply(op(U, "s", "j", "short", 20, 3), 10) == ok);
+        }
+        copy(s, peer);  // holds the shortened record and will not sweep
+        CHECK(s.read("s", "j", 19).value == "short" && s.read("s", "j", 25).status == missing);
+        CHECK(s.check(op(T, "s", "", "", 900, 50), 25) == ok);
+        CHECK(s.apply(op(T, "s", "", "", 900, 50), 25) == ok);
+        CHECK(s.read("s", "j", 25).status == missing && s.read("s", "j", 500).status == missing);
+        CHECK(s.read("s", "k", 25).expires == 900);
+        const std::vector<rs::Item> left = items(s);
+        CHECK(left.size() == 3 && left[0].kind == rs::Item::touch && left[0].stamp.ms == 50);
+        CHECK(left[1].kind == rs::Item::tombstone && left[1].key == "j");
+        CHECK(left[1].stamp.ms == 3 && left[1].keep_until == 125);
+        CHECK(left[2].kind == rs::Item::record && left[2].key == "k");
+        CHECK(s.usage(0).used == rs::record_cost(1, 1, 2) + rs::tombstone_cost(1, 1));
+        CHECK(s.usage(0).records == 1 && s.usage(0).tombstones == 1);
+        // The same as when sweep ran first.
+        swept.sweep(25);
+        CHECK(swept.apply(op(T, "s", "", "", 900, 50), 25) == ok);
+        CHECK(snapshot(swept) == snapshot(s) && same_usage(swept, s));
+        copy(s, peer, 25);
+        CHECK(peer.read("s", "j", 25).status == missing && snapshot(peer) == snapshot(s));
+    }
+    {
+        // Expired by an earlier touch, which the new touch replaces. The other
+        // record was written after that touch and is live.
+        rs::Store s(cfg()), swept(cfg()), peer(cfg());
+        for (rs::Store* x : {&s, &swept}) {
+            CHECK(x->apply(op(C, "s", "j", "j1", 900, 1), 10) == ok);
+            CHECK(x->apply(op(C, "s", "k", "k1", 900, 2), 10) == ok);
+            CHECK(x->apply(op(T, "s", "", "", 20, 3), 10) == ok);
+            CHECK(x->apply(op(U, "s", "k", "k2", 900, 4), 10) == ok);
+        }
+        copy(s, peer);
+        CHECK(s.read("s", "j", 25).status == missing);
+        CHECK(s.apply(op(T, "s", "", "", 900, 50), 25) == ok);
+        CHECK(s.read("s", "j", 25).status == missing && s.read("s", "k", 25).value == "k2");
+        const std::vector<rs::Item> left = items(s);
+        CHECK(left.size() == 3 && left[0].kind == rs::Item::touch && left[0].stamp.ms == 50);
+        CHECK(left[1].kind == rs::Item::tombstone && left[1].key == "j");
+        CHECK(left[1].stamp.ms == 3 && left[1].keep_until == 125);
+        CHECK(s.usage(0).used == rs::record_cost(1, 1, 2) + rs::tombstone_cost(1, 1));
+        swept.sweep(25);
+        CHECK(swept.apply(op(T, "s", "", "", 900, 50), 25) == ok);
+        CHECK(snapshot(swept) == snapshot(s) && same_usage(swept, s));
+        copy(s, peer, 25);
+        CHECK(peer.read("s", "j", 25).status == missing && snapshot(peer) == snapshot(s));
+    }
+    {
+        // Expired by the expiry it was created with. Here the touch leaves a
+        // tombstone at the record's own stamp, which sweep does not: a store
+        // that still holds the record would otherwise take the touch for it.
+        rs::Store s(cfg()), peer(cfg());
+        CHECK(s.apply(op(C, "s", "j", "j1", 20, 1), 10) == ok);
+        CHECK(s.apply(op(C, "s", "k", "k1", 900, 2), 10) == ok);
+        copy(s, peer);
+        CHECK(s.apply(op(T, "s", "", "", 900, 50), 25) == ok);
+        CHECK(s.read("s", "j", 25).status == missing && s.read("s", "k", 25).expires == 900);
+        const std::vector<rs::Item> left = items(s);
+        CHECK(left.size() == 3 && left[1].kind == rs::Item::tombstone && left[1].key == "j");
+        CHECK(left[1].stamp.ms == 1 && left[1].keep_until == 125);
+        CHECK(s.usage(0).used == rs::record_cost(1, 1, 2) + rs::tombstone_cost(1, 1));
+        copy(s, peer, 25);
+        CHECK(peer.read("s", "j", 25).status == missing && snapshot(peer) == snapshot(s));
+    }
+    {
+        // A limit, pinned here as it is: the issuing store swept first, so
+        // the record left nothing there, and the touch alone reaches a store
+        // that still holds the record. merge does not look at expiry, and the
+        // record is readable again on that store only.
+        rs::Store s(cfg()), peer(cfg());
+        CHECK(s.apply(op(C, "s", "j", "j1", 20, 1), 10) == ok);
+        CHECK(s.apply(op(C, "s", "k", "k1", 900, 2), 10) == ok);
+        copy(s, peer);
+        s.sweep(25);
+        CHECK(s.apply(op(T, "s", "", "", 900, 50), 25) == ok && items(s).size() == 2);
+        CHECK(peer.read("s", "j", 25).status == missing);
+        copy(s, peer, 25);
+        CHECK(s.read("s", "j", 25).status == missing && peer.read("s", "j", 25).expires == 900);
+    }
+    {
+        // With no live record the touch stores nothing and changes nothing.
+        rs::Store s(cfg());
+        CHECK(s.apply(op(C, "s", "j", "j1", 20, 1), 10) == ok);
+        const auto held = snapshot(s);
+        CHECK(s.apply(op(T, "s", "", "", 900, 50), 25) == ok);
+        CHECK(snapshot(s) == held && s.read("s", "j", 25).status == missing);
+    }
+}
+
+// A limit, pinned here as it is: a record of a later incarnation that is
+// merged over an updated record leaves no tombstone, in either order of
+// arrival. Once the later record has expired by the expiry it was created
+// with and has been swept, the first version of the earlier incarnation,
+// arriving late, is readable again, although the update had shortened it. A
+// store that swept the shortened record before the later incarnation arrived,
+// or that put the later incarnation there by a create of its own, holds a
+// tombstone and is not affected.
+void superseded_incarnation_leaves_nothing() {
+    const rs::Item v1 = record_item("s", "k", "long", 1, 1, 900);
+    const rs::Item v2 = record_item("s", "k", "short", 2, 2, 20);  // incarnation 1, updated at 2
+    const rs::Item again = record_item("s", "k", "again", 1, 7, 30);
+    const std::vector<rs::Item> orders[] = {{v1, v2, again}, {again, v1, v2}, {v2, again, v1}};
+    for (const auto& order : orders) {
+        rs::Store s(cfg());
+        for (const rs::Item& i : order) CHECK(s.merge(i, 25) == ok);
+        CHECK(s.read("s", "k", 25).value == "again");
+        CHECK(items(s).size() == 1 && s.tombstone_count() == 0);
+        s.sweep(40);
+        CHECK(items(s).empty() && s.usage(0).used == 0);
+        CHECK(s.merge(v1, 40) == ok);
+        CHECK(s.read("s", "k", 40).value == "long" && s.read("s", "k", 40).expires == 900);
+    }
+    CHECK(every_order({v1, v2, again}, 25).size() == 1);
+    {
+        // The same on one store as time passes: the shortened record expires,
+        // and the later incarnation arrives before any sweep.
+        rs::Store s(cfg());
+        CHECK(s.merge(v1, 10) == ok && s.merge(v2, 10) == ok);
+        CHECK(s.read("s", "k", 25).status == missing);
+        CHECK(s.merge(again, 25) == ok);
+        s.sweep(40);
+        CHECK(s.tombstone_count() == 0);
+        CHECK(s.merge(v1, 40) == ok && s.read("s", "k", 40).value == "long");
+    }
+    {
+        // Swept before the later incarnation arrives.
+        rs::Store s(cfg());
+        CHECK(s.merge(v1, 10) == ok && s.merge(v2, 10) == ok);
+        s.sweep(25);
+        CHECK(s.merge(again, 25) == ok && s.read("s", "k", 25).value == "again");
+        s.sweep(40);
+        CHECK(items(s).size() == 1 && items(s)[0].stamp.ms == 2 && items(s)[0].keep_until == 125);
+        CHECK(s.merge(v1, 40) == ok && s.read("s", "k", 40).status == missing);
+    }
+    {
+        // The later incarnation created here, over the expired record.
+        rs::Store s(cfg());
+        CHECK(s.merge(v1, 10) == ok && s.merge(v2, 10) == ok);
+        CHECK(s.apply(op(C, "s", "k", "again", 30, 7), 25) == ok);
+        s.sweep(40);
+        CHECK(items(s).size() == 1 && items(s)[0].stamp.ms == 2 && items(s)[0].keep_until == 125);
+        CHECK(s.merge(v1, 40) == ok && s.read("s", "k", 40).status == missing);
+    }
+}
+
 // A tombstone or context tombstone still held after its keep_until covers
 // nothing, on the local path and the merge path, before any sweep removes it.
 void passed_tombstones_cover_nothing() {
@@ -1185,6 +1340,8 @@ int main(int argc, char** argv) {
         {"shortened_update_stays", shortened_update_stays},
         {"shortened_touch_stays", shortened_touch_stays},
         {"plain_expiry_leaves_nothing", plain_expiry_leaves_nothing},
+        {"touch_leaves_expired_records", touch_leaves_expired_records},
+        {"superseded_incarnation_leaves_nothing", superseded_incarnation_leaves_nothing},
         {"passed_tombstones_cover_nothing", passed_tombstones_cover_nothing},
         {"bounds", bounds},
         {"newest_stamp_held", newest_stamp_held},

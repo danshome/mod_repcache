@@ -357,7 +357,7 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version) {
         status = Status::no_room;
     }
     if (status == Status::ok && op.kind == Op::touch) {
-        apply_touch(s, op, now);
+        apply_touch(s, op, now, ledger);
         return Status::ok;
     }
     if (status == Status::ok && d.store) {
@@ -486,7 +486,7 @@ void Store::settle_touch(Context& c, std::string_view context, Ledger& ledger) {
     c.touch->charged = empty;
 }
 
-void Store::apply_touch(Stripe& s, const Op& op, int64_t now) {
+void Store::apply_touch(Stripe& s, const Op& op, int64_t now, Ledger& ledger) {
     const auto entry = s.contexts.find(op.context);
     if (entry == s.contexts.end()) return;  // nothing is stored for a context that holds nothing
     Context& c = entry->second;
@@ -495,11 +495,19 @@ void Store::apply_touch(Stripe& s, const Op& op, int64_t now) {
         return effective_expires(c, record.second) > now;
     });
     if (!covers_live) return;  // no live record: nothing is stored
+    // The touch is for the records that are live now. A record that has
+    // expired and not yet been swept goes first, as sweep would remove it, or
+    // the touch would lift its expiry and make it readable again. Each one
+    // leaves a tombstone, so that a store which still holds the record drops
+    // it when the touch arrives there. Only bytes are freed, and the live
+    // records stay.
+    sweep_context(c, entry->first, now, ledger, true);
     // The context holds records here, so the entry is not charged.
     c.touch = Touch{op.stamp, op.expires, false};
 }
 
-void Store::sweep_context(Context& c, const std::string& context, int64_t now, Ledger& ledger) {
+void Store::sweep_context(Context& c, const std::string& context, int64_t now, Ledger& ledger,
+                          bool cover_all) {
     drop_passed(c, context, nullptr, now, ledger);
     for (auto it = c.tombs.begin(); it != c.tombs.end();) {
         if (it->second.keep_until > now) {
@@ -521,7 +529,11 @@ void Store::sweep_context(Context& c, const std::string& context, int64_t now, L
             continue;
         }
         Stamp stamp;
-        if (expiry_stamp(c, r, stamp)) leaving.emplace_back(it->first, stamp);
+        if (expiry_stamp(c, r, stamp)) {
+            leaving.emplace_back(it->first, stamp);
+        } else if (cover_all) {
+            leaving.emplace_back(it->first, r.stamp);  // created with this expiry: the record itself
+        }
         by_touch = by_touch || (c.touch && r.stamp < c.touch->stamp);
         ledger.release(record_cost(context.size(), it->first.size(), r.value.size()));
         --ledger.records;
@@ -563,7 +575,7 @@ void Store::sweep(int64_t now) {
     for (Stripe& s : stripes_) {
         std::unique_lock lock(s.mutex);
         for (auto entry = s.contexts.begin(); entry != s.contexts.end();) {
-            sweep_context(entry->second, entry->first, now, ledgers[class_of(entry->first)]);
+            sweep_context(entry->second, entry->first, now, ledgers[class_of(entry->first)], false);
             entry = entry->second.empty() ? s.contexts.erase(entry) : std::next(entry);
         }
         for (Ledger& ledger : ledgers) ledger.commit();

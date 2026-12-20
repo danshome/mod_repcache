@@ -99,6 +99,17 @@ public:
     //
     // A create may replace a record that has expired and not yet been swept. It
     // then leaves the tombstone that sweep would have left for that record.
+    //
+    // A touch is stored only when the context holds a record that is live at
+    // now, and it applies only to the records that are live then. The records
+    // of the context that have expired and not yet been swept are removed
+    // first, with everything sweep would do for the context at now, so the
+    // touch never makes readable again what read already reported missing.
+    // Each record removed this way leaves a tombstone: the one sweep would
+    // leave, or for a record that expired by the expiry it was created with a
+    // tombstone at the record's own stamp. Without it, another store that
+    // still holds that record would take the touch's expiry for it when the
+    // touch arrives there.
     Status apply(const Op&, int64_t now, int32_t* version = nullptr);
     // Frees every tombstone whose keep_until is <= now and every record whose
     // effective expiry is <= now.
@@ -165,6 +176,27 @@ public:
     // set of distinct items delivered, not on their order or repetition. now
     // never decides between items: it bounds what is accepted, and it makes a
     // tombstone whose keep_until is <= now have no effect at all.
+    //
+    // Two limits follow from that. Both concern a held record that has
+    // expired and has not been swept when the item arrives; a store that
+    // swept in between is not affected.
+    //
+    // A record of a later incarnation takes the place of the held record
+    // without leaving a tombstone, whatever the held record's expiry, where
+    // sweep, or a local create over the same record, would have left one for
+    // a record that had been updated. A tombstone left here would be there
+    // only when the earlier record arrived first, and now would have decided
+    // it. So if the earlier record's expiry had been shortened by an update,
+    // and the later record then expires by the expiry it was created with and
+    // is swept, nothing covers the earlier incarnation, and a copy of it from
+    // before the update, arriving late, is readable again.
+    //
+    // A touch applies to every held record with an older value stamp, whether
+    // or not that record has expired. When the store that issued the touch
+    // held the record live, that is the touch arriving late. When it did not
+    // hold the record, the record is readable again here with the touch's
+    // expiry and on the issuing store it is not. apply removes expired
+    // records before it stores a touch; merge cannot.
     //
     // A deleted record stays deleted only while its tombstone is held. The
     // caller must not deliver an item that has been in flight longer than the
@@ -337,12 +369,14 @@ private:
     // invalid unless the item is well formed and within the bounds at now.
     Status validate_item(const Item&, int64_t now) const;
     Status merge_item(Context&, const Item&, Ledger&);
-    void apply_touch(Stripe&, const Op&, int64_t now);
+    void apply_touch(Stripe&, const Op&, int64_t now, Ledger&);
     // Charges the context's touch entry when the context holds no records and
     // releases the charge when it holds some. Called after the context's
     // records change.
     void settle_touch(Context&, std::string_view context, Ledger&);
-    void sweep_context(Context&, const std::string& context, int64_t now, Ledger&);
+    // What sweep does for one context. With cover_all, an expired record that
+    // would leave nothing leaves a tombstone at its own stamp.
+    void sweep_context(Context&, const std::string& context, int64_t now, Ledger&, bool cover_all);
     Decision decide(const Stripe&, const Op&, int64_t now) const;
     uint64_t tag_of(std::string_view context, std::string_view key, const Record&) const;
 
