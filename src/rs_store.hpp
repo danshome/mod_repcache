@@ -84,6 +84,20 @@ struct ClassUsage {
 // was made is lost with the record. The sweep grace, and sweeping with
 // peers_current false while a peer is out of reach, are what keep that rare.
 //
+// A touch that shortened a context reaches only what a store holds while it
+// holds the touch. sweep drops the touch with the context's last record, and
+// the husks it leaves each cover one version of one key. So a record of
+// another key, or a later version of a key that was swept, written on another
+// store with a value stamp before the touch and not yet received when the
+// store that issued the touch swept, is not shortened there: it keeps the
+// expiry it carries. If no other store received the touch before that sweep,
+// no store holds it afterwards and the record keeps that expiry on every
+// store. Had the stores exchanged before the sweep, the touch would have
+// shortened the record on all of them. The result depends on which came
+// first, the exchange or the sweep, and only an exchange with every peer
+// before the sweep makes the shortening reach everything written before the
+// touch.
+//
 // The cover starts when some store makes the husk, not at the expiry. Until
 // then a touch with a later stamp, even one from a store that never held the
 // record, makes an expired record that has not been removed readable again
@@ -164,6 +178,16 @@ public:
     // whose keep_until is <= now. Drops a touch whose expiry is <= now once
     // its context holds no record, in the same pass that removed the last
     // one. It leaves no tombstone of its own.
+    //
+    // A touch that is dropped no longer applies to anything. Its shortened
+    // expiry stays only in the husks of the records this store held: a record
+    // of another key, or a later version of one of those keys, that another
+    // store wrote before the touch and that arrives after this sweep is
+    // stored and read with the expiry it carries, here and, when no other
+    // store had received the touch, everywhere. The same record arriving
+    // before the sweep would have expired by the touch. A caller that needs
+    // a shortening touch to reach everything written before it exchanges
+    // with every peer between the touch and the sweep that drops it.
     //
     // The grace is for a touch that lengthened a record on another store and
     // arrives a little after the record's last known expiry here: once the

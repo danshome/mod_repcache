@@ -929,6 +929,54 @@ void shortened_touch_stays() {
     CHECK(t.usage(0).used == 2 * rs::tombstone_cost(1, 1) + rs::touch_cost(1));
 }
 
+// What dropping a touch in a sweep gives up. A touch shortens a context on
+// one store while another store holds a record of another key, or a later
+// version of a shared key, that was written before the touch and that the
+// first store has not received. When the stores exchange before the first
+// one sweeps, the touch reaches that record and it expires everywhere. When
+// the first store sweeps before the exchange, the touch is dropped with the
+// last record it held, no store holds it any more, and the record keeps the
+// expiry it carries on both stores, through every later exchange and sweep.
+void swept_touch_misses_unseen() {
+    for (const bool later_version : {false, true}) {
+        for (const bool sweep_first : {false, true}) {
+            rs::Store a(cfg()), b(cfg());
+            CHECK(a.apply(op(C, "s", "k", "v", 900, 1), 10) == ok);
+            copy(a, b);
+            // Written on b before the touch, and not yet received by a.
+            const std::string key = later_version ? "k" : "j";
+            if (later_version) CHECK(b.apply(op(U, "s", "k", "unseen", 900, 3), 10) == ok);
+            else CHECK(b.apply(op(C, "s", "j", "unseen", 900, 3), 10) == ok);
+            CHECK(a.apply(op(T, "s", "", "", 20, 5), 10) == ok);
+            if (sweep_first) {
+                a.sweep(20);
+                const std::vector<rs::Item> left = items(a);  // the husk of k, and no touch
+                CHECK(left.size() == 1 && left[0].kind == rs::Item::husk && left[0].stamp.ms == 1);
+            }
+            for (int round = 0; round < 3; ++round) {
+                copy(a, b, 20);
+                copy(b, a, 20);
+                a.sweep(20);
+                b.sweep(20);
+            }
+            CHECK(snapshot(a) == snapshot(b) && same_usage(a, b));
+            for (const rs::Store* s : {&a, &b}) {
+                const rs::ReadResult got = s->read("s", key, 20);
+                if (sweep_first) {
+                    CHECK(got.status == ok && got.value == "unseen" && got.expires == 900);
+                    CHECK(got.version == (later_version ? 2 : 1));
+                } else {
+                    CHECK(got.status == missing);
+                }
+                // The record the issuing store held is gone in either order.
+                if (!later_version) CHECK(s->read("s", "k", 20).status == missing);
+                for (const rs::Item& i : items(*s)) CHECK(i.kind != rs::Item::touch);
+                CHECK(s->usage(0).records == (sweep_first ? 1u : 0u));
+            }
+        }
+    }
+}
+
 // A record that expired by the expiry it was created with leaves a husk like
 // any other. A local touch first turns this store's expired records into
 // husks, so it does not lift their expiry here, and neither on a store that
@@ -1952,6 +2000,7 @@ int main(int argc, char** argv) {
         {"touch_leaves_expired_records", touch_leaves_expired_records},
         {"expired_record_and_local_operations", expired_record_and_local_operations},
         {"unseen_update_survives", unseen_update_survives},
+        {"swept_touch_misses_unseen", swept_touch_misses_unseen},
         {"sweep_grace", sweep_grace},
         {"sweep_out_of_reach", sweep_out_of_reach},
         {"out_of_reach_ends_cover", out_of_reach_ends_cover},
