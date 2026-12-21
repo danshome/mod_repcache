@@ -862,14 +862,15 @@ def endpoint_taken(args, root):
 
 
 def fault(site):
-    """Preloads tests/hosting_fault.c; gives the files that switch fork and /dev/null off, or None where it cannot."""
+    """Preloads tests/hosting_fault.c; gives the files that switch fork and /dev/null off and the one
+    that names a process whose end is hidden, or None where it cannot."""
     if sys.platform != "linux" or not shutil.which("cc"):
         print("  skipped: needs Linux and a C compiler", flush=True)
         return None
     library = site.root / "fault.so"
     subprocess.run(["cc", "-shared", "-fPIC", "-o", library, Path(__file__).with_name("hosting_fault.c"), "-ldl"], check=True)
     site.env = {"LD_PRELOAD": str(library), "REPCACHE_FAULT": str(site.root / "fault")}
-    return site.root / "fault.fork", site.root / "fault.open"
+    return site.root / "fault.fork", site.root / "fault.open", site.root / "fault.wait"
 
 
 def early_end(args, root):
@@ -940,6 +941,86 @@ def no_fork(args, root):
         no_fork.unlink()
         time.sleep(12)
         ensure(len(site.starts()) == 3 and site.get("plain") == 200, "an owner that nobody asked for")
+    finally:
+        site.stop()
+
+
+def reaped(pid):
+    """Whether this process ended and its parent took its status."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def module_gone(args, root):
+    """An owner that ends while no configuration has the module is replaced when the module is back."""
+    if WINDOWS:
+        print("  skipped: written for Unix signals", flush=True)
+        return
+    def without_module():
+        site.write(())
+        text = site.conf.read_text()
+        lines = [line for line in text.splitlines() if not line.startswith("LoadModule repcache_module")]
+        ensure(len(lines) == len(text.splitlines()) - 1, "the module's line")
+        site.conf.write_text("\n".join(lines) + "\n")
+        graceful(site)
+    site = Site(args, root)
+    site.start()
+    try:
+        site.serve()
+        first, _ = site.running()
+        without_module()
+        site.write(("s",))
+        graceful(site)
+        ensure(site.running() == (first, 1) and site.get("gate-s") == 200, "an owner that lived on was not kept")
+        without_module()
+        ensure(alive(first), "the owner was meant to live on")
+        os.kill(first, KILL)
+        until(lambda: reaped(first), 5, "the server takes the status")
+        site.write(("s", "t"))
+        graceful(site)
+        until(lambda: len(site.starts()) == 2, 5, "a new owner once the module is back")
+        ensure(site.starts()[-1][1:] == (2, 1000), f"starts: {site.starts()}")
+        ensure(site.errors().count(f"store owner {first} ended") == 1, "the death is reported once")
+        second, _ = site.running(but=first)
+        ensure(site.report()["owner"][0]["config_differs"] == "0", "the new owner has the new settings")
+        site.serve("s", "t")
+        os.kill(second, KILL)                          # and that one is watched
+        until(lambda: len(site.starts()) == 3, 5, "the next owner")
+        # With no store left, none is started for one that ended unseen.
+        third, _ = site.running(but=second)
+        without_module()
+        os.kill(third, KILL)
+        until(lambda: reaped(third), 5, "the server takes the status")
+        site.write(())
+        graceful(site)
+        time.sleep(12)
+        ensure(len(site.starts()) == 3 and site.get("plain") == 200, "an owner that nobody asked for")
+        ensure("shows no life" not in site.errors(), "a process that is gone was signalled")
+    finally:
+        site.stop()
+
+
+def lost_status(args, root):
+    """An owner whose end is never reported is missed by the parent, which does not signal its number."""
+    site = Site(args, root)
+    switches = fault(site)
+    if not switches:
+        return
+    site.start()
+    try:
+        site.serve()
+        first, _ = site.running()
+        switches[2].write_text(f"{first}\n")
+        os.kill(first, KILL)
+        until(lambda: reaped(first), 5, "the server takes the status")
+        until(lambda: len(site.starts()) == 2, 20, "a new owner")
+        ensure(site.errors().count(f"store owner {first} ended") == 1, "the death is reported once")
+        site.running(but=first)
+        site.serve()
+        ensure("shows no life" not in site.errors(), "a process that is gone was signalled")
     finally:
         site.stop()
 
@@ -1062,8 +1143,8 @@ def own_log(args, root):
 
 
 CASES = [config_test, without_stores, closed_gate, inherited_gate, gate, single_process, one_owner, confined, relative_paths,
-         keeps_copy, crash, endpoint_taken, early_end, no_fork, hang, parent_gone, graceful_stop, failed, bad_enrollment,
-         operator, no_endpoint, command_alone, own_log]
+         keeps_copy, crash, endpoint_taken, early_end, no_fork, module_gone, lost_status, hang, parent_gone, graceful_stop,
+         failed, bad_enrollment, operator, no_endpoint, command_alone, own_log]
 
 
 def main():

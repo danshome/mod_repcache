@@ -146,6 +146,21 @@ static void maintain(int reason, void *data, apr_wait_t status) {
                  " ended with status %d; its records are gone from this node", R->pid, (int)status);
     if (!stopping()) start_owner();
 }
+/* Whether the owner ended and its status was taken without a word to this
+ * module, as when a configuration without the module was in force. It is no
+ * child any more then, and its number may be another process's. One that ended
+ * and was not waited for is left to the watch. */
+static int gone(void) {
+    siginfo_t info;
+    return waitid(P_PID, (id_t)R->pid, &info, WEXITED | WNOHANG | WNOWAIT) && errno == ECHILD;
+}
+static void bury(server_rec *s) {
+    R->live = 0;
+    ro_page_no_owner(R->page, R->epoch);
+    ++R->early;
+    ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "repcache: store owner %" APR_PID_T_FMT
+                 " ended unseen; its records are gone from this node", R->pid);
+}
 /* A child that was waited for already is left alone: its number may be
  * another process's by now. */
 static void end_process(pid_t pid, uint32_t ms) {
@@ -198,7 +213,8 @@ int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
         R->early = 0;
     }
     encoded = b ? ro_encoded(b, &length) : NULL;
-    if (R->live) {                 /* it may have died meanwhile, which the watch reports then */
+    if (R->live && gone()) bury(s);
+    if (R->live) {                 /* it may have died just now, which the watch reports then */
         const int differs = !encoded || length != R->length || memcmp(encoded, R->encoded, length);
         ro_page_differs(R->page, differs);
         if (differs)
@@ -236,7 +252,11 @@ static int monitor(apr_pool_t *p, server_rec *s) {
     uint32_t failures;
     (void)p;
     if (!R || !R->encoded || stopping()) return DECLINED;
-    if (!R->live) {                /* the last start failed */
+    if (R->live && gone()) {       /* never signal its number */
+        apr_proc_other_child_unregister(R->proc);
+        bury(s);
+    }
+    if (!R->live) {                /* that, or the last start failed */
         start_owner();
         return DECLINED;
     }
