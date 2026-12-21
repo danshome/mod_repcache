@@ -233,6 +233,15 @@ def config_test(args, root):
         site.write(("s",), node="RepCacheNodeHelper helper")
         code, out = site.test()
         ensure(code != 0 and "Windows only" in out, "a setting for Windows was taken: " + out)
+        # An endpoint that no start would take, given or by default. One of exactly 100 bytes is sound.
+        deep = root / ("x" * 100)
+        deep.mkdir()
+        for setting, sound in ((f'RepCacheNodeEndpoint "/{"x" * 99}"', True), (f'RepCacheNodeEndpoint "/{"x" * 100}"', False),
+                               (f'DefaultRuntimeDir "{deep}"', False)):
+            site.write(("s",), extra=setting)
+            code, out = site.test()
+            ensure((code == 0) == sound and ("the RepCacheNodeEndpoint path must be at most 100 bytes" in out) != sound,
+                   f"the endpoint's length, {setting}: {out}")
     # Other sections that Apache takes away while it reads do not hide the block.
     site.write(("s",), extra="<RepCacheStore t>\n<IfModule repcache_module>\nRepCacheStoreBinding x\n</IfModule>\n"
                "RepCacheStoreClass small 1M 4096\n</RepCacheStore>\nRepCacheRequire t\nRepCacheNodePeer 2 peer")
@@ -282,16 +291,6 @@ def inherited_gate(args, root):
         site.stop()
 
 
-def refused_start(args, root):
-    if WINDOWS:
-        print("  skipped: a pipe has no such limit", flush=True)
-        return
-    site = Site(args, root, node="RepCacheNodeEndpoint " + "x" * 101)
-    site.launch()
-    ensure(site.proc.wait(timeout=15) != 0, "an endpoint that is too long was taken")
-    ensure("the RepCacheNodeEndpoint path must be at most 100 bytes" in site.errors(), "no reason: " + site.errors())
-
-
 def without_stores(args, root):
     site = Site(args, root, stores=())
     site.start()
@@ -302,7 +301,7 @@ def without_stores(args, root):
         site.stop()
 
 
-CASES = [config_test, without_stores, closed_gate, inherited_gate, refused_start]
+CASES = [config_test, without_stores, closed_gate, inherited_gate]
 
 
 def main():

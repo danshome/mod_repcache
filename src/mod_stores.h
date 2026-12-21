@@ -48,5 +48,6 @@ int hosting_start(apr_pool_t *pconf, server_rec *, ro_builder *);   /* post_conf
 const ro_page *hosting_attach(apr_pool_t *pchild, server_rec *);    /* child_init; NULL when there is no page to read */
 void hosting_hooks(apr_pool_t *);
 const char *hosting_accounts(cmd_parms *, ro_builder *, const char *user, const char *operator_name);
+const char *hosting_check(apr_pool_t *, const ro_builder *);         /* check_config, so also httpd -t: NULL, or why no start would take these settings */
 const char *hosting_resolve(apr_pool_t *, server_rec *, ro_builder *);   /* before hosting_start: accounts and defaults */
 #endif

@@ -24,9 +24,22 @@ const char *hosting_accounts(cmd_parms *cmd, ro_builder *b, const char *user, co
     (void)b; (void)user; (void)operator_name;
     return apr_psprintf(cmd->pool, "%s is not supported yet", cmd->cmd->name);
 }
+/* the endpoint, given or by default; NULL, or what is wrong with it */
+static const char *resolve_endpoint(apr_pool_t *p, const ro_builder *b, const char **endpoint) {
+    *endpoint = ro_endpoint(b);
+    if (!*endpoint) *endpoint = ap_runtime_dir_relative(p, "repcache-store.sock");
+    if (!*endpoint) return "the runtime directory has an invalid path";
+    if (strlen(*endpoint) > ENDPOINT_MAX)
+        return "the RepCacheNodeEndpoint path must be at most " APR_STRINGIFY(ENDPOINT_MAX) " bytes";
+    return NULL;
+}
+const char *hosting_check(apr_pool_t *p, const ro_builder *b) {
+    const char *endpoint;
+    return resolve_endpoint(p, b, &endpoint);
+}
 const char *hosting_resolve(apr_pool_t *p, server_rec *s, ro_builder *b) {
     const uid_t self = geteuid();
-    const char *user = "", *endpoint = ro_endpoint(b);
+    const char *user = "", *endpoint, *error;
     uid_t uid = self;
     gid_t gid = getegid();
     (void)s;
@@ -37,10 +50,7 @@ const char *hosting_resolve(apr_pool_t *p, server_rec *s, ro_builder *b) {
         if (!uid) return "RepCacheNodeUser must not be root";
         if (!user || *user == '#') user = "";
     }
-    if (!endpoint) endpoint = ap_runtime_dir_relative(p, "repcache-store.sock");
-    if (!endpoint) return "the runtime directory has an invalid path";
-    if (strlen(endpoint) > ENDPOINT_MAX)
-        return "the RepCacheNodeEndpoint path must be at most " APR_STRINGIFY(ENDPOINT_MAX) " bytes";
+    if ((error = resolve_endpoint(p, b, &endpoint))) return error;
     ro_accounts(b, user, uid, gid, self, 0, self != uid, endpoint);
     return NULL;
 }

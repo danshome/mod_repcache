@@ -123,8 +123,8 @@ static int check(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp, server_
     const char *error;
     server_rec *s;
     int i;
-    (void)pconf; (void)plog; (void)ptemp;
-    if (builder && (error = ro_finish(builder))) {
+    (void)pconf; (void)plog;
+    if (builder && ((error = ro_finish(builder)) || (error = hosting_check(ptemp, builder)))) {
         ap_log_error(APLOG_MARK, APLOG_STARTUP | APLOG_ERR, 0, NULL, "repcache: %s", error);
         return HTTP_INTERNAL_SERVER_ERROR;
     }
