@@ -98,11 +98,17 @@ void enroll(bool primary,const std::string& dir,const std::string& local,const s
 
 #ifdef REPCACHE_STORES
 int admin_main(int argc,char** argv);
+#ifdef _WIN32
+int owner_main(int argc,char** argv);
+#endif
 #endif
 
 int main(int argc,char** argv) {
 #ifdef REPCACHE_STORES
     if (argc>1 && std::string(argv[1])=="--store") return admin_main(argc,argv);
+#ifdef _WIN32
+    if (argc>1 && std::string(argv[1])=="--owner") return owner_main(argc,argv);
+#endif
 #endif
     try {
         if (argc==3 && std::string(argv[1])=="--check") {

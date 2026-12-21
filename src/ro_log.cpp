@@ -6,6 +6,8 @@
 #include <ctime>
 #ifdef _WIN32
 #include <process.h>
+
+#include "ro_launch.hpp"
 #define getpid _getpid
 #else
 #include <unistd.h>
@@ -73,7 +75,12 @@ void Log::line(const std::string& text) {
     wake_.notify_all();
 }
 bool Log::append(const std::deque<Line>& lines) {
-    std::FILE* file = std::fopen((prefix_ + "_" + utc_now("%Y%m%d") + ".log").c_str(), "ab");
+    const std::string name = prefix_ + "_" + utc_now("%Y%m%d") + ".log";
+#ifdef _WIN32
+    std::FILE* file = _wfopen(wide(name).c_str(), L"ab");
+#else
+    std::FILE* file = std::fopen(name.c_str(), "ab");
+#endif
     if (!file) return false;
     bool ok = true;
     for (const auto& l : lines) {
