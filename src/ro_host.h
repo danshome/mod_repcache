@@ -54,8 +54,10 @@ uint64_t ro_mono_ms(void);
  * of a socket pair on which the parent can send an endpoint, or -1. */
 void ro_owner_main(const char *encoded, size_t length, ro_page *, uint32_t epoch, uint32_t delay_ms, long parent, int handover);
 /* Parent, as root, for an owner that wants one: opens the endpoint if its path
- * is free by now and sends it. Does not wait. Nothing happens when it cannot. */
-void ro_endpoint_give(const char *encoded, size_t length, int handover);
+ * is free by now and sends it. Does not wait. Returns the parent's descriptor
+ * of it, to be closed once ro_endpoint_taken says so, or -1 when it cannot. */
+int ro_endpoint_give(const char *encoded, size_t length, int handover);
+int ro_endpoint_taken(int handover);
 #endif
 #ifdef __cplusplus
 }

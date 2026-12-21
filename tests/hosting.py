@@ -860,9 +860,32 @@ def shared_endpoint(args, root):
         first.stop()
         ensure(second.running(but=pid, seconds=LATER) == (second.owner(), 1), "the endpoint once it is free")
         ensure(second.report()["store"][0]["state"] == "serving", "the second server's store")
+        lets_go(second)
+        pid = second.owner()
+        os.kill(pid, signal.SIGKILL)                      # nobody else kept the endpoint, so the next owner can open it
+        second.running(but=pid)
+        ensure(second.errors().count("store owner: endpoint path is taken") == 1, "the endpoint did not end with its owner")
     finally:
         first.stop()
         second.stop()
+
+
+def lets_go(site):
+    """Once the owner has an endpoint that the server's parent sent it, the parent gives up its own descriptor."""
+    if sys.platform != "linux":
+        return
+    def held():
+        rows = [line.split() for line in Path("/proc/net/unix").read_text().splitlines()]
+        named = {f"socket:[{row[6]}]" for row in rows if row[7:] == [site.endpoint]}
+        ensure(named, "nobody has the endpoint")
+        for fd in Path(f"/proc/{site.proc.pid}/fd").iterdir():
+            try:
+                if os.readlink(fd) in named:
+                    return True
+            except FileNotFoundError:                     # closed meanwhile
+                pass
+        return False
+    until(lambda: not held(), LATER, "the parent lets go of the endpoint")
 
 
 def slow_leave(args, root):

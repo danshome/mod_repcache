@@ -30,7 +30,7 @@
 APLOG_USE_MODULE(repcache);
 #define ENDPOINT_MAX 100           /* a socket address holds little more on some systems */
 #define RETAINED "repcache_owner"
-#define LAYOUT 0x52434f04u         /* raise it when this struct or ro::Page changes */
+#define LAYOUT 0x52434f05u       /* raise it when this struct or ro::Page changes */
 #define LEAVE_MS 3400              /* the longest leave of any version's owner: 2 * 1200 + 1000 */
 #define HUNG_MS 30000
 #define AGAIN_MS 10000             /* two looks at an old heartbeat must be this far apart */
@@ -61,6 +61,7 @@ typedef struct {
     uint64_t old, old_at;          /* a heartbeat that was too old and when that was first seen; 0 for none */
     int noted, told;               /* proc is known to the pool; the failure to start one was logged */
     int handover;                  /* where the last owner takes an endpoint that the parent opens; -1 for none */
+    int sent;                      /* such an endpoint, until the owner has taken it; -1 for none */
 } retained;
 
 static retained *R;                /* looked up again after each load of the module */
@@ -136,7 +137,17 @@ static void maintain(int reason, void *data, apr_wait_t status);
  * which outlives this module's code. */
 static void watch(void) { apr_proc_other_child_register(R->proc, maintain, R->proc, NULL, conf); }
 
+/* Once the owner has the endpoint nobody else may hold it, so that it ends
+ * with the owner. */
+static void let_go(retained *r) {
+    if (r->sent >= 0) close(r->sent);
+    r->sent = -1;
+}
+static void let_go_when_taken(retained *r) {
+    if (r->sent >= 0 && ro_endpoint_taken(r->handover)) let_go(r);
+}
 static void end_handover(retained *r) {
+    let_go(r);
     if (r->handover >= 0) close(r->handover);
     r->handover = -1;
 }
@@ -260,8 +271,9 @@ static apr_status_t configuration_goes(void *unused) {
     retained *r;
     (void)unused;
     if (getpid() != parent || ap_state_query(AP_SQ_MAIN_STATE) == AP_SQ_MS_EXITING) return APR_SUCCESS;
-    if (ap_unixd_mpm_get_retained_data()->was_graceful) return APR_SUCCESS;
-    if ((r = ap_retained_data_get(RETAINED))) end_owner(r);
+    if (!(r = ap_retained_data_get(RETAINED))) return APR_SUCCESS;
+    if (!ap_unixd_mpm_get_retained_data()->was_graceful) end_owner(r);
+    else if (r->layout == LAYOUT) let_go_when_taken(r);    /* before other modules fork their daemons */
     return APR_SUCCESS;
 }
 
@@ -303,7 +315,7 @@ int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
     if (!R) {
         R = ap_retained_data_create(RETAINED, sizeof *R);
         R->layout = LAYOUT;
-        R->handover = -1;
+        R->handover = R->sent = -1;
         R->proc = apr_pcalloc(s->process->pool, sizeof *R->proc);
     }
     R->parent = parent;
@@ -384,7 +396,9 @@ static int monitor(apr_pool_t *p, server_rec *s) {
     R->log_failures = failures;
     /* Its path was not free when the owner started, for example because the
      * server before this one was still ending. */
-    if (R->handover >= 0 && ro_page_wants_endpoint(R->page)) ro_endpoint_give(R->encoded, R->length, R->handover);
+    let_go_when_taken(R);
+    if (R->handover >= 0 && R->sent < 0 && ro_page_wants_endpoint(R->page))
+        R->sent = ro_endpoint_give(R->encoded, R->length, R->handover);
     return DECLINED;
 }
 const ro_page *hosting_attach(apr_pool_t *pchild, server_rec *s) {

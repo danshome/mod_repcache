@@ -54,7 +54,10 @@ std::unique_ptr<Endpoint> open_endpoint(const HostConfig&);
 #ifndef _WIN32
 // An owner that gave up root cannot open the endpoint any more. The server's
 // parent then opens it and sends it over a stream socket pair. Neither waits.
-bool give_endpoint(const HostConfig&, int to);                  // false when it was not sent; throws as open_endpoint
+// The descriptor to close once endpoint_taken says so; -1 when it was not
+// sent. Throws as open_endpoint.
+int give_endpoint(const HostConfig&, int to);
+bool endpoint_taken(int to);                                    // whether the other side received something since the last call
 std::unique_ptr<Endpoint> take_endpoint(const HostConfig&, int from);   // null when there is none or not the configured one
 #endif
 

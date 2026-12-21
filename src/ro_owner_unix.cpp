@@ -34,6 +34,12 @@
 
 namespace ro {
 namespace {
+constexpr int waiting = 8;                 // callers in the endpoint's queue
+#ifdef MSG_NOSIGNAL
+constexpr int no_wait = MSG_DONTWAIT | MSG_NOSIGNAL;
+#else                                      // both the server and the owner ignore the signal
+constexpr int no_wait = MSG_DONTWAIT;
+#endif
 bool caller_uid(int fd, uid_t& uid) {
 #ifdef __linux__
     ucred c{};
@@ -98,7 +104,7 @@ public:
         const bool bound = fd_ >= 0 && !bind(fd_, reinterpret_cast<sockaddr*>(&a), sizeof a);
         umask(before);
         // Not blocking, because a caller can be gone again before it is accepted.
-        if (!bound || fcntl(fd_, F_SETFL, O_NONBLOCK) || listen(fd_, 8) ||
+        if (!bound || fcntl(fd_, F_SETFL, O_NONBLOCK) || listen(fd_, waiting) ||
             (geteuid() == 0 && lchown(a.sun_path, allowed_, static_cast<gid_t>(-1)))) {
             if (fd_ >= 0) close(fd_);
             throw std::runtime_error("endpoint cannot be opened");
@@ -107,6 +113,11 @@ public:
     UnixEndpoint(int opened, uid_t allowed) : allowed_(allowed), fd_(opened) {}
     ~UnixEndpoint() override { stop(); }
     int socket_fd() const { return fd_; }
+    int release() {                        // it is the caller's from now on
+        const int fd = fd_;
+        fd_ = -1;
+        return fd;
+    }
     void serve(Control c) override {
         thread_ = std::thread([this, c = std::move(c)] {
             while (!done_) {
@@ -191,10 +202,11 @@ private:
 
 std::unique_ptr<Endpoint> open_endpoint(const HostConfig& c) { return std::make_unique<UnixEndpoint>(c); }
 
-// The parent's own descriptor is closed on return. So nobody but the owner
-// holds the endpoint, and it ends with the owner.
-bool give_endpoint(const HostConfig& c, int to) {
-    const UnixEndpoint opened(c);
+// The sender's own descriptor has to stay open until the endpoint was taken:
+// macOS shuts down a socket that only a message holds as soon as any local
+// socket of the machine goes.
+int give_endpoint(const HostConfig& c, int to) {
+    UnixEndpoint opened(c);
     const int fd = opened.socket_fd();
     char byte = 0;
     iovec text{&byte, 1};
@@ -209,16 +221,23 @@ bool give_endpoint(const HostConfig& c, int to) {
     h->cmsg_type = SCM_RIGHTS;
     h->cmsg_len = CMSG_LEN(sizeof fd);
     std::memcpy(CMSG_DATA(h), &fd, sizeof fd);
-    int flags = MSG_DONTWAIT;
-#ifdef MSG_NOSIGNAL                        // elsewhere the server ignores the signal
-    flags |= MSG_NOSIGNAL;
-#endif
-    return sendmsg(to, &m, flags) == 1;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) || sendmsg(to, &m, no_wait) != 1) return -1;
+    return opened.release();
+}
+bool endpoint_taken(int to) {
+    char bytes[64];
+    bool taken = false;
+    while (recv(to, bytes, sizeof bytes, MSG_DONTWAIT) > 0) taken = true;
+    return taken;
 }
 // Another module's daemon, forked by the parent, can hold its end of the pair,
-// too. So only a socket that listens at the configured path is taken, which
-// needs the right to write there. Whose requests are carried out does not
-// depend on it: each caller's account is asked for.
+// too. So only a socket with the configured path is taken, which needs the
+// right to write there. Whose requests are carried out does not depend on it:
+// each caller's account is asked for.
+//
+// macOS cannot tell whether a socket listens. To listen again changes nothing
+// for one that does, and fails for one without a path and one of another kind.
+// A connection has the path, too, and some Linux kernels report no error for it.
 std::unique_ptr<Endpoint> take_endpoint(const HostConfig& c, int from) {
     int fd = -1;
     char byte = 0;
@@ -230,18 +249,21 @@ std::unique_ptr<Endpoint> take_endpoint(const HostConfig& c, int from) {
     m.msg_control = space;
     m.msg_controllen = CMSG_LEN(sizeof fd);    // room for one
     if (recvmsg(from, &m, MSG_DONTWAIT) <= 0) return nullptr;
+    // Whatever becomes of it, it is not on its way any more. When this cannot
+    // be sent, the parent keeps its descriptor until this owner ends.
+    (void)send(from, &byte, 1, no_wait);
     const cmsghdr* h = CMSG_FIRSTHDR(&m);
     if (!h || h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS || h->cmsg_len != CMSG_LEN(sizeof fd)) return nullptr;
     std::memcpy(&fd, CMSG_DATA(h), sizeof fd);
     auto taken = std::make_unique<UnixEndpoint>(fd, c.operator_uid);
     sockaddr_un a{};
     socklen_t size = sizeof a;
-    int listens = 0;
-    socklen_t listens_size = sizeof listens;
     if (getsockname(fd, reinterpret_cast<sockaddr*>(&a), &size) || a.sun_family != AF_UNIX ||
         std::string(a.sun_path, strnlen(a.sun_path, sizeof a.sun_path)) != c.endpoint ||
-        getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listens, &listens_size) || !listens || fcntl(fd, F_SETFL, O_NONBLOCK))
+        fcntl(fd, F_SETFL, O_NONBLOCK) || listen(fd, waiting))
         return nullptr;
+    size = sizeof a;
+    if (!getpeername(fd, reinterpret_cast<sockaddr*>(&a), &size)) return nullptr;
     return taken;
 }
 
@@ -305,12 +327,14 @@ void change_account(const HostConfig& c) {
 }  // namespace
 }  // namespace ro
 
-extern "C" void ro_endpoint_give(const char* encoded, size_t length, int handover) {
+extern "C" int ro_endpoint_give(const char* encoded, size_t length, int handover) {
     try {
         ro::HostConfig config;
-        if (ro::decode({encoded, length}, config)) ro::give_endpoint(config, handover);
+        if (ro::decode({encoded, length}, config)) return ro::give_endpoint(config, handover);
     } catch (...) {}
+    return -1;
 }
+extern "C" int ro_endpoint_taken(int handover) { return ro::endpoint_taken(handover); }
 extern "C" void ro_owner_main(const char* encoded, size_t length, ro_page* shared, uint32_t epoch, uint32_t delay_ms, long parent,
                               int handover) {
     using namespace ro;

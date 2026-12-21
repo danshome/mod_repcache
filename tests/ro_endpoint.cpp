@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // The operator's socket without a server: who may use it, what it refuses to
 // open, and callers that try to hold it. Run under the sanitizers.
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -20,6 +24,17 @@
 
 #include "ro_owner.hpp"
 #include "rs_check.hpp"
+
+#ifdef __linux__
+// Not every system tells whether a socket listens. Here none does.
+extern "C" int getsockopt(int fd, int level, int name, void* value, socklen_t* size) noexcept {
+    if (level == SOL_SOCKET && name == SO_ACCEPTCONN) {
+        errno = ENOPROTOOPT;
+        return -1;
+    }
+    return static_cast<int>(syscall(SYS_getsockopt, fd, level, name, value, size));
+}
+#endif
 
 namespace {
 namespace fs = std::filesystem;
@@ -252,8 +267,17 @@ int main() {
         Owner before, owner;
         int ends[2];
         CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0);
+        int held = -1;
         const auto given = [&] {
-            try { return ro::give_endpoint(c, ends[0]); } catch (const std::runtime_error&) { return false; }
+            try {
+                const int fd = ro::give_endpoint(c, ends[0]);
+                if (fd >= 0) held = fd;
+                return fd >= 0;
+            } catch (const std::runtime_error&) { return false; }
+        };
+        const auto let_go = [&] {
+            CHECK(held >= 0 && close(held) == 0);
+            held = -1;
         };
         const auto send_one = [&](int fd) {
             char byte = 0;
@@ -276,8 +300,13 @@ int main() {
         CHECK(!given() && !ro::take_endpoint(c, ends[1]) && ask(c.endpoint, "report\n") == "owner pid=1\nend\n");
         end->stop();
         CHECK(given() && !given());                                                // the one on its way is not replaced
+        struct stat name{};
+        CHECK(fstat(held, &name) == 0 && S_ISSOCK(name.st_mode) && fcntl(held, F_GETFD) == FD_CLOEXEC);
+        CHECK(!ro::endpoint_taken(ends[0]));                                       // and the sender must keep it until then
         end = ro::take_endpoint(c, ends[1]);
-        CHECK(end && !ro::take_endpoint(c, ends[1]));
+        CHECK(end && ro::endpoint_taken(ends[0]) && !ro::endpoint_taken(ends[0]));
+        CHECK(!ro::take_endpoint(c, ends[1]) && !ro::endpoint_taken(ends[0]));
+        let_go();
         end->serve(owner.control());
         struct stat st{};
         CHECK(lstat(c.endpoint.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600 && st.st_uid == geteuid());
@@ -287,24 +316,45 @@ int main() {
         {   // others can send something, too, but nothing that is taken
             ro::HostConfig other = c;
             other.endpoint = (dir / "other").string();
-            CHECK(ro::give_endpoint(other, ends[0]) && !ro::take_endpoint(c, ends[1]));
+            held = ro::give_endpoint(other, ends[0]);
+            CHECK(held >= 0 && !ro::take_endpoint(c, ends[1]));
+            CHECK(ro::endpoint_taken(ends[0]));                                    // refused, but not on its way any more
+            let_go();
             fs::remove(other.endpoint);
             fs::remove(c.endpoint);
-            const int idle = socket(AF_UNIX, SOCK_STREAM, 0);
             sockaddr_un a{};
             a.sun_family = AF_UNIX;
             std::strncpy(a.sun_path, c.endpoint.c_str(), sizeof a.sun_path - 1);
+            const int datagram = socket(AF_UNIX, SOCK_DGRAM, 0);
+            CHECK(datagram >= 0 && bind(datagram, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+            send_one(datagram);                                                    // of another kind
+            CHECK(!ro::take_endpoint(c, ends[1]));
+            close(datagram);
+            fs::remove(c.endpoint);
+            const int idle = socket(AF_UNIX, SOCK_STREAM, 0);
             CHECK(idle >= 0);
             send_one(idle);                                                        // no name
             CHECK(!ro::take_endpoint(c, ends[1]) && bind(idle, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
-            send_one(idle);                                                        // does not listen
             send_one(0);                                                           // perhaps no socket at all
             CHECK(send(ends[0], "x", 1, 0) == 1);
-            for (int i = 0; i < 3; ++i) CHECK(!ro::take_endpoint(c, ends[1]));
+            for (int i = 0; i < 2; ++i) CHECK(!ro::take_endpoint(c, ends[1]));
+            send_one(idle);                                                        // did not listen yet, and does from now on
+            end = ro::take_endpoint(c, ends[1]);
+            CHECK(end);
+            {   // a connection has the name of the socket it came through
+                Caller there(c.endpoint);
+                const int one = accept(idle, nullptr, nullptr);
+                CHECK(one >= 0);
+                send_one(one);
+                CHECK(!ro::take_endpoint(c, ends[1]));
+                close(one);
+            }
+            end->stop();
             close(idle);
         }
         CHECK(given());                                                            // over the dead one just made
         CHECK(ro::take_endpoint(c, ends[1]));
+        let_go();
         close(ends[1]);
         CHECK(!given());                                                           // no owner any more
         close(ends[0]);
