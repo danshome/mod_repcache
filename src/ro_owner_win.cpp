@@ -121,13 +121,14 @@ private:
         moved = 0;
         return settle(o, static_cast<DWORD>(until - now), moved) && moved > 0;
     }
-    // Whether whoever sent a request still waits for its answer.
+    // Whether whoever sent a request still waits for its answer. Nobody does
+    // once the end began, because no answer is written after that.
     bool waits() {
         char more[256];
         for (int i = 0; i < 16; ++i) {           // what else was sent hides the end
             DWORD ready = 0, n = 0;
             if (!PeekNamedPipe(pipe_.h, nullptr, 0, nullptr, &ready, nullptr)) return false;
-            if (!ready) return true;
+            if (!ready) return !done();
             if (!move(false, more, std::min<size_t>(ready, sizeof more), mono_ms() + 100, n)) return false;
         }
         return false;

@@ -310,6 +310,17 @@ int main() {
             owner.held = false;
             CHECK(there.answer() == "ok\nend\n" && owner.alone == 2);
         }
+        // Nor is one that still waits when the endpoint is told to stop.
+        all = owner.used();
+        const auto wait = held();
+        Caller last(c.endpoint);
+        CHECK(last.say(until(8000)));
+        wait();
+        std::thread stopper([&] { end->stop(); });
+        rest(300);
+        owner.held = false;
+        stopper.join();
+        CHECK(owner.alone == 2 && owner.used() == all + noted + dropped && last.answer().empty());
     }
     return 0;
 }
