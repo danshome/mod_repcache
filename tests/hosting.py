@@ -18,6 +18,7 @@ JOINING, SERVING, FROZEN = 1, 2, 3                     # rl::State
 MERGED, PEER_LOST, STALE_COPY = 4, 8, 12               # rl::Cause
 WINDOWS = os.name == "nt"
 KILL = getattr(signal, "SIGKILL", signal.SIGTERM)      # on Windows os.kill ends the process at once
+LATER = 60                                             # for an endpoint that is free again; it takes up to about 20 s
 STORE = """<RepCacheStore {name}>
     RepCacheStoreBinding synthetic
     RepCacheStoreClass small {budget} 4096
@@ -249,7 +250,7 @@ DocumentRoot "{root}/www"
             rows.setdefault(kind, []).append(dict(field.split("=", 1) for field in rest))
         return rows
 
-    def running(self, but=0):
+    def running(self, but=0, seconds=10):
         """The pid and the epoch of the owner that answers the operator, once it is not the one given."""
         def asked():
             try:
@@ -257,7 +258,7 @@ DocumentRoot "{root}/www"
             except RuntimeError:                       # nobody there, or it has just gone
                 return None
             return int(row["pid"]) != but and (int(row["pid"]), int(row["epoch"]))
-        return until(asked, 10, "an owner that answers")
+        return until(asked, seconds, "an owner that answers")
 
     def starts(self):
         """(pid, epoch, delay in ms) of every owner the parent started, from the error log."""
@@ -681,14 +682,26 @@ def no_endpoint(args, root):
         ensure("store owner: endpoint path is taken" in text, "the error log says why: " + text)
         site.serve()
         ensure(site.operator().returncode == 3 and path.read_text() == "mine", "a file at the path")
+        ensure("without the operator command, trying again" in text, "what happens about it: " + text)
         path.unlink()
-        if os.geteuid() == 0:                             # the owner could not bind there any more
-            ensure("without the operator command until the server is restarted" in text, "what to do about it: " + text)
-        else:
-            until(lambda: "event=endpoint_open" in site.events(), 8, "the endpoint is opened later")
-            ensure(site.report()["store"][0]["state"] == "serving", "the endpoint that was opened later")
+        until(lambda: "event=endpoint_open" in site.events(), LATER, "the endpoint is opened later")
+        ensure(site.report()["store"][0]["state"] == "serving", "the endpoint that was opened later")
+        info = path.lstat()
+        ensure(info.st_mode & 0o777 == 0o600 and info.st_uid == os.geteuid(), f"who may use it: {info}")
+        pid, _ = site.running()                           # its next owner opens it again
+        os.kill(pid, KILL)
+        site.running(but=pid)
     finally:
         site.stop()
+    if os.geteuid() == 0:                                 # nobody is there who could open it later
+        (root / "alone").mkdir()
+        alone = Site(args, root / "alone", single=True)
+        Path(alone.endpoint).write_text("mine")
+        alone.start()
+        try:
+            until(lambda: "without the operator command until the server is restarted" in alone.errors(), 5, "what to do about it")
+        finally:
+            alone.stop()
     shared = root / "shared"
     shared.mkdir()
     shared.chmod(0o775)
@@ -703,7 +716,7 @@ def no_endpoint(args, root):
     shared.chmod(0o755)
     site.start()                                          # the endpoint opens, but the node cannot start
     try:
-        until(lambda: site.events().count("event=owner_start") == 3, 5, "the third owner")
+        until(lambda: site.events().count("event=owner_start") == 4, 5, "the fourth owner")
         until(lambda: (shared / "s").exists(), 5, "the endpoint")
         ensure(site.report()["store"][0] == {"name": "s", "state": "failed", "cause": "config", "records": "0"}, "no node")
         ensure(site.operator("serve-alone").returncode == 5, "there is no node to instruct")
@@ -845,11 +858,54 @@ def shared_endpoint(args, root):
         second.serve()                                    # without the operator command
         ensure(first.report()["store"][0]["state"] == "joining", "the first server's store")
         first.stop()
-        if os.geteuid() != 0:                             # else the second owner's account cannot open it any more
-            ensure(second.running(but=pid)[0] == second.owner(), "the endpoint once it is free")
+        ensure(second.running(but=pid, seconds=LATER) == (second.owner(), 1), "the endpoint once it is free")
+        ensure(second.report()["store"][0]["state"] == "serving", "the second server's store")
     finally:
         first.stop()
         second.stop()
+
+
+def slow_leave(args, root):
+    """A server started while the one before it still ends gracefully gets the operator command in the end."""
+    if WINDOWS:
+        print("  skipped: there is no such signal", flush=True)
+        return
+    site = Site(args, root)
+    with open(root / "www" / "big", "wb") as big:
+        big.truncate(64 << 20)
+    before = None
+    site.start()
+    try:
+        old, _ = site.running()
+        with socket.socket() as slow:                     # its answer keeps the old server from ending
+            slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            slow.connect(("127.0.0.1", site.port))
+            slow.sendall(b"GET /big HTTP/1.1\r\nHost: plain\r\n\r\n")
+            slow.recv(1)
+            before = site.proc
+            before.send_signal(signal.SIGWINCH)
+            def closed():
+                try:
+                    socket.create_connection(("127.0.0.1", site.port), timeout=5).close()
+                except ConnectionRefusedError:
+                    return True
+                return False
+            until(closed, 10, "the old server takes no more connections")
+            site.start()
+            until(lambda: "store owner: endpoint path is taken" in site.errors(), 5, "the new server says so")
+            new = site.owner()
+            graceful(site)                                # what the new owner waits for outlives a reload
+            ensure(before.poll() is None and new != old and site.running()[0] == old, "the old server was meant to be there still")
+        before.wait(timeout=30)
+        ensure(site.running(but=old, seconds=LATER) == (new, 1), "the endpoint once the old server is gone")
+        ensure(site.get("gate-s") == 503 and site.operator("serve-alone").returncode == 0, "the instruction")
+        until(lambda: site.get("gate-s") == 200, 5, "the new server serves alone")
+        ensure(len(site.starts()) == 2, f"the owner was started again: {site.starts()}")
+    finally:
+        site.stop()
+        if before and before.poll() is None:
+            before.kill()
+            before.wait()
 
 
 def keeps_copy(args, root):
@@ -985,8 +1041,8 @@ def endpoint_taken(args, root):
         ensure("endpoint path is taken" in site.errors(), "not in the error log")
         ensure(path.read_text() == "not a socket", "somebody's file was removed")
         path.unlink()
-        if os.geteuid() != 0:                          # else the owner's account cannot open it any more
-            until(lambda: site.operator().returncode == 0, 8, "the endpoint once the name is free")
+        until(lambda: site.operator().returncode == 0, LATER, "the endpoint once the name is free")
+        ensure(len(site.starts()) == 1, f"the owner was started again: {site.starts()}")
     finally:
         site.stop()
 
@@ -1560,7 +1616,7 @@ def memory(args, root):
 
 CASES = [config_test, without_stores, closed_gate, inherited_gate, gate, single_process, one_owner, confined, relative_paths,
          writable_page, keeps_copy, crash, steady, endpoint_taken, early_end, no_fork, module_gone, module_removed, lost_status,
-         hang, stalled, parent_gone, graceful_stop, failed, bad_enrollment, operator, late_order, no_endpoint, shared_endpoint,
+         hang, stalled, parent_gone, graceful_stop, failed, bad_enrollment, operator, late_order, no_endpoint, shared_endpoint, slow_leave,
          command_alone, own_log, separate, group_zero, memory]
 
 

@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -29,7 +30,7 @@
 APLOG_USE_MODULE(repcache);
 #define ENDPOINT_MAX 100           /* a socket address holds little more on some systems */
 #define RETAINED "repcache_owner"
-#define LAYOUT 0x52434f03u         /* raise it when this struct or ro::Page changes */
+#define LAYOUT 0x52434f04u         /* raise it when this struct or ro::Page changes */
 #define LEAVE_MS 3400              /* the longest leave of any version's owner: 2 * 1200 + 1000 */
 #define HUNG_MS 30000
 #define AGAIN_MS 10000             /* two looks at an old heartbeat must be this far apart */
@@ -59,6 +60,7 @@ typedef struct {
     uint64_t started, delay;       /* of the last owner */
     uint64_t old, old_at;          /* a heartbeat that was too old and when that was first seen; 0 for none */
     int noted, told;               /* proc is known to the pool; the failure to start one was logged */
+    int handover;                  /* where the last owner takes an endpoint that the parent opens; -1 for none */
 } retained;
 
 static retained *R;                /* looked up again after each load of the module */
@@ -134,7 +136,26 @@ static void maintain(int reason, void *data, apr_wait_t status);
  * which outlives this module's code. */
 static void watch(void) { apr_proc_other_child_register(R->proc, maintain, R->proc, NULL, conf); }
 
+static void end_handover(retained *r) {
+    if (r->handover >= 0) close(r->handover);
+    r->handover = -1;
+}
+/* The owner's end of a new handover, or -1. Only an owner that gives up root
+ * needs one, and only the monitor hook uses it, which a server that is one
+ * process never runs. */
+static int open_handover(void) {
+    int ends[2];
+    end_handover(R);
+    if (geteuid() || ap_exists_config_define("DEBUG") || ap_exists_config_define("ONE_PROCESS")) return -1;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends)) return -1;
+    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+    R->handover = ends[0];
+    return ends[1];
+}
+
 static void start_owner(void) {
+    int owners_end;
     uint32_t delay = 0;
     sigset_t all, before;
     apr_status_t status;
@@ -142,12 +163,14 @@ static void start_owner(void) {
     if (R->started && ro_mono_ms() >= R->started + R->delay + STEADY_MS) R->early = 0;
     if (R->early) delay = R->early > 5 ? 30000 : 1000u << (R->early - 1);
     ro_page_no_owner(R->page, ++R->epoch);
+    owners_end = open_handover();
     /* A signal for the child that comes before it has its own handlers waits. */
     sigfillset(&all);
     sigprocmask(SIG_BLOCK, &all, &before);
     pid = offer_page(R->page, 1) ? fork() : -1;
-    if (!pid) ro_owner_main(R->encoded, R->length, R->page, R->epoch, delay, (long)R->parent);
+    if (!pid) ro_owner_main(R->encoded, R->length, R->page, R->epoch, delay, (long)R->parent, owners_end);
     status = errno;
+    if (owners_end >= 0) close(owners_end);
     R->withheld = offer_page(R->page, 0);
     sigprocmask(SIG_SETMASK, &before, NULL);
     if (pid < 0) {                 /* the monitor hook tries again */
@@ -223,6 +246,7 @@ static void end_process(pid_t pid, uint32_t ms) {
 static void end_owner(retained *r) {
     if (r->live) end_process(r->pid, r->layout == LAYOUT ? r->leave_ms + 1000u : LEAVE_MS);
     r->live = 0;
+    if (r->layout == LAYOUT) end_handover(r);
 }
 /* When a configuration goes, because the next one may not have this module. An
  * owner outlives a graceful reload and nothing else. At the end of the server
@@ -279,6 +303,7 @@ int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
     if (!R) {
         R = ap_retained_data_create(RETAINED, sizeof *R);
         R->layout = LAYOUT;
+        R->handover = -1;
         R->proc = apr_pcalloc(s->process->pool, sizeof *R->proc);
     }
     R->parent = parent;
@@ -357,6 +382,9 @@ static int monitor(apr_pool_t *p, server_rec *s) {
     if (failures > R->log_failures)
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "repcache: the store owner cannot write its log");
     R->log_failures = failures;
+    /* Its path was not free when the owner started, for example because the
+     * server before this one was still ending. */
+    if (R->handover >= 0 && ro_page_wants_endpoint(R->page)) ro_endpoint_give(R->encoded, R->length, R->handover);
     return DECLINED;
 }
 const ro_page *hosting_attach(apr_pool_t *pchild, server_rec *s) {
@@ -366,6 +394,7 @@ const ro_page *hosting_attach(apr_pool_t *pchild, server_rec *s) {
         /* What was withheld is not there, and its address may be in use again. */
         if (!R->withheld) munmap((void *)R->page, ro_page_bytes());
         R->page = NULL;
+        end_handover(R);
     }
     return R->view;
 }

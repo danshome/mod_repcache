@@ -27,6 +27,7 @@ struct Page {
     std::atomic<uint32_t> epoch, pid;    // epoch: one for each start of an owner
     std::atomic<uint32_t> log_failures;
     std::atomic<uint8_t> differs;        // the configuration now read is not the one the owner runs
+    std::atomic<uint8_t> wants_endpoint; // the owner has none and cannot open one with its account; the parent can
     Slot slot[max_stores];
 };
 static_assert(std::atomic<uint8_t>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free &&

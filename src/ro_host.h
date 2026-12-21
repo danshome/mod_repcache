@@ -45,12 +45,17 @@ void ro_page_no_owner(ro_page *, uint32_t epoch);                               
 void ro_page_differs(ro_page *, int);
 uint64_t ro_page_beat(const ro_page *);
 uint32_t ro_page_log_failures(const ro_page *);
+int ro_page_wants_endpoint(const ro_page *);
 void ro_need_set(ro_need *, const ro_page *, const char *name, int client);         /* the page may be NULL */
 int ro_admits(const ro_page *, const ro_need *, int count);                         /* all of them; 0 for a NULL page */
 uint64_t ro_mono_ms(void);
 #ifndef _WIN32
-/* Runs in the forked child and ends the process. */
-void ro_owner_main(const char *encoded, size_t length, ro_page *, uint32_t epoch, uint32_t delay_ms, long parent);
+/* Runs in the forked child and ends the process. handover is the owner's end
+ * of a socket pair on which the parent can send an endpoint, or -1. */
+void ro_owner_main(const char *encoded, size_t length, ro_page *, uint32_t epoch, uint32_t delay_ms, long parent, int handover);
+/* Parent, as root, for an owner that wants one: opens the endpoint if its path
+ * is free by now and sends it. Does not wait. Nothing happens when it cannot. */
+void ro_endpoint_give(const char *encoded, size_t length, int handover);
 #endif
 #ifdef __cplusplus
 }

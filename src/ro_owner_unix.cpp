@@ -104,7 +104,9 @@ public:
             throw std::runtime_error("endpoint cannot be opened");
         }
     }
+    UnixEndpoint(int opened, uid_t allowed) : allowed_(allowed), fd_(opened) {}
     ~UnixEndpoint() override { stop(); }
+    int socket_fd() const { return fd_; }
     void serve(Control c) override {
         thread_ = std::thread([this, c = std::move(c)] {
             while (!done_) {
@@ -189,12 +191,66 @@ private:
 
 std::unique_ptr<Endpoint> open_endpoint(const HostConfig& c) { return std::make_unique<UnixEndpoint>(c); }
 
+// The parent's own descriptor is closed on return. So nobody but the owner
+// holds the endpoint, and it ends with the owner.
+bool give_endpoint(const HostConfig& c, int to) {
+    const UnixEndpoint opened(c);
+    const int fd = opened.socket_fd();
+    char byte = 0;
+    iovec text{&byte, 1};
+    alignas(cmsghdr) unsigned char space[CMSG_SPACE(sizeof fd)] = {};
+    msghdr m{};
+    m.msg_iov = &text;
+    m.msg_iovlen = 1;
+    m.msg_control = space;
+    m.msg_controllen = sizeof space;
+    cmsghdr* h = CMSG_FIRSTHDR(&m);
+    h->cmsg_level = SOL_SOCKET;
+    h->cmsg_type = SCM_RIGHTS;
+    h->cmsg_len = CMSG_LEN(sizeof fd);
+    std::memcpy(CMSG_DATA(h), &fd, sizeof fd);
+    int flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL                        // elsewhere the server ignores the signal
+    flags |= MSG_NOSIGNAL;
+#endif
+    return sendmsg(to, &m, flags) == 1;
+}
+// Another module's daemon, forked by the parent, can hold its end of the pair,
+// too. So only a socket that listens at the configured path is taken, which
+// needs the right to write there. Whose requests are carried out does not
+// depend on it: each caller's account is asked for.
+std::unique_ptr<Endpoint> take_endpoint(const HostConfig& c, int from) {
+    int fd = -1;
+    char byte = 0;
+    iovec text{&byte, 1};
+    alignas(cmsghdr) unsigned char space[CMSG_SPACE(sizeof fd)] = {};
+    msghdr m{};
+    m.msg_iov = &text;
+    m.msg_iovlen = 1;
+    m.msg_control = space;
+    m.msg_controllen = CMSG_LEN(sizeof fd);    // room for one
+    if (recvmsg(from, &m, MSG_DONTWAIT) <= 0) return nullptr;
+    const cmsghdr* h = CMSG_FIRSTHDR(&m);
+    if (!h || h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS || h->cmsg_len != CMSG_LEN(sizeof fd)) return nullptr;
+    std::memcpy(&fd, CMSG_DATA(h), sizeof fd);
+    auto taken = std::make_unique<UnixEndpoint>(fd, c.operator_uid);
+    sockaddr_un a{};
+    socklen_t size = sizeof a;
+    int listens = 0;
+    socklen_t listens_size = sizeof listens;
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&a), &size) || a.sun_family != AF_UNIX ||
+        std::string(a.sun_path, strnlen(a.sun_path, sizeof a.sun_path)) != c.endpoint ||
+        getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listens, &listens_size) || !listens || fcntl(fd, F_SETFL, O_NONBLOCK))
+        return nullptr;
+    return taken;
+}
+
 namespace {
 std::atomic<bool> told{false};             // to leave, by a signal
 static_assert(std::atomic<bool>::is_always_lock_free, "a signal handler sets it");
 void on_signal(int) { told = true; }
 
-void close_others() {
+void close_others(int kept) {
     try {
         if (DIR* d = opendir("/dev/fd")) {
             std::vector<int> open;
@@ -202,11 +258,12 @@ void close_others() {
             while (const dirent* e = readdir(d)) open.push_back(std::atoi(e->d_name));
             closedir(d);
             for (int fd : open)
-                if (fd > 2) close(fd);
+                if (fd > 2 && fd != kept) close(fd);
             return;
         }
     } catch (...) {}
-    for (int fd = 3; fd < 65536; ++fd) close(fd);
+    for (int fd = 3; fd < 65536; ++fd)
+        if (fd != kept) close(fd);
 }
 // Fixed texts only. The server's error log is descriptor 2 until the end of
 // the start. Nothing here allocates, because it also reports a lack of memory.
@@ -248,7 +305,14 @@ void change_account(const HostConfig& c) {
 }  // namespace
 }  // namespace ro
 
-extern "C" void ro_owner_main(const char* encoded, size_t length, ro_page* shared, uint32_t epoch, uint32_t delay_ms, long parent) {
+extern "C" void ro_endpoint_give(const char* encoded, size_t length, int handover) {
+    try {
+        ro::HostConfig config;
+        if (ro::decode({encoded, length}, config)) ro::give_endpoint(config, handover);
+    } catch (...) {}
+}
+extern "C" void ro_owner_main(const char* encoded, size_t length, ro_page* shared, uint32_t epoch, uint32_t delay_ms, long parent,
+                              int handover) {
     using namespace ro;
     // The server's own handlers came along with the fork and would only set
     // the parent's flags.
@@ -270,7 +334,7 @@ extern "C" void ro_owner_main(const char* encoded, size_t length, ro_page* share
         HostConfig config;
         bool readable = false;
         try { readable = decode({encoded, length}, config); } catch (...) {}
-        close_others();
+        close_others(handover);
         const auto gone = [parent] { return told || getppid() != static_cast<pid_t>(parent); };
         const auto leave = [gone](unsigned ms) {
             for (unsigned waited = 0; !gone() && waited < ms; waited += 50)
@@ -282,7 +346,8 @@ extern "C" void ro_owner_main(const char* encoded, size_t length, ro_page* share
         if (delay_ms && leave(delay_ms)) _exit(0);
         if (!readable) fail("the settings cannot be read");
 
-        // After a change of account the endpoint's directory is out of reach.
+        // After a change of account the endpoint's directory is out of reach,
+        // and only the parent can open an endpoint that is free later.
         const bool root = geteuid() == 0;
         std::unique_ptr<Endpoint> endpoint;
         try {
@@ -293,8 +358,8 @@ extern "C" void ro_owner_main(const char* encoded, size_t length, ro_page* share
             say("endpoint cannot be opened");
         }
         if (!endpoint)
-            say(root ? "running without the operator command until the server is restarted"
-                     : "running without the operator command, trying again");
+            say(root && handover < 0 ? "running without the operator command until the server is restarted"
+                                     : "running without the operator command, trying again");
         std::unique_ptr<Channel> channel = make_channel(config);
         if (channel) channel->bind();
         change_account(config);
@@ -318,8 +383,17 @@ extern "C" void ro_owner_main(const char* encoded, size_t length, ro_page* share
         Life life;
         life.epoch = epoch;
         life.leave = leave;
-        if (!root) life.reopen = [&config] { return open_endpoint(config); };
-        run(config, *reinterpret_cast<Page*>(shared), std::move(endpoint), channel.get(), life);
+        Page& page = *reinterpret_cast<Page*>(shared);
+        if (!root) {
+            life.reopen = [&config] { return open_endpoint(config); };
+        } else if (handover >= 0) {
+            life.reopen = [&config, &page, handover] {
+                std::unique_ptr<Endpoint> sent = take_endpoint(config, handover);
+                page.wants_endpoint.store(!sent);
+                return sent;
+            };
+        }
+        run(config, page, std::move(endpoint), channel.get(), life);
     } catch (const std::system_error&) {   // its text can hold a path
         fail("a system call failed");
     } catch (const std::runtime_error& e) {

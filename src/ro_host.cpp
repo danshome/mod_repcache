@@ -123,6 +123,7 @@ void ro_page_no_owner(ro_page* p, uint32_t epoch) { ro::no_owner(*page(p), epoch
 void ro_page_differs(ro_page* p, int v) { page(p)->differs.store(v != 0); }
 uint64_t ro_page_beat(const ro_page* p) { return page(p)->beat_ms.load(); }
 uint32_t ro_page_log_failures(const ro_page* p) { return page(p)->log_failures.load(); }
+int ro_page_wants_endpoint(const ro_page* p) { return page(p)->wants_endpoint.load() != 0; }
 void ro_need_set(ro_need* n, const ro_page* p, const char* name, int client) {
     const ro::Need made = ro::need(page(p), name, client != 0);
     std::memcpy(n, &made, sizeof *n);

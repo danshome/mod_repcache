@@ -51,6 +51,12 @@ struct Endpoint {
 // Opens the local endpoint for the operator account only. Throws
 // std::runtime_error with a fixed text when it cannot.
 std::unique_ptr<Endpoint> open_endpoint(const HostConfig&);
+#ifndef _WIN32
+// An owner that gave up root cannot open the endpoint any more. The server's
+// parent then opens it and sends it over a stream socket pair. Neither waits.
+bool give_endpoint(const HostConfig&, int to);                  // false when it was not sent; throws as open_endpoint
+std::unique_ptr<Endpoint> take_endpoint(const HostConfig&, int from);   // null when there is none or not the configured one
+#endif
 
 struct Life {
     std::function<bool(unsigned ms)> leave;      // waits up to ms; true once the owner has to go

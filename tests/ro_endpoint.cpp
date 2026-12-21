@@ -248,6 +248,68 @@ int main() {
         fs::remove(c.endpoint);
         CHECK(refusal(c).empty());
     }
+    {   // an endpoint that another process opens and sends once the path is free
+        Owner before, owner;
+        int ends[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0);
+        const auto given = [&] {
+            try { return ro::give_endpoint(c, ends[0]); } catch (const std::runtime_error&) { return false; }
+        };
+        const auto send_one = [&](int fd) {
+            char byte = 0;
+            iovec text{&byte, 1};
+            alignas(cmsghdr) unsigned char space[CMSG_SPACE(sizeof fd)] = {};
+            msghdr m{};
+            m.msg_iov = &text;
+            m.msg_iovlen = 1;
+            m.msg_control = space;
+            m.msg_controllen = sizeof space;
+            cmsghdr* h = CMSG_FIRSTHDR(&m);
+            h->cmsg_level = SOL_SOCKET;
+            h->cmsg_type = SCM_RIGHTS;
+            h->cmsg_len = CMSG_LEN(sizeof fd);
+            std::memcpy(CMSG_DATA(h), &fd, sizeof fd);
+            CHECK(sendmsg(ends[0], &m, 0) == 1);
+        };
+        auto end = ro::open_endpoint(c);
+        end->serve(before.control());
+        CHECK(!given() && !ro::take_endpoint(c, ends[1]) && ask(c.endpoint, "report\n") == "owner pid=1\nend\n");
+        end->stop();
+        CHECK(given() && !given());                                                // the one on its way is not replaced
+        end = ro::take_endpoint(c, ends[1]);
+        CHECK(end && !ro::take_endpoint(c, ends[1]));
+        end->serve(owner.control());
+        struct stat st{};
+        CHECK(lstat(c.endpoint.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600 && st.st_uid == geteuid());
+        CHECK(ask(c.endpoint, "serve-alone\n") == "ok\nend\n" && owner.alone == 1 && before.alone == 0 && !given());
+        end->stop();
+        CHECK(refusal(c).empty());                                                 // nobody else kept it
+        {   // others can send something, too, but nothing that is taken
+            ro::HostConfig other = c;
+            other.endpoint = (dir / "other").string();
+            CHECK(ro::give_endpoint(other, ends[0]) && !ro::take_endpoint(c, ends[1]));
+            fs::remove(other.endpoint);
+            fs::remove(c.endpoint);
+            const int idle = socket(AF_UNIX, SOCK_STREAM, 0);
+            sockaddr_un a{};
+            a.sun_family = AF_UNIX;
+            std::strncpy(a.sun_path, c.endpoint.c_str(), sizeof a.sun_path - 1);
+            CHECK(idle >= 0);
+            send_one(idle);                                                        // no name
+            CHECK(!ro::take_endpoint(c, ends[1]) && bind(idle, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+            send_one(idle);                                                        // does not listen
+            send_one(0);                                                           // perhaps no socket at all
+            CHECK(send(ends[0], "x", 1, 0) == 1);
+            for (int i = 0; i < 3; ++i) CHECK(!ro::take_endpoint(c, ends[1]));
+            close(idle);
+        }
+        CHECK(given());                                                            // over the dead one just made
+        CHECK(ro::take_endpoint(c, ends[1]));
+        close(ends[1]);
+        CHECK(!given());                                                           // no owner any more
+        close(ends[0]);
+        CHECK(refusal(c).empty());
+    }
     {   // what cannot be an endpoint, and nothing of it is touched
         fs::remove(c.endpoint);
         std::ofstream(c.endpoint) << "mine";

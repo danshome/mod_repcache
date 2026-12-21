@@ -57,7 +57,9 @@ int main() {
     p.pid.store(6);
     p.log_failures.store(7);
     p.differs.store(1);
+    p.wants_endpoint.store(1);
     ro::lay_out(p, {full, "a"}, 5);                                         // other settings, the stores in another order
+    CHECK(p.wants_endpoint.load() == 0);
     CHECK(p.beat_ms.load() == 0 && p.pid.load() == 0 && p.log_failures.load() == 0 && p.differs.load() == 0 && p.epoch.load() == 5);
     for (unsigned i = 0; i < ro::max_stores; ++i)
         CHECK(p.slot[i].state.load() == 0 && p.slot[i].cause.load() == 0 && p.slot[i].attached.load() == 0 && p.slot[i].records.load() == 0);

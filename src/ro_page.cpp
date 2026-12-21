@@ -17,6 +17,7 @@ void clear(Page& p) {
     }
     p.pid.store(0);
     p.log_failures.store(0);
+    p.wants_endpoint.store(0);
 }
 int find(const Page& p, const char* name) {
     if (p.magic.load(std::memory_order_acquire) != page_magic) return -1;
