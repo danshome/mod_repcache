@@ -181,7 +181,7 @@ int main(int argc, char** argv) {
     CHECK(!ro_win_view("Local\\repcache-page-none"));
     CHECK(wait_for([&] { return said.all == 2; }) && !said.errors);              // the server's log says that the endpoint is missing
     CHECK(CloseHandle(taken));
-    CHECK(wait_for([&] { return WaitNamedPipeW(ro::wide(endpoint).c_str(), 1) != 0; }) && !page->wants_endpoint.load());
+    CHECK(wait_for([&] { return WaitNamedPipeW(ro::wide(endpoint).c_str(), 1) && !page->wants_endpoint.load(); }));   // the pipe is there first
 
     for (HANDLE h : {w.mapping, w.launch, w.owner, w.stop}) {
         DWORD flags = 0;
