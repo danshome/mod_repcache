@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <rl_node.hpp>   // angle brackets: tests put a stand-in before src/ on the include path
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ro {
+// Everything one owner runs with. Two that encode to the same bytes are the
+// same configuration.
+struct HostConfig {
+    // Two fields are not encoded and stay 0: spec.generation, which the owner
+    // makes, and wall_offset_ms, which no directive sets.
+    rl::NodeConfig node;
+    std::string log;                // file name prefix of the owner's own log
+    std::string endpoint;           // Unix socket path, or pipe name on Windows
+    std::string helper;             // Windows: the owner's executable
+    uint32_t uid = 0, gid = 0, operator_uid = 0;   // Unix accounts, resolved in the parent
+    std::string user;               // for initgroups
+    bool apart_workers = false, apart_operator = false;   // whether the accounts really differ
+};
+std::string encode(const HostConfig&);
+bool decode(std::string_view, HostConfig&);      // false, and the result unspecified, for anything encode did not make
+
+// Collects directives. Every call returns "" or what is wrong with it.
+class Builder {
+public:
+    std::string node(const std::string& directive, const std::vector<std::string>& args);
+    std::string begin_store(const std::string& name);
+    std::string store(const std::string& directive, const std::vector<std::string>& args);
+    std::string end_store();
+    std::string finish();            // cross references and derived values; call once, after the last directive
+    bool any() const { return any_; }
+    bool has_store(std::string_view name) const;
+    HostConfig config;
+
+private:
+    struct Names { std::vector<std::pair<std::string, std::string>> contexts; std::string fallback; bool retention = false; };
+    bool any_ = false, in_store_ = false;
+    std::vector<Names> names_;
+    std::vector<std::string> seen_;
+};
+// Why the node would hold this store Failed for its own settings, or "".
+// The node's settings are taken as sound: finish refuses any other. members
+// counts this node, so it is 1 for a node without peers.
+std::string explain(const rl::StoreSpec&, const rl::Timing&, size_t members);
+}  // namespace ro
