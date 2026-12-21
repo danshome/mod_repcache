@@ -4,6 +4,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#ifdef _MSC_VER
+#include <crtdbg.h>
+#endif
 
 #define CHECK(expr) do { if (!(expr)) {std::fprintf(stderr,"failed line %d\n",__LINE__); std::abort();} } while(false)
 
@@ -16,6 +19,18 @@ inline const std::terminate_handler name_uncaught = std::set_terminate([] {
     catch (...) { std::fprintf(stderr, "uncaught exception\n"); }
     std::abort();
 });
+
+#ifdef _MSC_VER
+// A debug runtime reports a failure in a dialog, which nobody closes in a test run.
+inline const bool no_dialogs = [] {
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    for (int kind : {_CRT_WARN, _CRT_ERROR, _CRT_ASSERT}) {
+        _CrtSetReportMode(kind, _CRTDBG_MODE_FILE);
+        _CrtSetReportFile(kind, _CRTDBG_FILE_STDERR);
+    }
+    return true;
+}();
+#endif
 
 // Seeded xorshift64* generator: the same seed gives the same sequence everywhere.
 class Generator {
