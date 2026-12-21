@@ -152,7 +152,7 @@ DocumentRoot "{root}/www"
 """)
 
     def test(self):
-        run = subprocess.run([self.httpd, "-f", str(self.conf), "-t"], capture_output=True, text=True)
+        run = subprocess.run([self.httpd, "-f", str(self.conf), "-t"], capture_output=True, text=True, env=dict(os.environ, **self.env))
         return run.returncode, run.stdout + run.stderr
 
     def launch(self):
@@ -299,7 +299,9 @@ def owner_accounts(site):
         # Only root could give the owner another one.
         for setting, text in ((f'RepCacheNodeUser "#{os.geteuid()}"', None), ("RepCacheNodeUser root", "started as root"),
                               ("RepCacheNodeUser daemon", "started as root"), ('RepCacheNodeUser "#x"', "no account #x"),
-                              ('RepCacheNodeOperator "#x"', "no account #x"), ("RepCacheNodeOperator root", None)):
+                              ('RepCacheNodeOperator "#x"', "no account #x"), (f'RepCacheNodeOperator "#{os.geteuid()}"', None),
+                              ("RepCacheNodeOperator root", "RepCacheNodeOperator names another account, which needs a server that is started as root"),
+                              ("RepCacheNodeOperator daemon", "RepCacheNodeOperator names another account")):
             site.write(("s",), node=setting)
             code, out = site.test()
             ensure((code == 0) == (text is None) and (text or "") in out, f"{setting}: {out}")
@@ -484,8 +486,12 @@ def one_owner(args, root):
     site.start()
     try:
         pid = site.owner()
-        ensure(site.starts() == [(pid, 1, 0)], f"owners started: {site.starts()}")
         text = site.errors()
+        # httpd reads its settings twice before it serves, and logs in both passes.
+        before = re.findall(r"store owner (\d+) started", text[:text.index("resuming normal operations")])
+        ensure(before == [str(pid)] and site.events().count("event=owner_start") == 1,
+               f"an owner was started in the first configuration pass: {before}, and {pid} serves")
+        ensure(site.starts() == [(pid, 1, 0)], f"owners started: {site.starts()}")
         ensure(text.index("store owner") < text.index("resuming normal operations"), "the owner came after the workers")
         ensure(site.test()[0] == 0, "configuration test beside a server")
         site.serve()
@@ -1078,17 +1084,64 @@ def reaped(pid):
     return False
 
 
+def write_without_module(site):
+    site.write(())
+    text = site.conf.read_text()
+    lines = [line for line in text.splitlines() if not line.startswith("LoadModule repcache_module")]
+    ensure(len(lines) == len(text.splitlines()) - 1, "the module's line")
+    site.conf.write_text("\n".join(lines) + "\n")
+
+
+def module_removed(args, root):
+    """A hard restart into a configuration without the module, or without a store, ends the owner."""
+    if WINDOWS:
+        print("  skipped: written for Unix signals", flush=True)
+        return
+    def restart():
+        lines = site.errors().count("resuming normal operations")
+        site.proc.send_signal(signal.SIGHUP)
+        until(lambda: site.errors().count("resuming normal operations") > lines, 30, "the restart")
+        until(lambda: answers(site, "plain") == 200, 15, "the server after a restart")
+    site = Site(args, root)
+    site.start()
+    try:
+        site.serve()
+        first, _ = site.running()
+        write_without_module(site)
+        restart()
+        ensure(not alive(first), "a hard restart without the module left the owner running")
+        ensure("event=owner_leave epoch=1" in site.events() and "cause=leave" in site.events(), "planned leave")
+        site.write(("s",))
+        graceful(site)                                 # and the module comes back to a clean start
+        second, epoch = site.running(but=first)
+        ensure(epoch == 2 and site.starts()[-1] == (second, 2, 0), f"starts: {site.starts()}")
+        site.serve()
+        graceful(site)                                 # the cleanup of a graceful reload lets it run
+        ensure(site.running() == (second, 2) and site.get("gate-s") == 200, "a graceful reload ended the owner")
+        site.write(())                                 # the module stays, without a store
+        restart()
+        ensure(not alive(second), "a hard restart without a store left the owner running")
+        ensure("ended " not in site.errors(), "a planned leave was taken for a crash")
+    finally:
+        site.stop()
+    (root / "single").mkdir()
+    site = Site(args, root / "single", single=True)    # one process that is parent and worker
+    site.start()
+    try:
+        site.serve()
+        pid, _ = site.running()
+    finally:
+        site.stop()
+    until(lambda: not alive(pid), 10, "the owner of a single process leaves with it")
+
+
 def module_gone(args, root):
     """An owner that ends while no configuration has the module is replaced when the module is back."""
     if WINDOWS:
         print("  skipped: written for Unix signals", flush=True)
         return
     def without_module():
-        site.write(())
-        text = site.conf.read_text()
-        lines = [line for line in text.splitlines() if not line.startswith("LoadModule repcache_module")]
-        ensure(len(lines) == len(text.splitlines()) - 1, "the module's line")
-        site.conf.write_text("\n".join(lines) + "\n")
+        write_without_module(site)
         graceful(site)
     site = Site(args, root)
     site.start()
@@ -1166,7 +1219,7 @@ def hang(args, root):
         for _ in range(50):
             ensure(site.get("gate-s") == 503, "gate")
         ensure(time.monotonic() - begin < 3, "the gate waited for the owner")
-        until(lambda: not alive(first), 50, "a hung owner is ended")
+        until(lambda: not alive(first), 120, "a hung owner is ended")
         ensure("shows no life" in site.errors(), "not logged")
         second, epoch = site.running(but=first)
         ensure(epoch == 2, "the epoch after a hang")
@@ -1185,6 +1238,154 @@ def hang(args, root):
         begin = time.monotonic()
         site.stop()
     ensure(time.monotonic() - begin < 15 and not alive(third), "a hung owner held or outlived the stop")
+
+
+def stalled(args, root):
+    """An owner is ended after two looks at the same old heartbeat, and not because everything stood still."""
+    site = Site(args, root)
+    if not fault(site):
+        return
+    looks = site.root / "fault.looks"
+    looks.touch()
+    def look(times=1):
+        """Waits until the parent has looked after its owner this often."""
+        seen = looks.stat().st_size
+        until(lambda: looks.stat().st_size >= seen + times, 60, "the parent's look")
+        time.sleep(0.5)                                # what it leads to
+    site.start()
+    owner = None
+    try:
+        site.serve()
+        owner, _ = site.running()
+        # The parent sees the last heartbeat, then neither runs for a while.
+        # After it the parent has its turn before the owner.
+        os.kill(owner, signal.SIGSTOP)
+        begin = time.monotonic()
+        look()
+        site.proc.send_signal(signal.SIGSTOP)
+        time.sleep(max(0, 33 - (time.monotonic() - begin)))
+        site.proc.send_signal(signal.SIGCONT)
+        look()
+        ensure(alive(owner) and "shows no life" not in site.errors(), "a pause was taken for a hung owner")
+        os.kill(owner, signal.SIGCONT)
+        look(3)
+        ensure(site.running() == (owner, 1) and site.get("gate-s") == 200, "the owner after a pause")
+        # One that really shows no life goes, but not before both looks.
+        os.kill(owner, signal.SIGSTOP)
+        begin = time.monotonic()
+        until(lambda: not alive(owner), 150, "an owner without life is ended")
+        took = time.monotonic() - begin
+        ensure(took > 39, f"it was given only {took:.1f} s")
+        ensure(site.errors().count("shows no life") == 1, "not logged once")
+        ensure(site.running(but=owner)[1] == 2, "the next owner")
+        owner = None
+    finally:
+        site.proc.send_signal(signal.SIGCONT)
+        if owner and alive(owner):
+            os.kill(owner, signal.SIGCONT)
+        site.stop()
+
+
+def steady(args, root):
+    """The delays begin again after an owner that ran for long. The test build takes how long that is from the environment."""
+    if WINDOWS:
+        print("  skipped: written for Unix signals", flush=True)
+        return
+    site = Site(args, root)
+    site.env = {"REPCACHE_STAND_IN_STEADY_MS": "20000"}
+    site.start()
+    try:
+        pid = 0
+        for _ in range(2):
+            pid, _ = site.running(but=pid)
+            os.kill(pid, KILL)
+        pid, _ = site.running(but=pid)
+        ensure([s[2] for s in site.starts()] == [0, 1000, 2000], f"early ends: {site.starts()}")
+        time.sleep(22.5)                               # its delay and the time it has to run after that
+        os.kill(pid, KILL)
+        pid, _ = site.running(but=pid)
+        os.kill(pid, KILL)
+        until(lambda: len(site.starts()) == 5, 10, "the last owner")
+        ensure([s[2] for s in site.starts()] == [0, 1000, 2000, 0, 1000], f"the count did not begin again: {site.starts()}")
+    finally:
+        site.stop()
+
+
+def group_zero(args, root):
+    """An owner's account with the group 0, or that is a member of it, is refused. The accounts are made up."""
+    if WINDOWS or os.geteuid() != 0:
+        print("  skipped: only root can give the owner an account", flush=True)
+        return
+    site = Site(args, root)
+    if not fault(site):
+        return
+    member = "the store owner must not have group id 0, and its account is a member of that group"
+    for user, node, text in ((site.user, "RepCacheNodeUser repcache-plain", None),
+                             (site.user, "RepCacheNodeUser repcache-group0", "which is the group of the RepCacheNodeUser account"),
+                             (site.user, "RepCacheNodeUser repcache-member0", member),
+                             ("User repcache-plain\nGroup www-data", "", None),
+                             ("User repcache-member0\nGroup www-data", "", member),
+                             ("User repcache-member0\nGroup www-data", "RepCacheNodeUser repcache-plain", None)):
+        site.user = user
+        site.write(("s",), node=node)
+        code, out = site.test()
+        ensure((code == 0) == (text is None) and (text or "") in out, f"{user!r} {node}: {out}")
+
+
+def writable_page(args, root):
+    """Only the parent and the owner have a view of the states that can be written."""
+    if sys.platform != "linux" or not (args.modules / "mod_cgid.so").exists():
+        print("  skipped: needs /proc and mod_cgid", flush=True)
+        return
+    # The directory for core files lets a child that gave up root be read by its own account.
+    site = Site(args, root, extra=f'LoadModule cgid_module "{args.modules.resolve()}/mod_cgid.so"\nScriptSock "{root}/cgid.sock"\n'
+                f'CoreDumpDirectory "{root}"\nLogLevel notice cgid:trace1')
+    def daemon():
+        return int(until(lambda: re.findall(r"cgid daemon listening on .*pid (\d+)", site.errors()), 5, "the daemon")[-1])
+    def views(pid):
+        """How this process has the page, or None when it is gone."""
+        try:
+            it = os.stat(f"/proc/{pid}")
+            account = {"user": it.st_uid, "group": it.st_gid, "extra_groups": []} if it.st_uid != os.geteuid() else {}
+            run = subprocess.run(["cat", f"/proc/{pid}/maps"], capture_output=True, text=True, **account)
+        except FileNotFoundError:
+            return None
+        if run.returncode:
+            ensure(not alive(pid), f"process {pid} cannot be read: {run.stderr}")
+            return None
+        return [line.split()[1] for line in run.stdout.splitlines() if "/rcs_" in line]
+    def children():
+        out = []
+        for entry in Path("/proc").glob("[0-9]*"):
+            try:
+                if int((entry / "stat").read_text().rsplit(")", 1)[1].split()[1]) == site.proc.pid:
+                    out.append(int(entry.name))
+            except OSError:
+                pass
+        return out
+    def look(when, owner):
+        ensure(sorted(views(site.proc.pid)) == ["r--s", "rw-s"], f"{when}: the parent's views: {views(site.proc.pid)}")
+        found = {pid: got for pid in children() if pid != owner and (got := views(pid)) is not None}
+        ensure(len(found) >= 2 and daemon() in found, f"{when}: too few processes, {found}")
+        ensure(not any("w" in how for got in found.values() for how in got), f"{when}: another process can write the page, {found}")
+    site.start()
+    try:
+        site.serve()
+        first, _ = site.running()
+        look("at the start", first)
+        graceful(site)
+        look("after a reload", first)
+        ensure(site.running() == (first, 1) and site.get("gate-s") == 200, "the owner after a reload")
+        os.kill(first, KILL)
+        second, _ = site.running(but=first)
+        site.serve()                                   # its own view is one that it can write
+        old = daemon()
+        os.kill(old, KILL)
+        until(lambda: daemon() != old, 10, "another daemon")
+        look("after another owner and another daemon", second)
+        ensure(site.running() == (second, 2) and site.get("gate-s") == 200, "the second owner")
+    finally:
+        site.stop()
 
 
 def graceful_stop(args, root):
@@ -1358,8 +1559,9 @@ def memory(args, root):
 
 
 CASES = [config_test, without_stores, closed_gate, inherited_gate, gate, single_process, one_owner, confined, relative_paths,
-         keeps_copy, crash, endpoint_taken, early_end, no_fork, module_gone, lost_status, hang, parent_gone, graceful_stop,
-         failed, bad_enrollment, operator, late_order, no_endpoint, shared_endpoint, command_alone, own_log, separate, memory]
+         writable_page, keeps_copy, crash, steady, endpoint_taken, early_end, no_fork, module_gone, module_removed, lost_status,
+         hang, stalled, parent_gone, graceful_stop, failed, bad_enrollment, operator, late_order, no_endpoint, shared_endpoint,
+         command_alone, own_log, separate, group_zero, memory]
 
 
 def main():

@@ -4,6 +4,7 @@
  * stops the owner. */
 #include "mod_stores.h"
 #include "ap_mpm.h"
+#include "http_core.h"
 #include "http_log.h"
 #include "mpm_common.h"
 #include "unixd.h"
@@ -21,20 +22,33 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/vm_inherit.h>
+#endif
 
 APLOG_USE_MODULE(repcache);
 #define ENDPOINT_MAX 100           /* a socket address holds little more on some systems */
 #define RETAINED "repcache_owner"
-#define LAYOUT 0x52434f02u         /* raise it when this struct or ro::Page changes */
+#define LAYOUT 0x52434f03u         /* raise it when this struct or ro::Page changes */
+#define LEAVE_MS 3400              /* the longest leave of any version's owner: 2 * 1200 + 1000 */
 #define HUNG_MS 30000
-#define AGAIN_MS 10000             /* two looks at a heartbeat must be this far apart */
+#define AGAIN_MS 10000             /* two looks at an old heartbeat must be this far apart */
+#ifdef REPCACHE_STAND_IN           /* a test of what follows need not run for a minute */
+static uint64_t steady_ms(void) {
+    const char *given = getenv("REPCACHE_STAND_IN_STEADY_MS");
+    return given ? strtoull(given, NULL, 10) : 60000;
+}
+#define STEADY_MS steady_ms()
+#else
 #define STEADY_MS 60000            /* an owner that ran this long did not fail at its start */
+#endif
 typedef struct {
     unsigned layout;               /* these three keep their place in every version, so */
     int live;                      /* that a later module can end an owner whose other */
     pid_t pid;                     /* fields it cannot read */
     apr_proc_t *proc;              /* in the process pool; pid is only ever that of a started owner */
     ro_page *page;                 /* the parent's writable view */
+    int withheld;                  /* other children than the owner do not get that view */
     const ro_page *view;           /* the view workers keep; its descriptor could not write */
     char *encoded;                 /* what the owner runs with; NULL when no owner is wanted */
     size_t length;
@@ -43,13 +57,14 @@ typedef struct {
     uint32_t early;                /* owners that died in a row, none of them after a long run */
     uint32_t log_failures;         /* the last number seen, of this owner */
     uint64_t started, delay;       /* of the last owner */
-    uint64_t seen, seen_at;        /* its last new heartbeat and when that was seen */
+    uint64_t old, old_at;          /* a heartbeat that was too old and when that was first seen; 0 for none */
     int noted, told;               /* proc is known to the pool; the failure to start one was logged */
 } retained;
 
 static retained *R;                /* looked up again after each load of the module */
 static apr_pool_t *conf;           /* these two are the configuration's */
 static server_rec *server;
+static pid_t parent;               /* the process that read this configuration */
 
 typedef struct {
     uid_t uid;
@@ -59,6 +74,22 @@ typedef struct {
 static const account *named_owner, *named_operator;    /* by this configuration's directives, or NULL */
 static int shared_owner, shared_operator;              /* whether the request workers have that account, too */
 
+/* Whether children forked from now on get the parent's writable view. Only the
+ * owner should: the parent also forks workers and other modules' daemons.
+ * False when it could not be arranged.
+ *
+ * A system with neither call has no such means. There every child gets the
+ * view: a worker gives it up when it starts, another module's daemon keeps it. */
+static int offer_page(void *view, int offered) {
+#if defined(MADV_DONTFORK) && defined(MADV_DOFORK)
+    return !madvise(view, ro_page_bytes(), offered ? MADV_DOFORK : MADV_DONTFORK);
+#elif defined(__APPLE__)
+    return !minherit(view, ro_page_bytes(), offered ? VM_INHERIT_SHARE : VM_INHERIT_NONE);
+#else
+    (void)view;
+    return offered;
+#endif
+}
 /* Two views of one new piece of memory that has no name any more. */
 static apr_status_t open_page(void) {
     unsigned char random[8];
@@ -94,6 +125,7 @@ static apr_status_t open_page(void) {
     }
     R->page = rw;
     R->view = ro;
+    R->withheld = offer_page(rw, 0);
     return APR_SUCCESS;
 }
 
@@ -113,9 +145,10 @@ static void start_owner(void) {
     /* A signal for the child that comes before it has its own handlers waits. */
     sigfillset(&all);
     sigprocmask(SIG_BLOCK, &all, &before);
-    pid = fork();
+    pid = offer_page(R->page, 1) ? fork() : -1;
     if (!pid) ro_owner_main(R->encoded, R->length, R->page, R->epoch, delay, (long)R->parent);
     status = errno;
+    R->withheld = offer_page(R->page, 0);
     sigprocmask(SIG_SETMASK, &before, NULL);
     if (pid < 0) {                 /* the monitor hook tries again */
         if (!R->told)
@@ -127,7 +160,7 @@ static void start_owner(void) {
     R->told = 0;
     R->started = ro_mono_ms();
     R->delay = delay;
-    R->seen = R->seen_at = 0;
+    R->old = R->old_at = 0;
     R->log_failures = 0;
     R->proc->pid = R->pid = pid;
     R->live = 1;
@@ -187,6 +220,26 @@ static void end_process(pid_t pid, uint32_t ms) {
         apr_sleep(apr_time_from_msec(20));
     }
 }
+static void end_owner(retained *r) {
+    if (r->live) end_process(r->pid, r->layout == LAYOUT ? r->leave_ms + 1000u : LEAVE_MS);
+    r->live = 0;
+}
+/* When a configuration goes, because the next one may not have this module. An
+ * owner outlives a graceful reload and nothing else. At the end of the server
+ * APR ends it, and httpd's own record of the restart is gone by then.
+ *
+ * It belongs to the configuration's pool and runs before the module is
+ * unloaded, which is a cleanup of the same pool from before the settings were
+ * read. Nothing may be logged any more. The retained data is looked up,
+ * because it can be another version's. */
+static apr_status_t configuration_goes(void *unused) {
+    retained *r;
+    (void)unused;
+    if (getpid() != parent || ap_state_query(AP_SQ_MAIN_STATE) == AP_SQ_MS_EXITING) return APR_SUCCESS;
+    if (ap_unixd_mpm_get_retained_data()->was_graceful) return APR_SUCCESS;
+    if ((r = ap_retained_data_get(RETAINED))) end_owner(r);
+    return APR_SUCCESS;
+}
 
 /* Once for new settings, not at each reload of the same. */
 static void warn_shared(server_rec *s) {
@@ -208,7 +261,10 @@ int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
     apr_status_t status;
     conf = pconf;
     server = s;
+    parent = getpid();
     R = ap_retained_data_get(RETAINED);
+    if (!R && !b) return OK;
+    apr_pool_cleanup_register(pconf, NULL, configuration_goes, apr_pool_cleanup_null);
     if (R && R->layout != LAYOUT) {
         if (graceful) {
             ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "repcache: the store owner was started by another version of the "
@@ -216,20 +272,18 @@ int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
             R = NULL;
             return OK;
         }
-        if (R->live) end_process(R->pid, 3400);     /* the longest leave: 2 * 1200 + 1000 */
-        R->live = 0;
+        end_owner(R);
         R = NULL;
+        if (!b) return OK;
     }
-    if (!R && !b) return OK;
     if (!R) {
         R = ap_retained_data_create(RETAINED, sizeof *R);
         R->layout = LAYOUT;
         R->proc = apr_pcalloc(s->process->pool, sizeof *R->proc);
     }
-    R->parent = getpid();
-    if (!graceful) {
-        if (R->live) end_process(R->pid, R->leave_ms + 1000u);
-        R->live = 0;
+    R->parent = parent;
+    if (!graceful) {               /* one that lived on while a configuration did not have the module */
+        end_owner(R);
         R->early = 0;
     }
     encoded = b ? ro_encoded(b, &length) : NULL;
@@ -287,13 +341,15 @@ static int monitor(apr_pool_t *p, server_rec *s) {
     seen = ro_page_beat(R->page);
     if (!seen) seen = R->started + R->delay;
     /* An owner that shows no life holds nothing anybody can read, so ending it
-     * loses nothing more. The same heartbeat has to be seen twice, because
-     * after the machine was paused the first look can come before the owner
-     * had a turn. */
-    if (seen != R->seen) {
-        R->seen = seen;
-        R->seen_at = now;
-    } else if (now > seen + HUNG_MS && now >= R->seen_at + AGAIN_MS) {
+     * loses nothing more. The same heartbeat has to be too old at two looks,
+     * because after the machine was paused the first one can come before the
+     * owner had a turn. A look from before the pause does not count. */
+    if (now <= seen + HUNG_MS) {
+        R->old_at = 0;
+    } else if (!R->old_at || seen != R->old) {
+        R->old = seen;
+        R->old_at = now;
+    } else if (now >= R->old_at + AGAIN_MS) {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "repcache: store owner %" APR_PID_T_FMT " shows no life, ending it", R->pid);
         kill(R->pid, SIGKILL);     /* maintain does the rest */
     }
@@ -307,7 +363,8 @@ const ro_page *hosting_attach(apr_pool_t *pchild, server_rec *s) {
     (void)pchild; (void)s;
     if (!R || !R->page) return NULL;
     if (getpid() != R->parent) {   /* a worker; in the single process mode it is the parent */
-        munmap((void *)R->page, ro_page_bytes());
+        /* What was withheld is not there, and its address may be in use again. */
+        if (!R->withheld) munmap((void *)R->page, ro_page_bytes());
         R->page = NULL;
     }
     return R->view;
@@ -448,6 +505,9 @@ const char *hosting_check(apr_pool_t *p, const ro_builder *b) {
     const char *endpoint, *error;
     identity who;
     if (!ro_any(b)) return "RepCacheNodeUser and RepCacheNodeOperator need RepCacheNode";    /* nothing else was read */
+    /* The socket stays the starting account's, so nobody else could open it. */
+    if (geteuid() && named_operator && named_operator->uid != geteuid())
+        return "RepCacheNodeOperator names another account, which needs a server that is started as root";
     error = resolve_endpoint(p, b, &endpoint);
     return error ? error : resolve_identity(p, &who);
 }
