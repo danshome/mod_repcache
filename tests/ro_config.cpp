@@ -2,6 +2,8 @@
 #include "ro_config.hpp"
 
 #include <functional>
+#include <set>
+#include <utility>
 
 #include "rs_check.hpp"
 
@@ -16,6 +18,44 @@ ro::Builder sound() {
     CHECK(b.store("RepCacheStoreClass", {"large", "2M", "64K"}).empty() && b.store("RepCacheStoreContext", {"big one", "large"}).empty());
     CHECK(b.end_store().empty());
     return b;
+}
+// Every setting on its own. A field that is added to one of these structs does
+// not compile here until it is named, compared and given an edit below.
+bool same(const rs::Config& a, const rs::Config& b) {
+    const auto& [binding, classes, contexts, default_class, max_context, max_key, tombstone, tolerance, lifetime, grace] = a;
+    if (classes.size() != b.classes.size()) return false;
+    for (size_t i = 0; i < classes.size(); ++i) {
+        const auto& [name, bytes, max_value] = classes[i];
+        if (name != b.classes[i].name || bytes != b.classes[i].bytes || max_value != b.classes[i].max_value) return false;
+    }
+    return binding == b.binding && contexts == b.contexts && default_class == b.default_class && max_context == b.max_context &&
+           max_key == b.max_key && tombstone == b.tombstone_seconds && tolerance == b.clock_tolerance &&
+           lifetime == b.max_lifetime && grace == b.sweep_grace;
+}
+bool same(const rl::Timing& a, const rl::Timing& b) {
+    const auto& [peer_wait, startup_wait, backoff_min, backoff_max, touch_batch, keepalive, refresh, refresh_stagger, resume_wait,
+                 exchange_stall, busy_retry, sweep] = a;
+    return peer_wait == b.peer_wait && startup_wait == b.startup_wait && backoff_min == b.backoff_min && backoff_max == b.backoff_max &&
+           touch_batch == b.touch_batch && keepalive == b.keepalive && refresh == b.refresh && refresh_stagger == b.refresh_stagger &&
+           resume_wait == b.resume_wait && exchange_stall == b.exchange_stall && busy_retry == b.busy_retry && sweep == b.sweep;
+}
+bool same(const ro::HostConfig& a, const ro::HostConfig& b) {
+    const auto& [node, log, endpoint, helper, uid, gid, operator_uid, user, groups, apart_workers, apart_operator] = a;
+    const auto& [spec, peers, rotate, wall_offset] = node;
+    const auto& [number, members, strict, stores, timing, chunk, generation] = spec;
+    const rl::NodeSpec& other = b.node.spec;
+    if (peers.size() != b.node.peers.size() || stores.size() != other.stores.size()) return false;
+    for (size_t i = 0; i < peers.size(); ++i)
+        if (peers[i].node != b.node.peers[i].node || peers[i].enrollment != b.node.peers[i].enrollment) return false;
+    for (size_t i = 0; i < stores.size(); ++i) {
+        const auto& [name, config, link_allowance] = stores[i];
+        if (name != other.stores[i].name || link_allowance != other.stores[i].link_allowance || !same(config, other.stores[i].config))
+            return false;
+    }
+    return log == b.log && endpoint == b.endpoint && helper == b.helper && uid == b.uid && gid == b.gid && operator_uid == b.operator_uid &&
+           user == b.user && groups == b.groups && apart_workers == b.apart_workers && apart_operator == b.apart_operator &&
+           rotate == b.node.rotate_after_s && wall_offset == b.node.wall_offset_ms && number == other.node && members == other.members &&
+           strict == other.strict && same(timing, other.timing) && chunk == other.chunk_bytes && generation == other.generation;
 }
 struct Quiet : rl::Host {
     void ready(uint16_t) override {}
@@ -122,7 +162,8 @@ int main() {
         ro::HostConfig c = b.config, out;
         c.node.spec.members = {3, 1, 2};
         CHECK(ro::encode(c) == bytes);                                                  // the order of members says nothing
-        const std::vector<std::function<void(ro::HostConfig&)>> edits = {
+        CHECK(ro::decode(bytes, out) && same(out, b.config));
+        std::vector<std::function<void(ro::HostConfig&)>> edits = {
             [](ro::HostConfig& x) { x.log += "x"; }, [](ro::HostConfig& x) { x.endpoint += "x"; },
             [](ro::HostConfig& x) { x.helper += "x"; }, [](ro::HostConfig& x) { x.user += "x"; },
             [](ro::HostConfig& x) { x.groups = {7, 4000000000u}; },
@@ -131,12 +172,32 @@ int main() {
             [](ro::HostConfig& x) { ++x.node.rotate_after_s; }, [](ro::HostConfig& x) { ++x.node.spec.timing.sweep; },
             [](ro::HostConfig& x) { ++x.node.spec.chunk_bytes; }, [](ro::HostConfig& x) { x.node.spec.strict = true; },
             [](ro::HostConfig& x) { ++x.node.spec.stores[0].link_allowance; },
-            [](ro::HostConfig& x) { ++x.node.spec.stores[0].config.sweep_grace; }};
+            [](ro::HostConfig& x) { ++x.node.spec.stores[0].config.sweep_grace; },
+            [](ro::HostConfig& x) { ++x.node.spec.node; }, [](ro::HostConfig& x) { x.node.spec.members.push_back(9); },
+            [](ro::HostConfig& x) { ++x.node.spec.members.back(); },
+            [](ro::HostConfig& x) { ++x.node.peers[0].node; }, [](ro::HostConfig& x) { x.node.peers[1].enrollment += "x"; },
+            [](ro::HostConfig& x) { x.node.peers.pop_back(); }, [](ro::HostConfig& x) { std::swap(x.node.peers[0], x.node.peers[1]); },
+            [](ro::HostConfig& x) { x.node.spec.stores.push_back(x.node.spec.stores[0]); },
+            [](ro::HostConfig& x) { x.node.spec.stores[0].name += "x"; }};
+        for (uint32_t rl::Timing::*at : {&rl::Timing::peer_wait, &rl::Timing::startup_wait, &rl::Timing::backoff_min, &rl::Timing::backoff_max,
+                                         &rl::Timing::touch_batch, &rl::Timing::keepalive, &rl::Timing::refresh, &rl::Timing::refresh_stagger,
+                                         &rl::Timing::resume_wait, &rl::Timing::exchange_stall, &rl::Timing::busy_retry})     // sweep is above
+            edits.push_back([at](ro::HostConfig& x) { ++(x.node.spec.timing.*at); });
+        const std::vector<std::function<void(rs::Config&)>> of_store = {
+            [](rs::Config& x) { x.binding += "x"; }, [](rs::Config& x) { x.classes.pop_back(); },
+            [](rs::Config& x) { x.classes[1].name += "x"; }, [](rs::Config& x) { ++x.classes[0].bytes; },
+            [](rs::Config& x) { ++x.classes[1].max_value; }, [](rs::Config& x) { std::swap(x.classes[0], x.classes[1]); },
+            [](rs::Config& x) { x.contexts.clear(); }, [](rs::Config& x) { x.contexts[0].first += "x"; },
+            [](rs::Config& x) { ++x.contexts[0].second; }, [](rs::Config& x) { ++x.default_class; },
+            [](rs::Config& x) { ++x.max_context; }, [](rs::Config& x) { ++x.max_key; }, [](rs::Config& x) { ++x.tombstone_seconds; },
+            [](rs::Config& x) { ++x.clock_tolerance; }, [](rs::Config& x) { ++x.max_lifetime; }};
+        for (const auto& edit : of_store) edits.push_back([edit](ro::HostConfig& x) { edit(x.node.spec.stores[0].config); });
+        std::set<std::string> made = {bytes};
         for (const auto& edit : edits) {
             ro::HostConfig x = b.config;
             edit(x);
             const std::string other = ro::encode(x);
-            CHECK(other != bytes && ro::decode(other, out) && ro::encode(out) == other);
+            CHECK(made.insert(other).second && ro::decode(other, out) && same(out, x) && ro::encode(out) == other);
         }
         for (size_t i = 0; i < bytes.size(); ++i)
             for (const int bit : {0, 1, 7}) {

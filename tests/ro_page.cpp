@@ -39,8 +39,30 @@ int main() {
     CHECK(!ro::admits(&p, a, 5000) && p.beat_ms.load() == 0 && p.epoch.load() == 4 && p.slot[0].state.load() == 0 &&
           p.slot[0].attached.load() == 0 && ro::need(&p, full, false).slot == 1);
 
-    ro::lay_out(p, {full, "a"}, 5);                                         // other settings, the stores in another order
+    for (uint64_t now : {uint64_t{1}, ro::stale_ms - 1, ro::stale_ms, ro::stale_ms + 1}) {
+        p.slot[0].state.store(2);                                           // no life is no life, however young the clock is
+        CHECK(!ro::admits(&p, a, now));
+        p.beat_ms.store(1);
+        CHECK(ro::admits(&p, a, now));
+        p.beat_ms.store(0);
+    }
+
+    for (unsigned i = 0; i < ro::max_stores; ++i) {                         // all of it is the last owner's
+        p.slot[i].state.store(2);
+        p.slot[i].cause.store(3);
+        p.slot[i].attached.store(4);
+        p.slot[i].records.store(5);
+    }
     p.beat_ms.store(5000);
+    p.pid.store(6);
+    p.log_failures.store(7);
+    p.differs.store(1);
+    ro::lay_out(p, {full, "a"}, 5);                                         // other settings, the stores in another order
+    CHECK(p.beat_ms.load() == 0 && p.pid.load() == 0 && p.log_failures.load() == 0 && p.differs.load() == 0 && p.epoch.load() == 5);
+    for (unsigned i = 0; i < ro::max_stores; ++i)
+        CHECK(p.slot[i].state.load() == 0 && p.slot[i].cause.load() == 0 && p.slot[i].attached.load() == 0 && p.slot[i].records.load() == 0);
+    p.beat_ms.store(5000);
+    CHECK(!ro::admits(&p, a, 5000) && !ro::admits(&p, n, 5000));
     p.slot[0].state.store(2);                                               // only the store with the long name serves
     CHECK(!ro::admits(&p, a, 5000) && ro::admits(&p, n, 5000));             // a.slot still says 0
     ro::lay_out(p, {full}, 6);
