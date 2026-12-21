@@ -1,0 +1,199 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Store directives and the 503 gate. */
+#include "mod_stores.h"
+#include "http_core.h"
+#include "http_log.h"
+#include "http_protocol.h"
+#include "http_request.h"
+#include "apr_strings.h"
+
+APLOG_USE_MODULE(repcache);
+extern module AP_MODULE_DECLARE_DATA repcache_module;
+
+typedef struct { const char *store; int client; } required;
+typedef struct { apr_array_header_t *names; ro_need *needs; } gate_config;
+
+static ro_builder *builder;       /* this configuration pass; NULL when no store directive was read */
+static const ro_page *page;       /* this worker's read-only view */
+
+static apr_status_t forget(void *arg) {
+    if (builder == arg) builder = NULL;
+    ro_builder_free((ro_builder *)arg);
+    return APR_SUCCESS;
+}
+static ro_builder *build(cmd_parms *cmd) {
+    if (!builder) {
+        builder = ro_builder_new();
+        if (builder) apr_pool_cleanup_register(cmd->pool, builder, forget, apr_pool_cleanup_null);
+    }
+    return builder;
+}
+static const char *wrong(cmd_parms *cmd, const char *text) { return text ? apr_pstrdup(cmd->pool, text) : NULL; }
+
+const char *stores_node(cmd_parms *cmd, void *unused, int argc, char *const argv[]) {
+    const char *name = cmd->cmd->name, *error = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    const char *args[2];
+    int i, relative;
+    (void)unused;
+    if (error) return error;
+#ifndef _WIN32
+    if (!strcmp(name, "RepCacheNodeHelper")) return "RepCacheNodeHelper is for Windows only";
+    relative = !strcmp(name, "RepCacheNodeEndpoint");
+#else
+    relative = !strcmp(name, "RepCacheNodeHelper");         /* the endpoint is a pipe's name */
+#endif
+    if (!build(cmd)) return "out of memory";
+    if (argc > 2) return apr_psprintf(cmd->pool, "%s takes at most two arguments", name);
+    for (i = 0; i < argc; ++i) args[i] = argv[i];
+    if (((relative || !strcmp(name, "RepCacheNodeLog")) && argc == 1) || (!strcmp(name, "RepCacheNodePeer") && argc == 2)) {
+        const char **path = &args[argc-1];
+        *path = ap_server_root_relative(cmd->pool, *path);
+        if (!*path) return apr_psprintf(cmd->pool, "%s has an invalid path", name);
+    }
+    return wrong(cmd, ro_node_setting(builder, name, argc, args));
+}
+
+const char *stores_account(cmd_parms *cmd, void *unused, int argc, char *const argv[]) {
+    const char *error = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    int user = !strcmp(cmd->cmd->name, "RepCacheNodeUser");
+    (void)unused;
+    if (error) return error;
+    if (argc != 1) return apr_psprintf(cmd->pool, "%s takes one argument", cmd->cmd->name);
+    if (!build(cmd)) return "out of memory";
+    return hosting_accounts(cmd, builder, user ? argv[0] : NULL, user ? NULL : argv[0]);
+}
+
+/* directly, that is; sections such as <IfModule> are gone from the tree by now */
+static int inside_store(cmd_parms *cmd) {
+    return cmd->directive->parent && !strcasecmp(cmd->directive->parent->directive, "<RepCacheStore");
+}
+const char *stores_section(cmd_parms *cmd, void *config, const char *arg) {
+    const char *end = ap_strrchr_c(arg, '>'), *error = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    const char *name, *at_end;
+    (void)config;
+    if (error) return error;
+    if (inside_store(cmd)) return "<RepCacheStore> cannot be inside another one";
+    if (!end || end[1]) return "<RepCacheStore takes a name and a closing >";
+    if (!build(cmd)) return "out of memory";
+    arg = apr_pstrmemdup(cmd->pool, arg, end - arg);
+    name = ap_getword_conf(cmd->pool, &arg);
+    if (*arg) return "<RepCacheStore> takes one name";
+    if ((error = ro_store_begin(builder, name))) return wrong(cmd, error);
+    error = ap_walk_config(cmd->directive->first_child, cmd, cmd->context);
+    at_end = wrong(cmd, ro_store_end(builder));
+    return error ? error : at_end;
+}
+const char *stores_setting(cmd_parms *cmd, void *unused, int argc, char *const argv[]) {
+    (void)unused;
+    if (!inside_store(cmd))
+        return apr_psprintf(cmd->pool, "%s belongs inside <RepCacheStore>", cmd->cmd->name);
+    return wrong(cmd, ro_store_setting(builder, cmd->cmd->name, argc, (const char *const *)argv));
+}
+
+/* The gate's setting is a per-directory one, read only from a server's
+ * defaults, so create_config, merge_config and what they share stay as they
+ * are. A host has its own names and the main server's. */
+void *stores_create_gate(apr_pool_t *pool, char *dir) {
+    (void)dir;
+    return apr_pcalloc(pool, sizeof(gate_config));
+}
+void *stores_merge_gate(apr_pool_t *pool, void *parent, void *child) {
+    gate_config *a = parent, *b = child, *out;
+    if (!a->names) return b;
+    if (!b->names) return a;
+    out = apr_pcalloc(pool, sizeof *out);
+    out->names = apr_array_append(pool, a->names, b->names);
+    return out;
+}
+const char *stores_require(cmd_parms *cmd, void *config, const char *store, const char *client) {
+    gate_config *gate = config;
+    required *r;
+    const char *error = ap_check_cmd_context(cmd, NOT_IN_DIR_CONTEXT);
+    if (error) return error;
+    if (client && strcasecmp(client, "client")) return "RepCacheRequire takes a store and optionally the word client";
+    if (!gate->names) gate->names = apr_array_make(cmd->pool, 2, sizeof(required));
+    r = apr_array_push(gate->names);
+    r->store = store;
+    r->client = client != NULL;
+    return NULL;
+}
+static gate_config *gate_of(server_rec *s) { return ap_get_module_config(s->lookup_defaults, &repcache_module); }
+
+static int check(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp, server_rec *main_server) {
+    const char *error;
+    server_rec *s;
+    int i;
+    (void)pconf; (void)plog; (void)ptemp;
+    if (builder && (error = ro_finish(builder))) {
+        ap_log_error(APLOG_MARK, APLOG_STARTUP | APLOG_ERR, 0, NULL, "repcache: %s", error);
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+    for (s = main_server; s; s = s->next) {
+        gate_config *gate = gate_of(s);
+        for (i = 0; gate && gate->names && i < gate->names->nelts; ++i) {
+            const char *name = APR_ARRAY_IDX(gate->names, i, required).store;
+            if (ro_has_store(builder, name)) continue;
+            ap_log_error(APLOG_MARK, APLOG_STARTUP | APLOG_ERR, 0, NULL,
+                         "repcache: RepCacheRequire names store %s, which is not defined", name);
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+    }
+    return OK;
+}
+static int post_config(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp, server_rec *s) {
+    const char *error, *name;
+    unsigned i;
+    (void)plog; (void)ptemp;
+    if (ap_state_query(AP_SQ_MAIN_STATE) == AP_SQ_MS_CREATE_PRE_CONFIG || !hosting_parent()) return OK;
+    if (builder) {
+        if ((error = hosting_resolve(pconf, s, builder))) {
+            ap_log_error(APLOG_MARK, APLOG_STARTUP | APLOG_ERR, 0, s, "repcache: %s", error);
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+        for (i = 0; i < ro_stores(builder); ++i)
+            if ((error = ro_store_problem(builder, i, &name)))
+                ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "repcache: store %s will be failed: %s", name, error);
+    }
+    return hosting_start(pconf, s, builder);
+}
+static void child_init(apr_pool_t *pchild, server_rec *main_server) {
+    server_rec *s;
+    int i;
+    page = hosting_attach(pchild, main_server);
+    for (s = main_server; s; s = s->next) {
+        gate_config *gate = gate_of(s);
+        if (!gate || !gate->names || gate->needs) continue;
+        gate->needs = apr_pcalloc(pchild, gate->names->nelts * sizeof *gate->needs);
+        for (i = 0; i < gate->names->nelts; ++i) {
+            const required *r = &APR_ARRAY_IDX(gate->names, i, required);
+            ro_need_set(&gate->needs[i], page, r->store, r->client);
+        }
+    }
+}
+/* Before every other module's hook, so nothing of the host runs. It reads the
+ * page and nothing else: no lock, no file, no call to the owner.
+ *
+ * What an admitted request leads to goes on, whatever the stores do next. A
+ * redirect whose first request never came here is judged itself: that one was
+ * refused while it was read, and the redirect is to the host's error page. */
+static int gate(request_rec *r) {
+    static char admitted;
+    gate_config *gate = gate_of(r->server);
+    request_rec *first = r;
+    if (!gate || !gate->names) return DECLINED;
+    while (first->prev || first->main) first = first->prev ? first->prev : first->main;
+    if (first != r && ap_get_module_config(first->request_config, &repcache_module) == &admitted) return DECLINED;
+    if (gate->needs && page && ro_admits(page, gate->needs, gate->names->nelts)) {
+        ap_set_module_config(first->request_config,&repcache_module, &admitted);
+        return DECLINED;
+    }
+    ap_custom_response(r, HTTP_SERVICE_UNAVAILABLE, "store not ready\n");
+    return HTTP_SERVICE_UNAVAILABLE;
+}
+void stores_hooks(apr_pool_t *pool) {
+    ap_hook_check_config(check, NULL, NULL, APR_HOOK_MIDDLE);
+    ap_hook_post_config(post_config, NULL, NULL, APR_HOOK_LAST);
+    ap_hook_child_init(child_init, NULL, NULL, APR_HOOK_MIDDLE);
+    ap_hook_post_read_request(gate, NULL, NULL, APR_HOOK_REALLY_FIRST - 10);
+    hosting_hooks(pool);
+}

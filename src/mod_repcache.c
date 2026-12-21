@@ -10,6 +10,13 @@
 #include "runtime.h"
 #include <string.h>
 #include <time.h>
+#ifdef REPCACHE_STORES
+#include "mod_stores.h"
+#define STORES_GATE_CONFIG stores_create_gate,stores_merge_gate
+#else
+#define STORES_DIRECTIVES
+#define STORES_GATE_CONFIG NULL,NULL
+#endif
 
 APLOG_USE_MODULE(repcache);
 typedef struct {
@@ -202,6 +209,7 @@ static const command_rec directives[] = {
     AP_INIT_TAKE1("RepCacheName",configure,NULL,RSRC_CONF,"Local cache name"),
     AP_INIT_TAKE1("RepCachePeer",configure_peer,NULL,RSRC_CONF,"Enrolled peer directory"),
     AP_INIT_TAKE1("RepCacheMap",configure_map,NULL,RSRC_CONF,"Local map program for int:repcache"),
+    STORES_DIRECTIVES
     {NULL}
 };
 static void hooks(apr_pool_t *pool) {
@@ -209,7 +217,10 @@ static void hooks(apr_pool_t *pool) {
     ap_hook_post_config(register_version,NULL,NULL,APR_HOOK_MIDDLE);
     ap_hook_child_init(child_init,NULL,NULL,APR_HOOK_MIDDLE);
     ap_hook_post_read_request(observe,NULL,NULL,APR_HOOK_LAST);
+#ifdef REPCACHE_STORES
+    stores_hooks(pool);
+#endif
 }
 module AP_MODULE_DECLARE_DATA repcache_module = {
-    STANDARD20_MODULE_STUFF, NULL,NULL,create_config,merge_config,directives,hooks
+    STANDARD20_MODULE_STUFF, STORES_GATE_CONFIG,create_config,merge_config,directives,hooks
 };
