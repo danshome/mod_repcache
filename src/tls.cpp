@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "profile.hpp"
+#include "stream.hpp"
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
@@ -285,11 +286,8 @@ struct Channel::Impl {
     }
 };
 
-Channel::Channel(Socket&& sock,const Identity& ident,bool server,Purpose purpose,
-                 const Pin& expected,Deadline until,const Pin& pending)
-    :impl(std::make_unique<Impl>(std::move(sock))) {
-    auto& i=*impl;
-    auto* ctx=i.context.get();
+namespace {
+void configure(SSL_CTX* ctx,const Identity& ident) {
     require(ctx && ident.key && SSL_CTX_set_min_proto_version(ctx,TLS1_3_VERSION)==1 &&
             SSL_CTX_set_max_proto_version(ctx,TLS1_3_VERSION)==1 &&
             SSL_CTX_set_ciphersuites(ctx,"TLS_AES_256_GCM_SHA384")==1 &&
@@ -304,21 +302,10 @@ Channel::Channel(Socket&& sock,const Identity& ident,bool server,Purpose purpose
     SSL_CTX_set_session_cache_mode(ctx,SSL_SESS_CACHE_OFF);
     SSL_CTX_set_verify_depth(ctx,0);
     SSL_CTX_set_verify(ctx,SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT,verify);
-    i.session.reset(SSL_new(ctx));
-    auto* ssl=i.session.get();
-    require(ssl!=nullptr,"TLS allocation failed");
-    Owned<BIO,BIO_free> input(BIO_new(BIO_s_mem())),output(BIO_new(BIO_s_mem()));
-    require(input && output,"TLS buffers unavailable");
-    i.input=input.release();
-    i.output=output.release();
-    SSL_set_bio(ssl,i.input,i.output);
-    if (server) SSL_set_accept_state(ssl); else SSL_set_connect_state(ssl);
-    for (;;) {
-        ERR_clear_error();
-        int n=SSL_do_handshake(ssl);
-        i.step(n,until);
-        if (n==1) break;
-    }
+}
+
+Pin check_peer(SSL* ssl,const Identity& ident,bool server,Channel::Purpose purpose,
+               const Pin& expected,const Pin& pending) {
     const auto* cipher=SSL_get_current_cipher(ssl);
     const auto* group=SSL_get0_group_name(ssl);
     int own=0,remote=0;
@@ -338,10 +325,37 @@ Channel::Channel(Socket&& sock,const Identity& ident,bool server,Purpose purpose
             X509_cmp_current_time(X509_get0_notAfter(cert))>0 &&
             X509_check_purpose(cert,server?X509_PURPOSE_SSL_CLIENT:X509_PURPOSE_SSL_SERVER,0)==1,
             "invalid peer certificate");
-    fingerprint=public_id(key);
-    require(fingerprint!=Pin{} && fingerprint!=ident.pin && (purpose==Purpose::Pair ||
+    auto fingerprint=public_id(key);
+    require(fingerprint!=Pin{} && fingerprint!=ident.pin && (purpose==Channel::Purpose::Pair ||
             (expected!=Pin{} && (fingerprint==expected || fingerprint==pending))),"peer key mismatch");
+    return fingerprint;
+}
+}
+
+Channel::Channel(Socket&& sock,const Identity& ident,bool server,Purpose purpose,
+                 const Pin& expected,Deadline until,const Pin& pending)
+    :impl(std::make_unique<Impl>(std::move(sock))) {
+    auto& i=*impl;
+    auto* ctx=i.context.get();
+    configure(ctx,ident);
+    i.session.reset(SSL_new(ctx));
+    auto* ssl=i.session.get();
+    require(ssl!=nullptr,"TLS allocation failed");
+    Owned<BIO,BIO_free> input(BIO_new(BIO_s_mem())),output(BIO_new(BIO_s_mem()));
+    require(input && output,"TLS buffers unavailable");
+    i.input=input.release();
+    i.output=output.release();
+    SSL_set_bio(ssl,i.input,i.output);
+    if (server) SSL_set_accept_state(ssl); else SSL_set_connect_state(ssl);
+    for (;;) {
+        ERR_clear_error();
+        int n=SSL_do_handshake(ssl);
+        i.step(n,until);
+        if (n==1) break;
+    }
+    fingerprint=check_peer(ssl,ident,server,purpose,expected,pending);
 }
 
 #include "framing.inc"
+#include "stream.inc"
 } // namespace peer
