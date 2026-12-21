@@ -144,7 +144,7 @@ static void aborted_connections() {
     listener.socket.wait(false, soon());
     option_plan = {bad_option};
     CHECK(accept_now(listener.socket, out, nullptr) && option_plan.empty());
-    dead.wait(false, soon());
+    wait_closed(dead);
     Byte byte;
     CHECK(recv_now(dead, &byte, 1) == -1 && recv_now(live, &byte, 1) == 0);
 
@@ -300,7 +300,7 @@ static void sigpipe_option() {
     auto client = listener.dial();
     auto server = listener.socket.accept_one(soon());
     refuse_nosigpipe = false;
-    dead.wait(false, soon());
+    wait_closed(dead);
     Byte byte;
     CHECK(recv_now(dead, &byte, 1) == -1 && recv_now(server, &byte, 1) == 0);
 #endif

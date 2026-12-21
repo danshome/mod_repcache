@@ -188,7 +188,7 @@ static void listening(const Profile& a, const Profile& b) {
         return echoed == 2;
     });
     client.get();
-    sock.wait(false, soon());
+    wait_closed(sock);
     Byte byte;
     CHECK(recv_now(sock, &byte, 1) == -1);
     server.feed(nullptr, 0);

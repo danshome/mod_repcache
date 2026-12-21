@@ -6,6 +6,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #endif
+#include "poll.hpp"
 #include "profile.hpp"
 #include "rs_check.hpp"
 #include <filesystem>
@@ -75,6 +76,18 @@ inline void loopback_pair(const TempDir& dir) {
 }
 
 inline peer::Deadline soon() { return peer::Clock::now() + std::chrono::seconds(10); }
+
+// Waits until the other side has closed. Windows reports a close as failed
+// without readable, which Socket::wait takes for an error.
+inline void wait_closed(const peer::Socket& socket) {
+    peer::Waiter waiter;
+    auto slot = waiter.add(socket, true, false);
+    for (auto until = soon(); peer::Clock::now() < until;) {
+        waiter.wait(100);
+        if (waiter.readable(slot) || waiter.failed(slot)) return;
+    }
+    CHECK(!"the other side did not close");
+}
 
 inline peer::Identity open_identity(const peer::Profile& p) {
     return peer::Identity::open(p.directory, peer::hex(p.key_name));

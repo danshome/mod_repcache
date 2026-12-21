@@ -51,6 +51,8 @@ public:
     void wait(int timeout_ms); // With no sockets it only waits for the time given.
     bool readable(size_t slot) const;
     bool writable(size_t slot) const;
+    // Also set when the peer has closed, on Windows without readable. Call
+    // recv_now for a slot that is either, so the end is seen everywhere.
     bool failed(size_t slot) const;
 };
 
