@@ -6,6 +6,7 @@
 #include <exception>
 #ifdef _MSC_VER
 #include <crtdbg.h>
+#include <initializer_list>
 #endif
 
 #define CHECK(expr) do { if (!(expr)) {std::fprintf(stderr,"failed line %d\n",__LINE__); std::abort();} } while(false)
