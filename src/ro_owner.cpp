@@ -248,10 +248,11 @@ void run(const HostConfig& config, Page& page, std::unique_ptr<Endpoint> opened,
         },
         [&](const std::string& request, const std::string& caller, bool allowed) {
             if ((!allowed || request == "unknown") && !unwanted.logged(mono_ms())) return;
-            log.line("event=operator request=" + request + " caller=" + one_word(caller) + " allowed=" + std::to_string(allowed));
+            log.line("event=operator request=" + request + " caller=" + one_word(caller) + " allowed=" + std::to_string(allowed),
+                     request != "serve-alone");
         },
         [&](const std::string& request, const std::string& caller) {
-            log.line("event=operator_expired request=" + request + " caller=" + one_word(caller));
+            log.line("event=operator_expired request=" + request + " caller=" + one_word(caller), request != "serve-alone");
         },
         [&] {   // report takes the lock that serve_alone needs, so a long wait for it is over before the caller is looked at
             std::lock_guard<std::mutex> guard(node_mutex);

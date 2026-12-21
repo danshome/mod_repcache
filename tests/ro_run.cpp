@@ -283,6 +283,27 @@ int main() {
             unwritten += std::strtoull(log.c_str() + at + 15, nullptr, 10);
         CHECK(written >= 4 && written < 100 && written + unwritten == 6001);
     }
+    {   // nor can requests that are allowed, however many: what happens to the stores and the owner is still logged
+        const fs::path own = dir / "busy";      // not there yet, so what is logged stays in the queue
+        const auto c = config(own, "");
+        ro::Page page{};
+        ro::lay_out(page, {"s"}, 8);
+        std::atomic<bool> stop{false};
+        Seen quiet;
+        const ro::Life life = life_of(8, stop);
+        std::thread owner([&] { ro::run(c, page, std::make_unique<Idle>(quiet), nullptr, life); });
+        CHECK(wait_for([&] { return quiet.ready && page.slot[0].state.load() == 1; }));
+        for (int i = 0; i < 3000; ++i) CHECK(ro::answer("report", "uid:0", true, quiet.control).find("owner pid=") == 0);
+        CHECK(ro::answer("serve-alone", "uid:0", true, quiet.control) == "ok\nend\n");
+        fs::create_directory(own);
+        stop = true;
+        owner.join();
+        const std::string log = all(own);
+        CHECK(count(log, "event=state store=s state=serving cause=by_operator records=0") == 1);
+        CHECK(count(log, "event=operator request=serve-alone caller=uid:0 allowed=1") == 1);
+        CHECK(count(log, "event=owner_leave epoch=8") == 1);
+        CHECK(count(log, "request=report") + lost(log) == 3000 && lost(log) > 0);
+    }
     {   // an endpoint that opens but cannot serve is as good as none
         const fs::path own = dir / "mute";
         fs::create_directory(own);

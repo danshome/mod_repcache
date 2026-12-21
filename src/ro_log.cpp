@@ -15,7 +15,7 @@
 
 namespace ro {
 namespace {
-constexpr size_t queue_lines = 1024;
+constexpr size_t queue_lines = 1024, minor_lines = queue_lines / 2;
 constexpr const char* causes[] = {
     "none", "start", "config", "link_allowance", "merged", "quorum", "alone", "by_operator", "peer_lost", "no_majority",
     "partial_link", "relinked", "stale_copy", "unsynced", "leave",
@@ -64,12 +64,13 @@ Log::~Log() {
     wake_.notify_all();
     thread_.join();
 }
-void Log::line(const std::string& text) {
+void Log::line(const std::string& text, bool minor) {
     std::string full = utc_now("%Y-%m-%dT%H:%M:%SZ") + " pid=" + std::to_string(getpid()) + " " + text;
     {
         std::lock_guard<std::mutex> guard(mutex_);
-        if (queue_.size() >= queue_lines) { ++lost_; return; }
-        queue_.push_back({std::move(full), lost_});
+        if (queue_.size() >= queue_lines || (minor && minor_ >= minor_lines)) { ++lost_; return; }
+        queue_.push_back({std::move(full), lost_, minor});
+        minor_ += minor;
         lost_ = 0;
     }
     wake_.notify_all();
@@ -100,11 +101,17 @@ void Log::run() {
         guard.unlock();
         const bool ok = append(batch);
         guard.lock();
-        if (ok) continue;
+        if (ok) {
+            for (const auto& l : batch) minor_ -= l.minor;
+            continue;
+        }
         ++failures_;
         // The oldest lines stay: they say how it began.
         for (auto& newer : queue_) batch.push_back(std::move(newer));
-        for (; batch.size() > queue_lines; batch.pop_back()) lost_ += 1 + batch.back().lost;
+        for (; batch.size() > queue_lines; batch.pop_back()) {
+            lost_ += 1 + batch.back().lost;
+            minor_ -= batch.back().minor;
+        }
         queue_.swap(batch);
         if (done_ && ++tries >= 5) return;
         // At the end five tries within a second; before it one each second,
