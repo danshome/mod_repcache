@@ -3,8 +3,19 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 
 #define CHECK(expr) do { if (!(expr)) {std::fprintf(stderr,"failed line %d\n",__LINE__); std::abort();} } while(false)
+
+// Some platforms end a test silently when an exception escapes; name it first.
+inline const std::terminate_handler name_uncaught = std::set_terminate([] {
+    try {
+        if (auto error = std::current_exception()) std::rethrow_exception(error);
+    }
+    catch (const std::exception& error) { std::fprintf(stderr, "uncaught: %s\n", error.what()); }
+    catch (...) { std::fprintf(stderr, "uncaught exception\n"); }
+    std::abort();
+});
 
 // Seeded xorshift64* generator: the same seed gives the same sequence everywhere.
 class Generator {
