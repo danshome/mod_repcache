@@ -11,7 +11,9 @@ namespace peer {
 void set_nonblocking(const Socket&);
 
 // Throws "cannot bind outgoing interface" when the source address cannot be
-// used, and "peer connect failed" when the connection is refused at once.
+// used, and "peer connect failed" when the connection is refused at once or
+// cannot be started, for example because the system is short of ports. Also
+// throws when a socket cannot be created or configured.
 Socket connect_start(const Address& local, const Address& remote);
 
 // False while the connection is in progress. Throws "peer connect failed" once

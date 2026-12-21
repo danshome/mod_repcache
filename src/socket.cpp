@@ -209,8 +209,33 @@ void set_nonblocking(const Socket& socket) {
 #endif
 }
 
+// configure() asks for this too but ignores a refusal. Where the option exists
+// send() may have no flag for it, and a write to a closed connection would then
+// end the host process, so these functions do not use a socket without it.
+static void require_nosigpipe(const Socket& socket) {
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+    require(setsockopt(handle(socket.get()), SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) == 0,
+            "cannot configure socket");
+#else
+    (void)socket;
+#endif
+}
+
+// Whether a failed connect() left the attempt running. Linux reports EAGAIN,
+// which is also its would-block, when it is short of local ports or routing
+// entries: nothing was started, and waiting on the socket would never end.
+static bool connecting() {
+#ifdef _WIN32
+    return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    return errno == EINPROGRESS || errno == EINTR;
+#endif
+}
+
 Socket connect_start(const Address& local, const Address& remote) {
     auto result = make_socket();
+    require_nosigpipe(result);
     auto fd = handle(result.get());
     auto source = endpoint(local);
     source.sin_port = 0;
@@ -218,7 +243,7 @@ Socket connect_start(const Address& local, const Address& remote) {
             "cannot bind outgoing interface");
     auto dest = endpoint(remote);
     require(::connect(fd, reinterpret_cast<const sockaddr*>(&dest), sizeof(dest)) == 0 ||
-            retry(), "peer connect failed");
+            connecting(), "peer connect failed");
     return result;
 }
 
@@ -275,7 +300,10 @@ bool accept_now(const Socket& listener, Socket& out, std::string* remote_ip) {
         }
         // Some systems return a reset connection without its address.
         if (address.sin_family != AF_INET) continue;
-        try { configure(client.get()); }
+        try {
+            configure(client.get());
+            require_nosigpipe(client);
+        }
         catch (const Error&) { continue; }
         if (remote_ip) {
             char ip[INET_ADDRSTRLEN]{};

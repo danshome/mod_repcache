@@ -10,6 +10,7 @@ struct Stream::Impl {
     Pin expected, pending, fingerprint{};
     size_t limit;
     bool eof = false, failed = false;
+    std::exception_ptr fault; // met behind a frame that receive() handed out
     Bytes header = Bytes(8), body;
     size_t used = 0;
 
@@ -44,6 +45,7 @@ struct Stream::Impl {
 
     // The first exception leaves the TLS state unknown, so refuse all later work.
     template<class F> void run(F action) {
+        if (fault) std::rethrow_exception(std::exchange(fault, nullptr));
         require(!failed, "stream failed");
         try { action(); }
         catch (...) { failed = true; throw; }
@@ -72,7 +74,12 @@ struct Stream::Impl {
                 wait_for_input(n);
                 return;
             }
-            fingerprint = check_peer(ssl, identity, server, Channel::Purpose::Data, expected, pending);
+            auto pin = check_peer(ssl, identity, server, Channel::Purpose::Data, expected, pending);
+            // A client may ask for records as small as 512 bytes. Their overhead
+            // would take our own frames past what encrypted_frame() allows for.
+            require(SSL_SESSION_get_max_fragment_length(SSL_get0_session(ssl)) ==
+                    TLSEXT_max_fragment_length_DISABLED, "unexpected fragment length");
+            fingerprint = pin;
             identity = {};
         }
         while (!complete()) {
@@ -167,8 +174,13 @@ bool Stream::receive(Bytes& frame) {
         frame = std::move(impl->body);
         impl->body.clear();
         impl->used = 0;
-        impl->advance();
         taken = true;
+        // The frame is good whatever follows it, so a fault waits for the next call.
+        try { impl->advance(); }
+        catch (...) {
+            impl->fault = std::current_exception();
+            impl->failed = true;
+        }
     });
     return taken;
 }

@@ -14,6 +14,13 @@ namespace peer {
 // - Discard the stream on any exception. After one, can_send() is false and
 //   feed(), send() and receive() throw "stream failed"; take_out() still works,
 //   so a last TLS alert can be written.
+// - Act on each frame before the next call. receive() reads on behind the frame
+//   it hands out; when that fails it still returns the frame, can_send() turns
+//   false, and the next feed(), send() or receive() throws the error. A caller
+//   that stops receiving, or feeds more while a frame waits, can lose that
+//   frame: after an exception the stream hands out nothing more.
+// A client that negotiates a smaller TLS fragment length is refused with
+// "unexpected fragment length", because its records would need more room.
 // Encrypted output stays below 65536 bytes plus one encrypted frame of
 // max_frame bytes. A peer whose control records would push it further without
 // reading the answers makes feed() or receive() throw "too much encrypted output".

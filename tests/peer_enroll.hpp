@@ -24,20 +24,23 @@ struct TempDir {
     }
 };
 
-inline uint16_t free_port() {
-    peer::Address local("127.0.0.1:1");
-    local.port = 0;
-    auto listener = peer::Socket::listen_on(local);
+inline uint16_t port_of(const peer::Socket& socket) {
     sockaddr_in bound{};
 #ifdef _WIN32
     int length = sizeof(bound);
-    auto fd = static_cast<SOCKET>(listener.get());
+    auto fd = static_cast<SOCKET>(socket.get());
 #else
     socklen_t length = sizeof(bound);
-    auto fd = static_cast<int>(listener.get());
+    auto fd = static_cast<int>(socket.get());
 #endif
     CHECK(getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &length) == 0);
     return ntohs(bound.sin_port);
+}
+
+inline uint16_t free_port() {
+    peer::Address local("127.0.0.1:1");
+    local.port = 0;
+    return port_of(peer::Socket::listen_on(local));
 }
 
 inline void make_pair(const std::string& first_dir, const std::string& first_address,
