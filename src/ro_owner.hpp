@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+
+#include "ro_config.hpp"
+#include "ro_log.hpp"
+#include "ro_page.hpp"
+
+namespace ro {
+// What clients will attach through. There is none yet: make_channel gives
+// null. bind is called before the owner gives up its first account, the rest
+// after. The number of attached clients is kept in Page::slot[i].attached.
+struct Channel {
+    virtual ~Channel() = default;
+    virtual void bind() = 0;
+    virtual void serve(rl::Node&, Page&) = 0;    // starts its own threads and returns
+    // Every caller is answered "unavailable" and its threads are joined. Also
+    // called when serve never was, because the node did not start.
+    virtual void stop() = 0;
+};
+std::unique_ptr<Channel> make_channel(const HostConfig&);
+
+// What the operator command reaches. Its calls may take the engine's lock, so
+// they are made on the endpoint's thread and never on the owner's main one.
+struct Control {
+    std::function<std::string()> report;
+    std::function<std::string()> serve_alone;
+    std::function<void(const std::string& request, const std::string& caller, bool allowed)> used;
+};
+std::string answer(const std::string& request, const std::string& caller, bool allowed, const Control&);
+struct Endpoint {
+    virtual ~Endpoint() = default;
+    virtual void serve(Control) = 0;             // starts its own thread and returns
+    // Cuts off a caller in progress and joins the thread; the Control is not
+    // used after it. Also called when serve threw.
+    virtual void stop() = 0;
+};
+// Opens the local endpoint for the operator account only. Throws
+// std::runtime_error with a fixed text when it cannot.
+std::unique_ptr<Endpoint> open_endpoint(const HostConfig&);
+
+struct Life {
+    std::function<bool(unsigned ms)> leave;      // waits up to ms; true once the owner has to go
+    uint32_t epoch = 0;
+    std::function<std::unique_ptr<Endpoint>()> reopen;   // tried every 5 s while there is no endpoint; empty: never. May throw
+};
+// Runs the node until leave says so. Returns after the planned leave. A null
+// endpoint is one that could not be opened: the node runs without it.
+void run(const HostConfig&, Page&, std::unique_ptr<Endpoint>, Channel*, const Life&);
+}  // namespace ro
