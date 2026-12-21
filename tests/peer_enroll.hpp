@@ -15,6 +15,7 @@ struct TempDir {
     const std::string path = (std::filesystem::temp_directory_path() /
         ("rc-" + peer::hex(peer::random_id()).substr(0, 20))).lexically_normal().string();
     TempDir() { peer::prepare_directory(path, true); }
+    std::string file(const char* name) const { return (std::filesystem::path(path) / name).string(); }
     TempDir(const TempDir&) = delete;
     ~TempDir() {
         std::error_code error;
@@ -63,11 +64,11 @@ inline void make_pair(const std::string& first_dir, const std::string& first_add
     b.save(true);
 }
 
-inline void loopback_pair(const std::string& dir) {
+inline void loopback_pair(const TempDir& dir) {
     const std::string host = "127.0.0.1:";
     auto a = free_port(), b = free_port();
     while (b == a) b = free_port();
-    make_pair(dir + "/a", host + std::to_string(a), dir + "/b", host + std::to_string(b));
+    make_pair(dir.file("a"), host + std::to_string(a), dir.file("b"), host + std::to_string(b));
 }
 
 inline peer::Deadline soon() { return peer::Clock::now() + std::chrono::seconds(10); }

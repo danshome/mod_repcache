@@ -240,23 +240,52 @@ bool connect_done(const Socket& socket) {
     return false;
 }
 
-bool accept_now(const Socket& listener, Socket& out, std::string* remote_ip) {
-    sockaddr_in address{};
-    SockLen length = sizeof(address);
-    Socket client(static_cast<SocketHandle>(::accept(handle(listener.get()),
-        reinterpret_cast<sockaddr*>(&address), &length)));
-    if (client.get() == invalid_socket) {
-        require(retry(), "accept failed");
+// Whether accept() failed because of the waiting connection, not the listener.
+static bool connection_gone() {
+#ifdef _WIN32
+    int e = WSAGetLastError();
+    return e == WSAECONNRESET || e == WSAECONNABORTED;
+#else
+    // Linux also hands network errors already pending on the new connection
+    // to accept(), and its manual asks callers to treat them as "try again".
+    switch (errno) {
+    case ECONNABORTED: case ECONNRESET: case EPROTO: case ENOPROTOOPT:
+    case ENETDOWN: case ENETUNREACH: case EHOSTDOWN: case EHOSTUNREACH:
+#ifdef ENONET
+    case ENONET:
+#endif
+        return true;
+    default:
         return false;
     }
-    configure(client.get());
-    if (remote_ip) {
-        char ip[INET_ADDRSTRLEN]{};
-        require(inet_ntop(AF_INET, &address.sin_addr, ip, sizeof(ip)) != nullptr, "bad peer address");
-        *remote_ip = ip;
+#endif
+}
+
+bool accept_now(const Socket& listener, Socket& out, std::string* remote_ip) {
+    // The bound keeps callers that connect and reset from holding this thread.
+    for (int tries = 0; tries < 32; ++tries) {
+        sockaddr_in address{};
+        SockLen length = sizeof(address);
+        Socket client(static_cast<SocketHandle>(::accept(handle(listener.get()),
+            reinterpret_cast<sockaddr*>(&address), &length)));
+        if (client.get() == invalid_socket) {
+            if (retry()) return false;
+            require(connection_gone(), "accept failed");
+            continue;
+        }
+        // Some systems return a reset connection without its address.
+        if (address.sin_family != AF_INET) continue;
+        try { configure(client.get()); }
+        catch (const Error&) { continue; }
+        if (remote_ip) {
+            char ip[INET_ADDRSTRLEN]{};
+            require(inet_ntop(AF_INET, &address.sin_addr, ip, sizeof(ip)) != nullptr, "bad peer address");
+            *remote_ip = ip;
+        }
+        out = std::move(client);
+        return true;
     }
-    out = std::move(client);
-    return true;
+    return false;
 }
 
 long recv_now(const Socket& socket, Byte* into, size_t max) {
@@ -292,6 +321,10 @@ size_t Waiter::add(const Socket& socket, bool want_read, bool want_write) {
 
 void Waiter::wait(int timeout_ms) {
 #ifdef _WIN32
+    if (slots.empty()) { // WSAPoll refuses an empty set
+        ::Sleep(timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms));
+        return;
+    }
     int result = WSAPoll(slots.data(), static_cast<ULONG>(slots.size()), timeout_ms);
 #else
     int result = ::poll(slots.data(), slots.size(), timeout_ms);
@@ -325,12 +358,16 @@ Wake::Wake() {
 void Wake::signal() {
     // Unlike the stream writer there is no pending suffix to retry on
     // the next poll. An interruption must not silently lose this signal.
+    // A full queue already holds one that nobody has drained.
     const char byte = 1;
     for (;;) {
         if (::send(handle(channel.get()), &byte, 1, 0) == 1) return;
 #ifdef _WIN32
-        require(WSAGetLastError() == WSAEINTR, "wake failed");
+        int e = WSAGetLastError();
+        if (e == WSAEWOULDBLOCK || e == WSAENOBUFS) return;
+        require(e == WSAEINTR, "wake failed");
 #else
+        if (errno == EWOULDBLOCK || errno == EAGAIN || errno == ENOBUFS) return;
         require(errno == EINTR, "wake failed");
 #endif
     }
