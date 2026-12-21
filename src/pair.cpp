@@ -96,7 +96,14 @@ void enroll(bool primary,const std::string& dir,const std::string& local,const s
 }
 } // namespace peer
 
+#ifdef REPCACHE_STORES
+int admin_main(int argc,char** argv);
+#endif
+
 int main(int argc,char** argv) {
+#ifdef REPCACHE_STORES
+    if (argc>1 && std::string(argv[1])=="--store") return admin_main(argc,argv);
+#endif
     try {
         if (argc==3 && std::string(argv[1])=="--check") {
             auto profile=peer::Profile::load(argv[2]);
@@ -113,7 +120,11 @@ int main(int argc,char** argv) {
         }
         if (argc!=5 || (std::string(argv[1])!="primary" && std::string(argv[1])!="replica")) {
             std::cerr<<"Usage: repcache-pair primary|replica NEW_DIRECTORY LOCAL_IP:PORT PEER_IP:PORT\n"
-                     <<"       repcache-pair --check DIRECTORY\n";
+                     <<"       repcache-pair --check DIRECTORY\n"
+#ifdef REPCACHE_STORES
+                     <<"       repcache-pair --store ENDPOINT report|serve-alone\n"
+#endif
+                     ;
             return 2;
         }
         peer::enroll(std::string(argv[1])=="primary",argv[2],argv[3],argv[4]);

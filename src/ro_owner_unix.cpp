@@ -1,23 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
-// The forked child's side of the owner on Linux and macOS. The child is a copy
-// of the server's parent process. It runs no other program, so it gives up
-// everything it does not need itself, and it looks up no name: the parent did
-// that before the fork.
+// The forked child's side of the owner on Linux and macOS, and the operator's
+// endpoint there. The child is a copy of the server's parent process. It runs
+// no other program, so it gives up everything it does not need itself, and it
+// looks up no name: the parent did that before the fork.
 #include <dirent.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -27,9 +33,134 @@
 #include "ro_owner.hpp"
 
 namespace ro {
-std::unique_ptr<Endpoint> open_endpoint(const HostConfig&) {
-    throw std::runtime_error("there is no operator endpoint on this system yet");
+namespace {
+bool caller_uid(int fd, uid_t& uid) {
+#ifdef __linux__
+    ucred c{};
+    socklen_t size = sizeof c;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &c, &size)) return false;
+    uid = c.uid;
+    return true;
+#else
+    gid_t gid = 0;
+    return getpeereid(fd, &uid, &gid) == 0;
+#endif
 }
+
+// The operator's socket. Its file mode lets only the operator's account
+// connect, and each caller's account is asked of the system again, in case
+// somebody changes that mode.
+class UnixEndpoint : public Endpoint {
+public:
+    explicit UnixEndpoint(const HostConfig& c) : allowed_(c.operator_uid) {
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        if (c.endpoint.empty() || c.endpoint[0] != '/' || c.endpoint.size() >= sizeof a.sun_path)
+            throw std::runtime_error("endpoint path is not usable");
+        std::memcpy(a.sun_path, c.endpoint.data(), c.endpoint.size());
+        // Nobody else may be able to put something at the path between the
+        // steps below.
+        const std::string dir = c.endpoint.substr(0, std::max<size_t>(c.endpoint.rfind('/'), 1));
+        struct stat st{};
+        if (stat(dir.c_str(), &st)) throw std::runtime_error("endpoint cannot be opened");
+        if ((st.st_uid != 0 && st.st_uid != geteuid()) || (st.st_mode & 022))
+            throw std::runtime_error("endpoint directory can be changed by others");
+        if (lstat(a.sun_path, &st) == 0 && (!S_ISSOCK(st.st_mode) || unlink(a.sun_path)))
+            throw std::runtime_error("endpoint path is taken");
+        fd_ = socket(AF_UNIX, SOCK_STREAM, 0);
+        const mode_t before = umask(0177);
+        const bool bound = fd_ >= 0 && !bind(fd_, reinterpret_cast<sockaddr*>(&a), sizeof a);
+        umask(before);
+        // Not blocking, because a caller can be gone again before it is accepted.
+        if (!bound || fcntl(fd_, F_SETFL, O_NONBLOCK) || listen(fd_, 8) ||
+            (geteuid() == 0 && lchown(a.sun_path, allowed_, static_cast<gid_t>(-1)))) {
+            if (fd_ >= 0) close(fd_);
+            throw std::runtime_error("endpoint cannot be opened");
+        }
+    }
+    ~UnixEndpoint() override { stop(); }
+    void serve(Control c) override {
+        thread_ = std::thread([this, c = std::move(c)] {
+            while (!done_) {
+                pollfd p{fd_, POLLIN, 0};
+                if (::poll(&p, 1, 100) <= 0) continue;
+                const int one = accept(fd_, nullptr, nullptr);
+                if (one < 0) {             // no descriptor left, perhaps; do not spin
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    continue;
+                }
+                holds(one);
+                // A lack of memory costs this caller its answer, not the stores.
+                try { talk(one, c); } catch (...) {}
+                holds(-1);
+                close(one);
+            }
+        });
+    }
+    void stop() override {
+        done_ = true;
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            if (caller_ >= 0) shutdown(caller_, SHUT_RDWR);      // ends a wait for a slow caller now
+        }
+        if (thread_.joinable()) thread_.join();
+        if (fd_ >= 0) close(fd_);
+        fd_ = -1;
+    }
+
+private:
+    void holds(int fd) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        caller_ = fd;
+    }
+    bool ready(int fd, short what, uint64_t until) {
+        while (!done_) {
+            const uint64_t now = mono_ms();
+            if (now >= until) return false;
+            pollfd p{fd, what, 0};
+            const int n = ::poll(&p, 1, static_cast<int>(until - now));
+            if (n > 0) return !done_;
+            if (n == 0 || errno != EINTR) return false;
+        }
+        return false;
+    }
+    // One line of at most 64 bytes: two seconds to send it and four for
+    // everything, however the caller spreads them.
+    void talk(int fd, const Control& c) {
+        const uint64_t start = mono_ms();
+        uid_t uid = 0;
+        if (fcntl(fd, F_SETFL, O_NONBLOCK) || !caller_uid(fd, uid)) return;
+        char line[64];
+        size_t have = 0;
+        const char* end = nullptr;
+        while (!end && have < sizeof line && ready(fd, POLLIN, start + 2000)) {
+            const ssize_t n = recv(fd, line + have, sizeof line - have, 0);
+            if (n > 0) {
+                have += static_cast<size_t>(n);
+                end = static_cast<const char*>(std::memchr(line, '\n', have));
+            } else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+                break;
+            }
+        }
+        if (!have || done_) return;
+        // A line without its end may be part of another, so it is no request.
+        const std::string request = end ? std::string(line, static_cast<size_t>(end - line)) : std::string();
+        const std::string out = answer(request, "uid:" + std::to_string(uid), uid == allowed_, c);
+        for (size_t at = 0; at < out.size() && ready(fd, POLLOUT, start + 4000);) {
+            const ssize_t n = send(fd, out.data() + at, out.size() - at, 0);
+            if (n > 0) at += static_cast<size_t>(n);
+            else if (n == 0 || (errno != EAGAIN && errno != EINTR)) return;
+        }
+    }
+    const uid_t allowed_;
+    int fd_ = -1, caller_ = -1;
+    std::mutex mutex_;                     // of caller_
+    std::atomic<bool> done_{false};
+    std::thread thread_;
+};
+}  // namespace
+
+std::unique_ptr<Endpoint> open_endpoint(const HostConfig& c) { return std::make_unique<UnixEndpoint>(c); }
 
 namespace {
 std::atomic<bool> told{false};             // to leave, by a signal
@@ -124,12 +255,19 @@ extern "C" void ro_owner_main(const char* encoded, size_t length, ro_page* share
         if (delay_ms && leave(delay_ms)) _exit(0);
         if (!readable) fail("the settings cannot be read");
 
+        // After a change of account the endpoint's directory is out of reach.
+        const bool root = geteuid() == 0;
         std::unique_ptr<Endpoint> endpoint;
         try {
             endpoint = open_endpoint(config);
         } catch (const std::runtime_error& e) {
             say(e.what());
+        } catch (...) {
+            say("endpoint cannot be opened");
         }
+        if (!endpoint)
+            say(root ? "running without the operator command until the server is restarted"
+                     : "running without the operator command, trying again");
         std::unique_ptr<Channel> channel = make_channel(config);
         if (channel) channel->bind();
         change_account(config);
@@ -153,6 +291,7 @@ extern "C" void ro_owner_main(const char* encoded, size_t length, ro_page* share
         Life life;
         life.epoch = epoch;
         life.leave = leave;
+        if (!root) life.reopen = [&config] { return open_endpoint(config); };
         run(config, *reinterpret_cast<Page*>(shared), std::move(endpoint), channel.get(), life);
     } catch (const std::system_error&) {   // its text can hold a path
         fail("a system call failed");

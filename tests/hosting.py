@@ -5,11 +5,13 @@ import http.client
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 JOINING, SERVING, FROZEN = 1, 2, 3                     # rl::State
@@ -80,6 +82,9 @@ class Site:
         self.httpd = str(args.httpd.resolve())
         self.port, self.count, self.heard, self.proc = free_port(), 0, None, None
         self.endpoint = f"\\\\.\\pipe\\hosting-{os.getpid()}-{self.port}" if WINDOWS else str(root / "repcache-store.sock")
+        self.tool = args.dist.resolve() / "bin" / ("repcache-pair.exe" if WINDOWS else "repcache-pair")
+        if not WINDOWS:                                # another account may not reach the build's own directory
+            self.tool = shutil.copy(self.tool, root / "repcache-pair")
         root.chmod(0o755)
         (root / "www").mkdir()
         for page in ("page", "check", "err"):
@@ -229,6 +234,19 @@ DocumentRoot "{root}/www"
         for s in stores or ("s",):
             ensure(self.command(f"state {s} {SERVING} {MERGED}") == "ok", "stand-in state")
             until(lambda: self.get("gate-" + s) == 200, 3, "open gate")
+
+    def operator(self, what="report", **options):
+        return subprocess.run([str(self.tool), "--store", self.endpoint, what], capture_output=True, text=True, **options)
+
+    def report(self):
+        """The rows of each kind, by kind, with their fields."""
+        run = self.operator()
+        ensure(run.returncode == 0, f"operator command: {run.returncode} {run.stderr}")
+        rows = {}
+        for line in run.stdout.splitlines():
+            kind, *rest = line.split()
+            rows.setdefault(kind, []).append(dict(field.split("=", 1) for field in rest))
+        return rows
 
     def starts(self):
         """(pid, epoch, delay in ms) of every owner the parent started, from the error log."""
@@ -445,7 +463,7 @@ def one_owner(args, root):
         graceful(site)
         ensure(site.get("gate-s") == 200 and site.owner() == pid and len(site.starts()) == 1, "a reload touched the owner")
         ensure(site.events().count("event=owner_start") == 1, "a second owner")
-        ensure("event=endpoint_failed" in site.events(), "there is no operator endpoint yet")
+        ensure("event=endpoint_failed" not in site.events(), "no operator endpoint")
     finally:
         site.stop()
     ensure("event=owner_leave epoch=1" in site.events() and "cause=leave" in site.events(), "planned leave")
@@ -484,12 +502,15 @@ def confined(args, root):
 
 def relative_paths(args, root):
     """A relative path starts at ServerRoot, not where the server was started."""
-    site = Site(args, root, log="owner/store")
+    site = Site(args, root, log="owner/store", node="" if WINDOWS else "RepCacheNodeEndpoint operator.sock")
+    if not WINDOWS:                                    # there it is a pipe's name
+        site.endpoint = str(root / "operator.sock")
     ensure(Path.cwd().resolve() != root.resolve(), "the test runs in the server's root")
     site.start()
     try:
         site.owner()
         site.serve()
+        ensure(site.report()["store"][0]["state"] == "serving", "the operator command")
     finally:
         site.stop()
 
@@ -549,8 +570,149 @@ def without_stores(args, root):
         site.stop()
 
 
+def operator(args, root):
+    """The operator command, who may use it, and callers that try to hold the endpoint."""
+    site = Site(args, root)
+    site.start()
+    try:
+        pid = site.owner()
+        until(lambda: site.report()["store"][0]["state"] == "joining", 5, "a node")
+        row = site.report()
+        ensure(row["owner"][0]["pid"] == str(pid) and row["class"][0]["limit"] == str(1 << 20), "report")
+        ensure(any(c["event"] == "state" and c["cause"] == "start" for c in row["counter"]), "counters")
+        run = site.operator("serve-alone")
+        ensure((run.returncode, run.stdout) == (0, "ok\n"), "serve-alone")
+        until(lambda: site.get("gate-s") == 200, 2, "serving alone")
+        who = r"sid:S-1-[0-9-]+" if WINDOWS else f"uid:{os.geteuid()}"
+        until(lambda: re.search(f"event=operator request=serve-alone caller={who} allowed=1", site.events()), 2, "use is logged")
+        ensure("state=serving cause=by_operator" in site.events(), "cause")
+        ensure(site.operator("stop").returncode == 2, "unknown request")
+        if WINDOWS:
+            return
+        path = root / "repcache-store.sock"
+        ensure(path.stat().st_mode & 0o777 == 0o600, "endpoint mode")
+        with socket.socket(socket.AF_UNIX) as slow, socket.socket(socket.AF_UNIX) as junk:
+            slow.connect(str(path))                       # never writes, must not hold the endpoint for ever
+            junk.connect(str(path))
+            junk.sendall(b"x" * 200)
+            ensure(site.operator(timeout=10).returncode == 0, "endpoint blocked")
+            ensure(site.get("gate-s") == 200, "a slow caller closed the gate")
+        if os.geteuid() == 0:
+            path.chmod(0o666)                             # past the file mode, the caller's account still decides
+            site.command(f"state s {JOINING} {STALE_COPY}")
+            run = site.operator("serve-alone", user="nobody")
+            ensure(run.returncode == 4, "another account was served")
+            until(lambda: re.search(r"request=serve-alone caller=uid:\d+ allowed=0", site.events()), 2, "refused use is logged")
+            ensure(site.get("gate-s") == 503, "a refused request was carried out")
+            path.chmod(0o600)
+            ensure(site.operator("serve-alone", user="nobody").returncode == 3, "the file mode")
+        with socket.socket(socket.AF_UNIX) as slow:       # nor hold up the leave
+            slow.connect(str(path))
+            time.sleep(0.3)
+            site.stop()
+            ensure("event=owner_leave epoch=1" in site.events(), "a slow caller cost the planned leave")
+        ensure(site.operator().returncode == 3, "nobody serves the socket that is left")
+        site.start()                                      # and it is replaced
+        until(lambda: site.events().count("event=owner_start") == 2, 5, "the next owner")
+        ensure(site.report()["owner"][0]["pid"] == str(site.owner()), "the next owner's endpoint")
+        site.serve()
+        site.command("hang")
+        until(lambda: site.get("gate-s") == 503, 5, "the gate of a stuck owner")
+        begin = time.monotonic()
+        ensure(site.operator(timeout=10).returncode == 3 and time.monotonic() - begin < 7, "the command waits for a stuck owner")
+    finally:
+        site.stop()
+
+
+def no_endpoint(args, root):
+    """Stores run without the operator command when its endpoint cannot be opened."""
+    if WINDOWS:
+        print("  skipped: a pipe has no file", flush=True)
+        return
+    path = root / "repcache-store.sock"
+    site = Site(args, root)
+    path.write_text("mine")
+    site.start()
+    try:
+        site.owner()
+        until(lambda: "event=endpoint_failed" in site.events(), 2, "the owner's log says so")
+        text = site.errors()
+        ensure("store owner: endpoint path is taken" in text, "the error log says why: " + text)
+        site.serve()
+        ensure(site.operator().returncode == 3 and path.read_text() == "mine", "a file at the path")
+        path.unlink()
+        if os.geteuid() == 0:                             # the owner could not bind there any more
+            ensure("without the operator command until the server is restarted" in text, "what to do about it: " + text)
+        else:
+            until(lambda: "event=endpoint_open" in site.events(), 8, "the endpoint is opened later")
+            ensure(site.report()["store"][0]["state"] == "serving", "the endpoint that was opened later")
+    finally:
+        site.stop()
+    shared = root / "shared"
+    shared.mkdir()
+    shared.chmod(0o775)
+    site.endpoint = str(shared / "s")
+    site.write(("s",), node=f'RepCacheNodeEndpoint "{shared}/s"\nRepCacheNodePeer 2 unusable')
+    site.start()
+    try:
+        until(lambda: "endpoint directory can be changed by others" in site.errors(), 5, "a directory that others can change")
+        ensure(not (shared / "s").exists() and site.get("gate-s") == 503, "an endpoint in a shared directory")
+    finally:
+        site.stop()
+    shared.chmod(0o755)
+    site.start()                                          # the endpoint opens, but the node cannot start
+    try:
+        until(lambda: site.events().count("event=owner_start") == 3, 5, "the third owner")
+        until(lambda: (shared / "s").exists(), 5, "the endpoint")
+        ensure(site.report()["store"][0] == {"name": "s", "state": "failed", "cause": "config", "records": "0"}, "no node")
+        ensure(site.operator("serve-alone").returncode == 5, "there is no node to instruct")
+    finally:
+        site.stop()
+
+
+def command_alone(args, root):
+    """The operator command against something else that listens, which may answer anything or nothing."""
+    if WINDOWS:
+        print("  skipped: a pipe has no file", flush=True)
+        return
+    site = Site(args, root, stores=())
+    ensure(site.operator().returncode == 3, "there is no endpoint")
+    for wrong in ((), (site.endpoint,), (site.endpoint, "other"), (site.endpoint, "report", "more")):
+        run = subprocess.run([str(site.tool), "--store", *wrong], capture_output=True, text=True)
+        ensure(run.returncode == 2 and "--store ENDPOINT report|serve-alone" in run.stderr and not run.stdout, f"usage: {run}")
+    site.endpoint = str(root / ("x" * 200))
+    ensure(site.operator().returncode == 3, "a path that is too long")
+    site.endpoint = str(root / "other")
+    def drip(c):
+        for _ in range(100):
+            c.sendall(b"x\n")
+            time.sleep(0.1)
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(site.endpoint)
+        server.listen()
+        for reply, code in ((lambda c: c.sendall(b"store name=s\nend\n"), 0), (lambda c: c.sendall(b"refused\nend\n"), 4),
+                            (lambda c: c.sendall(b"unavailable\nend\n"), 5), (lambda c: c.sendall(b"unknown request\nend\n"), 4),
+                            (lambda c: c.sendall(b"store name=s\n"), 3), (lambda c: c.sendall(b"store name=bend\n"), 3),
+                            (lambda c: None, 3), (lambda c: time.sleep(6), 3), (drip, 3)):
+            def serve():
+                c, _ = server.accept()
+                with c:
+                    ensure(c.recv(100) == b"report\n", "the request")
+                    try:
+                        reply(c)
+                    except OSError:                       # the command has left
+                        pass
+            thread = threading.Thread(target=serve)
+            thread.start()
+            begin = time.monotonic()
+            run = site.operator(timeout=20)
+            took = time.monotonic() - begin
+            thread.join()
+            ensure(run.returncode == code and took < 5.8, f"expected {code} within 5 s, got {run} after {took:.1f} s")
+
+
 CASES = [config_test, without_stores, closed_gate, inherited_gate, gate, single_process, one_owner, confined, relative_paths,
-         parent_gone]
+         parent_gone, operator, no_endpoint, command_alone]
 
 
 def main():

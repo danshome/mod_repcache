@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: Apache-2.0
+// The operator's socket without a server: who may use it, what it refuses to
+// open, and callers that try to hold it. Run under the sanitizers.
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+#include "ro_owner.hpp"
+#include "rs_check.hpp"
+
+namespace {
+namespace fs = std::filesystem;
+void rest(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+// What the owner would do with the requests, noted.
+struct Owner {
+    std::atomic<int> reports{0}, alone{0};
+    std::atomic<bool> broken{false};
+    std::string text = "owner pid=1\n";
+    std::mutex mutex;
+    std::string uses;
+    ro::Control control() {
+        return {[this] {
+                    ++reports;
+                    if (broken) throw std::runtime_error("no memory");
+                    return text;
+                },
+                [this] { ++alone; return std::string("ok\n"); },
+                [this](const std::string& request, const std::string& caller, bool allowed) {
+                    std::lock_guard<std::mutex> guard(mutex);
+                    uses += request + " " + caller + " " + (allowed ? "1" : "0") + "\n";
+                }};
+    }
+    std::string used() {
+        std::lock_guard<std::mutex> guard(mutex);
+        return uses;
+    }
+};
+struct Caller {
+    explicit Caller(const std::string& path) : fd(socket(AF_UNIX, SOCK_STREAM, 0)) {
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        std::strncpy(a.sun_path, path.c_str(), sizeof a.sun_path - 1);
+        CHECK(fd >= 0 && connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+    }
+    ~Caller() { close(fd); }
+    bool say(const std::string& text) { return send(fd, text.data(), text.size(), 0) == static_cast<ssize_t>(text.size()); }
+    std::string rest_of_it() {
+        std::string out;
+        char buffer[4096];
+        for (ssize_t n; (n = recv(fd, buffer, sizeof buffer, 0)) > 0;) out.append(buffer, static_cast<size_t>(n));
+        return out;
+    }
+    int fd;
+};
+std::string ask(const std::string& path, const std::string& text) {
+    Caller c(path);
+    CHECK(c.say(text));
+    return c.rest_of_it();
+}
+std::string refusal(const ro::HostConfig& c) {
+    try { ro::open_endpoint(c); } catch (const std::runtime_error& e) { return e.what(); }
+    return "";
+}
+}  // namespace
+
+int main() {
+    signal(SIGPIPE, SIG_IGN);
+    const fs::path dir = fs::temp_directory_path() / ("ro_end_" + std::to_string(getpid()));
+    fs::create_directory(dir);
+    CHECK(chmod(dir.c_str(), 0755) == 0);
+    ro::HostConfig c;
+    c.endpoint = (dir / "s").string();
+    c.operator_uid = geteuid();
+    const std::string me = "uid:" + std::to_string(geteuid());
+
+    {   // one line, one answer
+        Owner owner;
+        auto end = ro::open_endpoint(c);
+        end->serve(owner.control());
+        struct stat st{};
+        CHECK(lstat(c.endpoint.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600 && st.st_uid == geteuid());
+        CHECK(ask(c.endpoint, "report\n") == "owner pid=1\nend\n");
+        CHECK(ask(c.endpoint, "serve-alone\n") == "ok\nend\n");
+        CHECK(ask(c.endpoint, "other\n") == "unknown request\nend\n");
+        CHECK(ask(c.endpoint, "report\nserve-alone\n") == "owner pid=1\nend\n");   // only the first line counts
+        CHECK(owner.reports == 2 && owner.alone == 1);
+        CHECK(owner.used() == "report " + me + " 1\nserve-alone " + me + " 1\nunknown " + me + " 1\nreport " + me + " 1\n");
+        CHECK(ask(c.endpoint, std::string(63, 'x') + "\n") == "unknown request\nend\n");
+        CHECK(ask(c.endpoint, std::string(200, 'x')) == "unknown request\nend\n");
+        {   // a line that was cut off is not carried out, whatever it says so far
+            Caller cut(c.endpoint);
+            CHECK(cut.say("serve-alone") && shutdown(cut.fd, SHUT_WR) == 0);
+            CHECK(cut.rest_of_it() == "unknown request\nend\n" && owner.alone == 1);
+        }
+        {   // nor is nothing at all a use
+            const std::string before = owner.used();
+            Caller silent(c.endpoint);
+            CHECK(shutdown(silent.fd, SHUT_WR) == 0 && silent.rest_of_it().empty() && owner.used() == before);
+        }
+        owner.broken = true;        // the answer cannot be made; the endpoint and the process stay
+        CHECK(ask(c.endpoint, "report\n").empty());
+        owner.broken = false;
+        CHECK(ask(c.endpoint, "report\n") == "owner pid=1\nend\n");
+        end->stop();
+        end->stop();
+        CHECK(fs::is_socket(c.endpoint));
+    }
+    {   // the socket left behind is replaced; another account is refused although it could connect
+        Owner owner;
+        ro::HostConfig other = c;
+        if (geteuid() == 0) other.operator_uid = 12345;
+        else ++other.operator_uid;
+        auto end = ro::open_endpoint(other);
+        end->serve(owner.control());
+        struct stat st{};
+        CHECK(lstat(c.endpoint.c_str(), &st) == 0 && st.st_uid == (geteuid() == 0 ? 12345 : geteuid()));
+        CHECK(ask(c.endpoint, "report\n") == "refused\nend\n" && ask(c.endpoint, "serve-alone\n") == "refused\nend\n");
+        CHECK(ask(c.endpoint, "x\n") == "refused\nend\n");
+        CHECK(owner.reports == 0 && owner.alone == 0);
+        CHECK(owner.used() == "report " + me + " 0\nserve-alone " + me + " 0\nunknown " + me + " 0\n");
+    }
+    {   // callers that write nothing, a little at a time, or never read
+        Owner owner;
+        owner.text = std::string(8 << 20, 'r') + "\n";
+        auto end = ro::open_endpoint(c);
+        end->serve(owner.control());
+        uint64_t begin = ro::mono_ms();
+        {
+            Caller silent(c.endpoint);
+            CHECK(ask(c.endpoint, "serve-alone\n") == "ok\nend\n");
+            CHECK(ro::mono_ms() - begin >= 1500 && ro::mono_ms() - begin < 3000);
+        }
+        begin = ro::mono_ms();
+        {
+            Caller drip(c.endpoint);
+            std::atomic<bool> done{false};
+            std::thread writer([&] { while (!done && drip.say("x")) rest(300); });
+            CHECK(ask(c.endpoint, "serve-alone\n") == "ok\nend\n");
+            CHECK(ro::mono_ms() - begin < 3000);
+            done = true;
+            writer.join();
+        }
+        begin = ro::mono_ms();
+        {
+            Caller deaf(c.endpoint);
+            CHECK(deaf.say("report\n"));
+            CHECK(ask(c.endpoint, "serve-alone\n") == "ok\nend\n");
+            CHECK(ro::mono_ms() - begin >= 3500 && ro::mono_ms() - begin < 5500);
+        }
+        // Nor do they hold up the end, in either direction.
+        Caller deaf(c.endpoint);
+        CHECK(deaf.say("report\n"));
+        while (owner.reports < 2) rest(5);
+        rest(50);
+        begin = ro::mono_ms();
+        end->stop();
+        CHECK(ro::mono_ms() - begin < 1000);
+        end = ro::open_endpoint(c);
+        end->serve(owner.control());
+        Caller silent(c.endpoint);
+        rest(200);
+        begin = ro::mono_ms();
+        end.reset();
+        CHECK(ro::mono_ms() - begin < 1000);
+    }
+    {   // what cannot be an endpoint, and nothing of it is touched
+        fs::remove(c.endpoint);
+        std::ofstream(c.endpoint) << "mine";
+        CHECK(refusal(c) == "endpoint path is taken" && fs::file_size(c.endpoint) == 4);
+        fs::rename(c.endpoint, dir / "file");
+        fs::create_symlink(dir / "file", c.endpoint);
+        CHECK(refusal(c) == "endpoint path is taken" && fs::is_symlink(c.endpoint) && fs::file_size(dir / "file") == 4);
+        fs::remove(c.endpoint);
+        for (mode_t open : {0775, 0757, 01777}) {
+            CHECK(chmod(dir.c_str(), open) == 0);
+            CHECK(refusal(c) == "endpoint directory can be changed by others" && !fs::exists(c.endpoint));
+        }
+        CHECK(chmod(dir.c_str(), 0755) == 0);
+        if (geteuid() == 0) {
+            CHECK(chown(dir.c_str(), 12345, static_cast<gid_t>(-1)) == 0);
+            CHECK(refusal(c) == "endpoint directory can be changed by others" && chown(dir.c_str(), 0, static_cast<gid_t>(-1)) == 0);
+        }
+        ro::HostConfig bad = c;
+        bad.endpoint = (dir / "none" / "s").string();
+        CHECK(refusal(bad) == "endpoint cannot be opened");
+        for (const std::string& path : {std::string(), std::string("s"), "/" + std::string(200, 'x')}) {
+            bad.endpoint = path;
+            CHECK(refusal(bad) == "endpoint path is not usable");
+        }
+        CHECK(refusal(c).empty());
+    }
+    fs::remove_all(dir);
+    return 0;
+}

@@ -51,6 +51,13 @@ struct Mute : ro::Endpoint {
     void stop() override { seen.stopped = true; }
     Seen& seen;
 };
+// Asks nothing by itself; the test uses the Control.
+struct Idle : ro::Endpoint {
+    explicit Idle(Seen& s) : seen(s) {}
+    void serve(ro::Control c) override { seen.control = c; seen.ready = true; }
+    void stop() override { seen.stopped = true; }
+    Seen& seen;
+};
 // Uses the node from its own thread until it is stopped, and is stopped after
 // the endpoint and before the node.
 struct Line : ro::Channel {
@@ -182,6 +189,35 @@ int main() {
         try { ro::run(config(dir, ""), page, std::make_unique<Bell>(bell), nullptr, life); }
         catch (const std::runtime_error& e) { thrown = std::string(e.what()) == "test"; }
         CHECK(thrown && bell.stopped && page.beat_ms.load() == 0);
+    }
+    {   // requests that are refused or unknown cannot push a state change out of the log, and all are counted
+        const fs::path own = dir / "flood";     // not there yet, so what is logged stays in the queue
+        const auto c = config(own, "");
+        ro::Page page{};
+        ro::lay_out(page, {"s"}, 6);
+        std::atomic<bool> stop{false};
+        Seen quiet;
+        const ro::Life life = life_of(6, stop);
+        std::thread owner([&] { ro::run(c, page, std::make_unique<Idle>(quiet), nullptr, life); });
+        CHECK(wait_for([&] { return quiet.ready && page.slot[0].state.load() == 1; }));
+        for (int i = 0; i < 3000; ++i) {
+            CHECK(ro::answer("report", "uid:9", false, quiet.control) == "refused\nend\n");
+            CHECK(ro::answer("other", "uid:0", true, quiet.control) == "unknown request\nend\n");
+        }
+        CHECK(ro::answer("serve-alone", "uid:0", true, quiet.control) == "ok\nend\n");
+        fs::create_directory(own);
+        CHECK(wait_for([&] { return count(all(own), "event=operator_unlogged count=") > 0; }));
+        CHECK(ro::answer("report", "uid:9", false, quiet.control) == "refused\nend\n");
+        stop = true;
+        owner.join();
+        const std::string log = all(own);
+        CHECK(count(log, "event=state store=s state=serving cause=by_operator records=0") == 1 && lost(log) == 0);
+        CHECK(count(log, "event=operator request=serve-alone caller=uid:0 allowed=1") == 1);
+        const size_t written = count(log, " allowed=0\n") + count(log, "request=unknown caller=uid:0 allowed=1\n");
+        uint64_t unwritten = 0;
+        for (size_t at = log.find("unlogged count="); at != std::string::npos; at = log.find("unlogged count=", at + 1))
+            unwritten += std::strtoull(log.c_str() + at + 15, nullptr, 10);
+        CHECK(written >= 4 && written < 100 && written + unwritten == 6001);
     }
     {   // an endpoint that opens but cannot serve is as good as none
         const fs::path own = dir / "mute";

@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+// repcache-pair --store ENDPOINT report|serve-alone
+// Asks the owner of this machine's stores through its local endpoint.
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+int admin_main(int argc, char** argv);
+
+namespace {
+using Clock = std::chrono::steady_clock;
+constexpr const char* last_line = "\nend\n";
+
+bool complete(const std::string& s) {
+    const size_t n = std::strlen(last_line);
+    return s.size() >= n && !s.compare(s.size() - n, n, last_line);
+}
+bool ready(int fd, short what, Clock::time_point end) {
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - Clock::now()).count();
+        if (left <= 0) return false;
+        pollfd p{fd, what, 0};
+        const int n = poll(&p, 1, static_cast<int>(left));
+        if (n > 0) return true;
+        if (n == 0 || errno != EINTR) return false;
+    }
+}
+// False when the owner did not take the request. The answer is whatever came
+// before the end of the time, so the caller asks whether it is complete.
+bool exchange(int fd, const sockaddr_un& to, const std::string& line, std::string& out) {
+    const auto end = Clock::now() + std::chrono::seconds(5);
+    if (fcntl(fd, F_SETFL, O_NONBLOCK)) return false;
+    while (connect(fd, reinterpret_cast<const sockaddr*>(&to), sizeof to)) {
+        // Too many callers wait at the moment.
+        if ((errno != EAGAIN && errno != EINTR) || Clock::now() >= end) return false;
+        poll(nullptr, 0, 50);
+    }
+    for (size_t at = 0; at < line.size();) {
+        const ssize_t n = write(fd, line.data() + at, line.size() - at);
+        if (n > 0) at += static_cast<size_t>(n);
+        else if (n == 0 || (errno != EAGAIN && errno != EINTR) || !ready(fd, POLLOUT, end)) return false;
+    }
+    char buffer[4096];
+    while (!complete(out) && ready(fd, POLLIN, end)) {
+        const ssize_t n = read(fd, buffer, sizeof buffer);
+        if (n > 0) out.append(buffer, static_cast<size_t>(n));
+        else if (n == 0 || (errno != EAGAIN && errno != EINTR)) break;
+    }
+    return true;
+}
+}  // namespace
+
+// 0 done, 2 usage, 3 not reachable or an incomplete answer, 4 refused, 5 no
+// node to instruct.
+int admin_main(int argc, char** argv) {
+    if (argc != 4 || (std::strcmp(argv[3], "report") && std::strcmp(argv[3], "serve-alone"))) {
+        std::fputs("Usage: repcache-pair --store ENDPOINT report|serve-alone\n", stderr);
+        return 2;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    sockaddr_un to{};
+    to.sun_family = AF_UNIX;
+    std::string out;
+    bool asked = false;
+    if (std::strlen(argv[2]) < sizeof to.sun_path) {
+        std::strcpy(to.sun_path, argv[2]);
+        const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        asked = fd >= 0 && exchange(fd, to, std::string(argv[3]) + "\n", out);
+        if (fd >= 0) close(fd);
+    }
+    if (!asked) {
+        std::fputs("the store owner cannot be reached with this account\n", stderr);
+        return 3;
+    }
+    if (!complete(out)) {
+        std::fputs("the answer is not complete\n", stderr);
+        return 3;
+    }
+    out.resize(out.size() - std::strlen(last_line) + 1);
+    if (std::fputs(out.c_str(), stdout) < 0 || std::fflush(stdout)) return 3;
+    if (out == "refused\n" || out == "unknown request\n") return 4;
+    return out == "unavailable\n" ? 5 : 0;
+}

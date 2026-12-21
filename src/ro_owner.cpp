@@ -7,6 +7,7 @@
 #include <random>
 #include <sstream>
 #include <system_error>
+#include <utility>
 #ifdef _WIN32
 #include <process.h>
 #define getpid _getpid
@@ -149,6 +150,38 @@ std::string describe(const rl::Report& r, const Page& page) {
             << " cause=" << cause_name(p.last_down) << " links=" << p.links << " losses=" << p.losses << '\n';
     return out.str();
 }
+// Requests that are refused or unknown may come from anybody who can connect,
+// so only a few of their lines are logged in one second. The rest is counted,
+// and the log's queue keeps its room for what happens to the stores.
+class Unwanted {
+public:
+    bool logged(uint64_t now) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (now - since_ >= 1000) {
+            since_ = now;
+            lines_ = 0;
+        }
+        if (lines_ < 4) {
+            ++lines_;
+            return true;
+        }
+        ++unlogged_;
+        return false;
+    }
+    // How many were not logged since the last answer; 0 within a second of it
+    // unless this is the end.
+    uint64_t take(uint64_t now, bool end) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (!unlogged_ || (!end && now - taken_ < 1000)) return 0;
+        taken_ = now;
+        return std::exchange(unlogged_, 0);
+    }
+
+private:
+    std::mutex mutex_;
+    uint64_t since_ = 0, taken_ = 0, unlogged_ = 0;
+    unsigned lines_ = 0;
+};
 struct AtEnd {
     std::function<void()> act;
     ~AtEnd() { act(); }
@@ -167,6 +200,10 @@ void run(const HostConfig& config, Page& page, std::unique_ptr<Endpoint> opened,
     std::unique_ptr<rl::Node> node;
     std::unique_ptr<Endpoint> endpoint;    // one that serves
     const uint64_t started = mono_ms();
+    Unwanted unwanted;
+    auto count_unwanted = [&](bool end) {
+        if (const uint64_t n = unwanted.take(mono_ms(), end)) log.line("event=operator_unlogged count=" + std::to_string(n));
+    };
     const Control control{
         [&] {
             std::lock_guard<std::mutex> guard(node_mutex);
@@ -186,12 +223,14 @@ void run(const HostConfig& config, Page& page, std::unique_ptr<Endpoint> opened,
             return std::string("ok\n");
         },
         [&](const std::string& request, const std::string& caller, bool allowed) {
+            if ((!allowed || request == "unknown") && !unwanted.logged(mono_ms())) return;
             log.line("event=operator request=" + request + " caller=" + one_word(caller) + " allowed=" + std::to_string(allowed));
         }};
     // The one way out, also for an exception. The endpoint's thread uses what
     // is declared above, so it ends first, before the node is stopped.
     const AtEnd way_out{[&] {
         if (endpoint) endpoint->stop();
+        count_unwanted(true);
         if (channel) channel->stop();
         if (node) node->stop();
         host.refresh();
@@ -225,6 +264,7 @@ void run(const HostConfig& config, Page& page, std::unique_ptr<Endpoint> opened,
     unsigned wait_ms = 1000, turn = 0;
     for (bool leaving = false; !leaving;) {
         try_endpoint();
+        count_unwanted(false);
         if (!node) {
             std::unique_ptr<rl::Node> made;
             std::string why;
@@ -254,6 +294,7 @@ void run(const HostConfig& config, Page& page, std::unique_ptr<Endpoint> opened,
                     leaving = life.leave(250);
                     page.beat_ms.store(mono_ms(), std::memory_order_release);
                     try_endpoint();
+                    count_unwanted(false);
                 }
                 wait_ms = std::min(wait_ms * 2, 30000u);
                 continue;
