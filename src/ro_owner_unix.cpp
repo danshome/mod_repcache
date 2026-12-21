@@ -47,6 +47,32 @@ bool caller_uid(int fd, uid_t& uid) {
 #endif
 }
 
+// Whether whoever sent a request still waits for its answer. One that closed
+// only its sending side counts as gone: not every system tells the two apart.
+bool waits(int fd) {
+    pollfd p{fd, POLLIN, 0};
+    if (::poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL))) return false;
+    char more[256];
+    for (int i = 0; i < 16; ++i) {         // what else was sent hides the end
+        const ssize_t n = recv(fd, more, sizeof more, MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    }
+    return false;
+}
+// Whether the socket at this path has nobody behind it. Only a refusal says
+// so: a queue that is full, a socket of another kind or one this account may
+// not use belongs to somebody. Does not wait. On systems other than Linux a
+// full queue refuses, too, and cannot be told from a socket left behind.
+bool left_behind(const sockaddr_un& a) {
+    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    const bool refused = !fcntl(fd, F_SETFL, O_NONBLOCK) &&
+                         connect(fd, reinterpret_cast<const sockaddr*>(&a), sizeof a) && errno == ECONNREFUSED;
+    close(fd);
+    return refused;
+}
+
 // The operator's socket. Its file mode lets only the operator's account
 // connect, and each caller's account is asked of the system again, in case
 // somebody changes that mode.
@@ -65,7 +91,7 @@ public:
         if (stat(dir.c_str(), &st)) throw std::runtime_error("endpoint cannot be opened");
         if ((st.st_uid != 0 && st.st_uid != geteuid()) || (st.st_mode & 022))
             throw std::runtime_error("endpoint directory can be changed by others");
-        if (lstat(a.sun_path, &st) == 0 && (!S_ISSOCK(st.st_mode) || unlink(a.sun_path)))
+        if (lstat(a.sun_path, &st) == 0 && (!S_ISSOCK(st.st_mode) || !left_behind(a) || unlink(a.sun_path)))
             throw std::runtime_error("endpoint path is taken");
         fd_ = socket(AF_UNIX, SOCK_STREAM, 0);
         const mode_t before = umask(0177);
@@ -145,7 +171,8 @@ private:
         if (!have || done_) return;
         // A line without its end may be part of another, so it is no request.
         const std::string request = end ? std::string(line, static_cast<size_t>(end - line)) : std::string();
-        const std::string out = answer(request, "uid:" + std::to_string(uid), uid == allowed_, c);
+        const std::string out = answer(request, "uid:" + std::to_string(uid), uid == allowed_, c,
+                                       [fd] { return waits(fd); });
         for (size_t at = 0; at < out.size() && ready(fd, POLLOUT, start + 4000);) {
             const ssize_t n = send(fd, out.data() + at, out.size() - at, 0);
             if (n > 0) at += static_cast<size_t>(n);

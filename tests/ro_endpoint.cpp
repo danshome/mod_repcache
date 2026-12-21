@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 #include "ro_owner.hpp"
 #include "rs_check.hpp"
@@ -40,7 +42,12 @@ struct Owner {
                 [this](const std::string& request, const std::string& caller, bool allowed) {
                     std::lock_guard<std::mutex> guard(mutex);
                     uses += request + " " + caller + " " + (allowed ? "1" : "0") + "\n";
-                }};
+                },
+                [this](const std::string& request, const std::string& caller) {
+                    std::lock_guard<std::mutex> guard(mutex);
+                    uses += "expired " + request + " " + caller + "\n";
+                },
+                {}};
     }
     std::string used() {
         std::lock_guard<std::mutex> guard(mutex);
@@ -174,6 +181,72 @@ int main() {
         begin = ro::mono_ms();
         end.reset();
         CHECK(ro::mono_ms() - begin < 1000);
+    }
+    {   // a request nobody waits for any more is not carried out
+        Owner owner;
+        auto end = ro::open_endpoint(c);
+        end->serve(owner.control());
+        const auto until = [](int ms) { return "serve-alone " + std::to_string(static_cast<int64_t>(ro::mono_ms()) + ms) + "\n"; };
+        CHECK(ask(c.endpoint, until(8000)) == "ok\nend\n" && owner.alone == 1);
+        CHECK(ask(c.endpoint, until(-1)).empty() && ask(c.endpoint, until(3600000)).empty() && owner.alone == 1);
+        const std::string noted = "serve-alone " + me + " 1\n", dropped = "expired serve-alone " + me + "\n";
+        CHECK(owner.used() == noted + noted + dropped + noted + dropped);
+        {   // the time passes, or the caller goes, while another one is waited for
+            Caller silent(c.endpoint);
+            Caller late(c.endpoint);
+            CHECK(late.say(until(200)));
+            {
+                Caller gone(c.endpoint), gone_untimed(c.endpoint), gone_after_more(c.endpoint);
+                CHECK(gone.say(until(8000)) && gone_untimed.say("serve-alone\n") && gone_after_more.say("serve-alone\n" + std::string(500, 'x')));
+            }
+            Caller half(c.endpoint);
+            CHECK(half.say(until(8000)) && shutdown(half.fd, SHUT_WR) == 0);
+            Caller there(c.endpoint);
+            CHECK(there.say("report\n") && there.rest_of_it() == "owner pid=1\nend\n");
+            CHECK(late.rest_of_it().empty() && half.rest_of_it().empty() && owner.alone == 1);
+        }
+        const std::string all = owner.used();
+        size_t drops = 0;
+        for (size_t at = all.find(dropped); at != std::string::npos; at = all.find(dropped, at + 1)) ++drops;
+        CHECK(drops == 7);
+    }
+    {   // an endpoint that somebody serves is left to them, also when they do not take callers at the moment
+        Owner owner;
+        auto end = ro::open_endpoint(c);
+        CHECK(refusal(c) == "endpoint path is taken");
+        end->serve(owner.control());
+        CHECK(refusal(c) == "endpoint path is taken" && ask(c.endpoint, "report\n") == "owner pid=1\nend\n");
+        CHECK(owner.used() == "report " + me + " 1\n");                            // the look itself is no request
+        end->stop();
+        end = ro::open_endpoint(c);
+#ifdef __linux__        // elsewhere a socket whose queue is full refuses, as a dead one does
+        {
+            std::vector<int> waiting;
+            sockaddr_un a{};
+            a.sun_family = AF_UNIX;
+            std::strncpy(a.sun_path, c.endpoint.c_str(), sizeof a.sun_path - 1);
+            int failed = 0;
+            while (!failed) {
+                waiting.push_back(socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0));
+                CHECK(waiting.back() >= 0 && waiting.size() < 1000);
+                if (connect(waiting.back(), reinterpret_cast<sockaddr*>(&a), sizeof a)) failed = errno;
+            }
+            CHECK(failed == EAGAIN && refusal(c) == "endpoint path is taken" && fs::is_socket(c.endpoint));
+            for (int fd : waiting) close(fd);
+        }
+#endif
+        end->stop();
+        CHECK(refusal(c).empty());                                                 // and nobody serves it now
+        fs::remove(c.endpoint);
+        const int other = socket(AF_UNIX, SOCK_DGRAM, 0);
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        std::strncpy(a.sun_path, c.endpoint.c_str(), sizeof a.sun_path - 1);
+        CHECK(other >= 0 && bind(other, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+        CHECK(refusal(c) == "endpoint path is taken" && fs::is_socket(c.endpoint));  // of another kind, and in use
+        close(other);
+        fs::remove(c.endpoint);
+        CHECK(refusal(c).empty());
     }
     {   // what cannot be an endpoint, and nothing of it is touched
         fs::remove(c.endpoint);

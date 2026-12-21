@@ -29,8 +29,18 @@ struct Control {
     std::function<std::string()> report;
     std::function<std::string()> serve_alone;
     std::function<void(const std::string& request, const std::string& caller, bool allowed)> used;
+    // Of an allowed request that was dropped. Empty: nobody is told.
+    std::function<void(const std::string& request, const std::string& caller)> expired = {};
+    // Waits until the node can take an instruction at once. Empty: no wait.
+    std::function<void()> settle = {};
 };
-std::string answer(const std::string& request, const std::string& caller, bool allowed, const Control&);
+// The answer to one line, "<request>" or "<request> <until>". until is the
+// mono_ms() at which the caller stops waiting, and there says whether it still
+// waits (empty: it does). Both are asked last, right before the request is
+// carried out. One whose caller gave up is not carried out, and the result is
+// empty: a caller that reports a failure may have something else done instead.
+std::string answer(const std::string& line, const std::string& caller, bool allowed, const Control&,
+                   const std::function<bool()>& there = {});
 struct Endpoint {
     virtual ~Endpoint() = default;
     virtual void serve(Control) = 0;             // starts its own thread and returns

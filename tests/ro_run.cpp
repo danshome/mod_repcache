@@ -9,6 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 #include "ro_owner.hpp"
 #include "rs_check.hpp"
@@ -158,6 +159,69 @@ int main() {
         CHECK(count(log, "event=owner_start epoch=1 stores=1 apart_workers=0 apart_operator=0") == 1);
         CHECK(count(log, "event=state store=s state=serving cause=by_operator records=0") == 1);
         CHECK(count(log, "event=owner_leave epoch=1") == 1 && count(log, "endpoint_failed") == 0);
+    }
+    {   // every request is noted before anything else is done about it
+        std::string steps;
+        ro::Control c;
+        c.report = [&] { steps += "report "; return std::string("r\n"); };
+        c.serve_alone = [&] { steps += "alone "; return std::string("ok\n"); };
+        c.used = [&](const std::string& request, const std::string&, bool allowed) { steps += request + (allowed ? "+ " : "- "); };
+        c.expired = [&](const std::string& request, const std::string&) { steps += request + "! "; };
+        c.settle = [&] { steps += "settle "; };
+        const auto asked = [&](const std::string& line, bool allowed, const std::function<bool()>& there = {}) {
+            steps.clear();
+            return ro::answer(line, "uid:0", allowed, c, there);
+        };
+        const std::string soon = std::to_string(ro::mono_ms() + 9000), past = std::to_string(ro::mono_ms());
+        CHECK(asked("report", true) == "r\nend\n" && steps == "report+ report ");
+        CHECK(asked("report " + soon, true) == "r\nend\n" && steps == "report+ report ");
+        CHECK(asked("serve-alone", true) == "ok\nend\n" && steps == "serve-alone+ settle alone ");
+        CHECK(asked("serve-alone " + soon, true, [] { return true; }) == "ok\nend\n" && steps == "serve-alone+ settle alone ");
+        for (const std::string& line : {std::string("report"), std::string("serve-alone"), "serve-alone " + soon, "serve-alone " + past})
+            CHECK(asked(line, false) == "refused\nend\n" && steps == line.substr(0, line.find(' ')) + "- ");
+        CHECK(asked("stop", false) == "refused\nend\n" && steps == "unknown- ");
+        for (const std::string& line : std::vector<std::string>{"stop", "", "serve-alone ", "serve-alone x", "serve-alone  " + soon,
+                                                                "serve-alone " + soon + " ", "serve-alone " + soon + " 1", "serve-alone -1",
+                                                                "serve-alone +1", "serve-alone " + std::string(20, '9'), "stop " + soon})
+            CHECK(asked(line, true) == "unknown request\nend\n" && steps == "unknown+ ");
+        // One whose time has passed, or that nobody waits for any more, is not
+        // carried out. The look comes last, after any wait for the node.
+        for (const std::string& late : {past, std::string("0"), std::to_string(ro::mono_ms() + 60000), std::string(19, '9')}) {
+            CHECK(asked("serve-alone " + late, true) == "" && steps == "serve-alone+ settle serve-alone! ");
+            CHECK(asked("report " + late, true) == "" && steps == "report+ report! ");
+        }
+        CHECK(asked("serve-alone " + soon, true, [] { return false; }) == "" && steps == "serve-alone+ settle serve-alone! ");
+        CHECK(asked("serve-alone", true, [&] { steps += "look "; return false; }) == "" && steps == "serve-alone+ settle look serve-alone! ");
+        c.settle = [&] { while (ro::mono_ms() < std::stoull(past) + 300) std::this_thread::sleep_for(std::chrono::milliseconds(20)); };
+        CHECK(asked("serve-alone " + std::to_string(std::stoull(past) + 200), true) == "" && steps == "serve-alone+ serve-alone! ");
+    }
+    {   // a state is in the page when the node has said it; the main loop has no part in it
+        const fs::path own = dir / "at_once";
+        fs::create_directory(own);
+        const auto c = config(own, "");
+        ro::Page page{};
+        ro::lay_out(page, {"s"}, 7);
+        std::atomic<bool> stop{false}, waits{false};
+        Seen idle;
+        ro::Life life;
+        life.epoch = 7;
+        life.leave = [&](unsigned) {
+            waits = true;
+            while (!stop) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return true;
+        };
+        std::thread owner([&] { ro::run(c, page, std::make_unique<Idle>(idle), nullptr, life); });
+        CHECK(wait_for([&] { return idle.ready && waits; }));
+        CHECK(page.slot[0].state.load() == 1);
+        CHECK(ro::answer("serve-alone", "uid:0", true, idle.control) == "ok\nend\n");
+        CHECK(page.slot[0].state.load() == 2 && page.slot[0].cause.load() == static_cast<uint8_t>(rl::Cause::by_operator));
+        CHECK(ro::answer("serve-alone 1", "uid:0", true, idle.control) == "");
+        stop = true;
+        owner.join();
+        const std::string log = all(own);
+        CHECK(count(log, "event=operator request=serve-alone caller=uid:0 allowed=1\n") == 2);
+        CHECK(count(log, "event=operator_expired request=serve-alone caller=uid:0\n") == 1);
+        CHECK(count(log, "cause=by_operator") == 1);
     }
     {   // a channel ends after the endpoint and before the node
         const fs::path own = dir / "channel";

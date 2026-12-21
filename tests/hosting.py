@@ -732,7 +732,11 @@ def command_alone(args, root):
             def serve():
                 c, _ = server.accept()
                 with c:
-                    ensure(c.recv(100) == b"report\n", "the request")
+                    line = c.recv(100)
+                    ensure(re.fullmatch(rb"report \d+\n", line), f"the request: {line}")
+                    if sys.platform == "linux":           # where this is the owner's clock, too
+                        left = int(line.split()[1]) - time.monotonic() * 1000
+                        ensure(0 < left <= 5001, f"until when the command waits: {left} ms from now")
                     try:
                         reply(c)
                     except OSError:                       # the command has left
@@ -744,6 +748,102 @@ def command_alone(args, root):
             took = time.monotonic() - begin
             thread.join()
             ensure(run.returncode == code and took < 5.8, f"expected {code} within 5 s, got {run} after {took:.1f} s")
+            ensure("serve alone" not in run.stderr, "a warning about something else: " + run.stderr)
+        def exchange(what, reply, **options):
+            """The command's run and the line it sent."""
+            heard = []
+            def serve():
+                c, _ = server.accept()
+                with c:
+                    heard.append(c.recv(100))
+                    try:
+                        reply(c)
+                    except OSError:                       # the command has left
+                        pass
+            thread = threading.Thread(target=serve)
+            thread.start()
+            run = subprocess.run([str(site.tool), "--store", site.endpoint, what], text=True, timeout=60,
+                                 **{"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, **options})
+            thread.join()
+            return run, heard[0]
+        # An instruction whose answer is lost may have been carried out, and the command says what to do about it.
+        for reply in (lambda c: None, lambda c: c.sendall(b"o"), lambda c: time.sleep(6)):
+            run, line = exchange("serve-alone", reply)
+            ensure(re.fullmatch(rb"serve-alone \d+\n", line), f"the instruction: {line}")
+            ensure(run.returncode == 3 and not run.stdout and "not known whether" in run.stderr and "report" in run.stderr and
+                   "before any other node is told to serve alone" in run.stderr, f"an outcome that is not known: {run}")
+        if os.path.exists("/dev/full"):
+            with open("/dev/full", "w") as full:
+                run, _ = exchange("serve-alone", lambda c: c.sendall(b"ok\nend\n"), stdout=full)
+            ensure(run.returncode == 3 and "not known whether" in run.stderr, f"an answer that cannot be shown: {run}")
+        # Whatever answers cannot fill the memory or steer the terminal.
+        run, _ = exchange("report", lambda c: c.sendall(b"a\x00b\x1b[31mc\x07\r\t\x7f\x9b\xc2\x9b d\nlast\nend\n"))
+        ensure(run.returncode == 0 and run.stdout == "a?b?[31mc??????? d\nlast\n", f"control characters: {run}")
+        run, _ = exchange("report", lambda c: c.sendall(b"x" * ((4 << 20) - 5) + b"\nend\n"))
+        ensure(run.returncode == 0 and len(run.stdout) == (4 << 20) - 4, f"4 MiB: {run.returncode} {run.stderr} {len(run.stdout)}")
+        sent = []
+        def flood(c):
+            while sum(sent) < 64 << 20:
+                sent.append(c.send(b"x" * 65535 + b"\n"))
+        run, _ = exchange("report", flood)
+        ensure(run.returncode == 3 and not run.stdout and "too long" in run.stderr, f"an answer without an end: {run.returncode} {run.stderr}")
+        ensure(4 << 20 <= sum(sent) < 8 << 20, f"the command read {sum(sent)} bytes")
+
+
+def late_order(args, root):
+    """An instruction that the command gave up on is not carried out afterwards."""
+    if WINDOWS:
+        print("  skipped: written for a socket", flush=True)
+        return
+    site = Site(args, root)
+    site.start()
+    callers = []
+    try:
+        until(lambda: site.report()["store"][0]["state"] == "joining", 5, "a node")
+        for _ in range(4):                                # they write nothing, and each may take 2 s
+            callers.append(socket.socket(socket.AF_UNIX))
+            callers[-1].connect(site.endpoint)
+        run = site.operator("serve-alone", timeout=60)
+        ensure(run.returncode == 3 and "not known whether" in run.stderr, f"the command was meant to give up: {run}")
+        until(lambda: "event=operator_expired request=serve-alone" in site.events() or "by_operator" in site.events(), 30, "the owner's turn")
+        now = site.report()
+        ensure(now["store"][0]["state"] == "joining" and site.get("gate-s") == 503, f"an instruction reported as failed was carried out: {now}")
+        ensure("by_operator" not in site.events(), "an instruction reported as failed was carried out")
+        for c in callers:
+            c.close()
+        ensure(site.operator("serve-alone").returncode == 0, "the next one")
+        until(lambda: site.get("gate-s") == 200, 5, "serving alone")
+    finally:
+        for c in callers:
+            c.close()
+        site.stop()
+
+
+def shared_endpoint(args, root):
+    """A second server with the same endpoint does not take it from the first."""
+    if WINDOWS:
+        print("  skipped: a pipe has no file", flush=True)
+        return
+    root.chmod(0o755)
+    (root / "a").mkdir()
+    (root / "b").mkdir()
+    first = Site(args, root / "a")
+    second = Site(args, root / "b", node=f'RepCacheNodeEndpoint "{first.endpoint}"')
+    second.endpoint = first.endpoint
+    first.start()
+    try:
+        pid, _ = first.running()
+        second.start()
+        until(lambda: "store owner: endpoint path is taken" in second.errors(), 5, "the second server says so")
+        ensure(first.running() == (pid, 1), "the first server lost its endpoint")
+        second.serve()                                    # without the operator command
+        ensure(first.report()["store"][0]["state"] == "joining", "the first server's store")
+        first.stop()
+        if os.geteuid() != 0:                             # else the second owner's account cannot open it any more
+            ensure(second.running(but=pid)[0] == second.owner(), "the endpoint once it is free")
+    finally:
+        first.stop()
+        second.stop()
 
 
 def keeps_copy(args, root):
@@ -1259,7 +1359,7 @@ def memory(args, root):
 
 CASES = [config_test, without_stores, closed_gate, inherited_gate, gate, single_process, one_owner, confined, relative_paths,
          keeps_copy, crash, endpoint_taken, early_end, no_fork, module_gone, lost_status, hang, parent_gone, graceful_stop,
-         failed, bad_enrollment, operator, no_endpoint, command_alone, own_log, separate, memory]
+         failed, bad_enrollment, operator, late_order, no_endpoint, shared_endpoint, command_alone, own_log, separate, memory]
 
 
 def main():

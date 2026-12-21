@@ -18,12 +18,36 @@
 namespace ro {
 std::unique_ptr<Channel> make_channel(const HostConfig&) { return nullptr; }
 
-std::string answer(const std::string& request, const std::string& caller, bool allowed, const Control& c) {
-    const bool known = request == "report" || request == "serve-alone";
+namespace {
+// More than any command waits. A time further ahead is of another clock, and
+// says nothing.
+constexpr uint64_t longest_wait_ms = 10000;
+bool decimal(const std::string& s, uint64_t& out) {
+    if (s.empty() || s.size() > 19 || s.find_first_not_of("0123456789") != std::string::npos) return false;
+    out = std::stoull(s);
+    return true;
+}
+bool passed(uint64_t until) {
+    const uint64_t now = mono_ms();
+    return now >= until || until - now > longest_wait_ms;
+}
+}  // namespace
+
+std::string answer(const std::string& line, const std::string& caller, bool allowed, const Control& c, const std::function<bool()>& there) {
+    const size_t gap = line.find(' ');
+    const std::string request = line.substr(0, gap);
+    const bool alone = request == "serve-alone", timed = gap != std::string::npos;
+    uint64_t until = 0;
+    const bool known = (alone || request == "report") && (!timed || decimal(line.substr(gap + 1), until));
     c.used(known ? request : "unknown", caller, allowed);
     if (!allowed) return "refused\nend\n";
     if (!known) return "unknown request\nend\n";
-    return (request == "report" ? c.report() : c.serve_alone()) + "end\n";
+    if (alone && c.settle) c.settle();
+    if ((there && !there()) || (timed && passed(until))) {
+        if (c.expired) c.expired(request, caller);
+        return {};
+    }
+    return (alone ? c.serve_alone() : c.report()) + "end\n";
 }
 
 namespace {
@@ -225,6 +249,13 @@ void run(const HostConfig& config, Page& page, std::unique_ptr<Endpoint> opened,
         [&](const std::string& request, const std::string& caller, bool allowed) {
             if ((!allowed || request == "unknown") && !unwanted.logged(mono_ms())) return;
             log.line("event=operator request=" + request + " caller=" + one_word(caller) + " allowed=" + std::to_string(allowed));
+        },
+        [&](const std::string& request, const std::string& caller) {
+            log.line("event=operator_expired request=" + request + " caller=" + one_word(caller));
+        },
+        [&] {   // report takes the lock that serve_alone needs, so a long wait for it is over before the caller is looked at
+            std::lock_guard<std::mutex> guard(node_mutex);
+            if (node) (void)node->report();
         }};
     // The one way out, also for an exception. The endpoint's thread uses what
     // is declared above, so it ends first, before the node is stopped.
