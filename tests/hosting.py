@@ -81,6 +81,7 @@ class Site:
         self.args, self.root, self.single, self.log = args, root, single, log
         self.httpd = str(args.httpd.resolve())
         self.port, self.count, self.heard, self.proc = free_port(), 0, None, None
+        self.env = {}                                  # more of it for the server
         self.endpoint = f"\\\\.\\pipe\\hosting-{os.getpid()}-{self.port}" if WINDOWS else str(root / "repcache-store.sock")
         self.tool = args.dist.resolve() / "bin" / ("repcache-pair.exe" if WINDOWS else "repcache-pair")
         if not WINDOWS:                                # another account may not reach the build's own directory
@@ -155,9 +156,9 @@ DocumentRoot "{root}/www"
         return run.returncode, run.stdout + run.stderr
 
     def launch(self):
-        env = dict(os.environ, REPCACHE_STAND_IN=str(self.control))
+        env = dict(os.environ, REPCACHE_STAND_IN=str(self.control), **self.env)
         self.heard = None                              # what starts() gave when the stand-in last answered
-        self.proc =subprocess.Popen([self.httpd, "-f", str(self.conf), "-X" if self.single else "-DFOREGROUND"],
+        self.proc = subprocess.Popen([self.httpd, "-f", str(self.conf), "-X" if self.single else "-DFOREGROUND"],
                                      env=env, start_new_session=not WINDOWS)
 
     def start(self):
@@ -247,6 +248,16 @@ DocumentRoot "{root}/www"
             kind, *rest = line.split()
             rows.setdefault(kind, []).append(dict(field.split("=", 1) for field in rest))
         return rows
+
+    def running(self, but=0):
+        """The pid and the epoch of the owner that answers the operator, once it is not the one given."""
+        def asked():
+            try:
+                row, = self.report()["owner"]
+            except RuntimeError:                       # nobody there, or it has just gone
+                return None
+            return int(row["pid"]) != but and (int(row["pid"]), int(row["epoch"]))
+        return until(asked, 10, "an owner that answers")
 
     def starts(self):
         """(pid, epoch, delay in ms) of every owner the parent started, from the error log."""
@@ -711,8 +722,348 @@ def command_alone(args, root):
             ensure(run.returncode == code and took < 5.8, f"expected {code} within 5 s, got {run} after {took:.1f} s")
 
 
+def keeps_copy(args, root):
+    """Workers and graceful reloads come and go; the owner and its records stay until a restart."""
+    if WINDOWS:
+        print("  skipped: written for Unix signals", flush=True)
+        return
+    site = Site(args, root)
+    site.start()
+    try:
+        site.serve()
+        ensure(site.command("fill s 200 64") == "200", "fill")
+        first, epoch = site.running()
+        ensure(epoch == 1, "the first epoch")
+        for _ in range(40):                            # over workers that end after 5 each
+            ensure(site.get("gate-s") == 200, "request during recycling")
+        for n in range(2):
+            (root / "error.log").rename(root / f"error.log.{n}")
+            graceful(site)
+            ensure(site.get("gate-s") == 200, "a graceful reload closed the gate")
+            ensure("store" not in site.errors(), "a reload with the same settings has nothing to say: " + site.errors())
+        now = site.report()
+        ensure(now["owner"][0]["pid"] == str(first) and now["store"][0]["records"] == "200", "the copy was not kept")
+        # New settings do not reach an owner that runs, and it says so.
+        site.write(("s", "t"))
+        graceful(site)
+        now = site.report()
+        ensure(now["owner"][0]["pid"] == str(first) and now["owner"][0]["config_differs"] == "1", "the difference is not reported")
+        ensure(site.get("gate-s") == 200 and site.get("gate-t") == 503, "gates after a change")
+        ensure("the store settings changed" in site.errors(), "the difference is not logged")
+        ensure("the accounts changed" not in site.errors(), "no account changed")
+        site.write(("s",))
+        graceful(site)
+        ensure(site.report()["owner"][0]["config_differs"] == "0", "a difference that is gone is still reported")
+        ensure(site.errors().count("the store settings changed") == 1, "the old settings were called changed")
+        # Not even settings without any store.
+        site.write(())
+        graceful(site)
+        now = site.report()
+        ensure(now["owner"][0]["pid"] == str(first) and now["owner"][0]["config_differs"] == "1", "an owner nobody asks for any more")
+        ensure(now["store"][0]["records"] == "200" and site.get("plain") == 200, "the copy after its settings were removed")
+        # A restart takes them.
+        site.write(("s", "t"))
+        site.proc.send_signal(signal.SIGHUP)
+        until(lambda: not alive(first), 5, "the old owner leaves")
+        second, epoch = site.running(but=first)
+        now = site.report()
+        ensure(epoch == 2 and [s["name"] for s in now["store"]] == ["s", "t"], f"the new settings: {now}")
+        ensure([s["records"] for s in now["store"]] == ["0", "0"] and now["owner"][0]["config_differs"] == "0", "a restart starts empty")
+        until(lambda: answers(site, "gate-s") == 503, 5, "the gate after a restart")
+        ensure("event=owner_leave epoch=1" in site.events() and "cause=leave" in site.events(), "planned leave")
+        ensure(site.starts()[-1] == (second, 2, 0), f"a planned leave was taken for an early death: {site.starts()}")
+        ensure("ended with status" not in site.errors(), "a planned leave was taken for a crash")
+    finally:
+        site.stop()
+    ensure(not alive(second), "owner left behind")
+
+
+def answers(site, host):
+    """The status, or None while the server takes no connection."""
+    try:
+        return site.get(host)
+    except OSError:
+        return None
+
+
+def crash(args, root):
+    """An owner that dies is replaced, each time a little later, and nobody else notices."""
+    if WINDOWS:
+        print("  skipped: written for Unix signals", flush=True)
+        return
+    # The settings take a moment to read, for the last part.
+    site = Site(args, root, extra="".join(f'SetEnvIf User-Agent "^a[^b]*(c|d)+{n}$" unused\n' for n in range(40000)))
+    site.start()
+    try:
+        site.serve()
+        first, _ = site.running()
+        os.kill(first, KILL)
+        until(lambda: site.get("gate-s") == 503, 2.5, "the gate closes after a crash")
+        ensure(site.get("plain") == 200, "a crash of the owner reached another host")
+        begin = time.monotonic()
+        pid, epoch = site.running(but=first)
+        ensure(time.monotonic() - begin < 6 and epoch == 2 and site.get("gate-s") == 503, "a new owner does not serve yet")
+        ensure(f"store owner {first} ended" in site.errors(), "the death is not in the error log")
+        site.serve()
+        for n in range(3):                             # each early death doubles the wait: 2, 4, 8 s
+            os.kill(pid, KILL)
+            until(lambda: f"epoch {n + 3}, delay {2000 << n} ms" in site.errors(), 4, "the next owner")
+            if n < 2:
+                pid, _ = site.running(but=pid)
+        # In its wait an owner answers no report. The next one waits longer, not less.
+        os.kill(site.starts()[-1][0], KILL)
+        until(lambda: site.starts()[-1][2] == 16000, 4, "a death during the wait counts, too")
+        ensure([s[1:] for s in site.starts()] == [(1, 0), (2, 1000), (3, 2000), (4, 4000), (5, 8000), (6, 16000)],
+               f"starts: {site.starts()}")
+        # A restart begins the count again, and does not wait for the wait.
+        waiting = site.starts()[-1][0]
+        site.proc.send_signal(signal.SIGHUP)
+        until(lambda: site.starts()[-1][1:] == (7, 0), 10, "an owner after a restart")
+        ensure(not alive(waiting), "the owner that waited")
+        site.serve()
+        # The death of one while the settings are read again is noticed, too.
+        pid = site.starts()[-1][0]
+        reloads = site.errors().count("resuming normal operations")
+        read = len(site.errors())
+        site.proc.send_signal(signal.SIGUSR1)          # each MPM has its own words for what follows
+        until(lambda: re.search("doing (graceful )?restart", site.errors()[read:], re.I), 5, "the reload")
+        os.kill(pid, KILL)
+        until(lambda: site.starts()[-1][1:] == (8, 1000), 15, "an owner after a death during a reload")
+        until(lambda: site.errors().count("resuming normal operations") > reloads, 15, "the end of the reload")
+        ensure(site.errors().count(f"store owner {pid} ended") == 1, "that death is reported once")
+        site.running(but=pid)
+        site.serve()
+        ensure(len(site.starts()) == 8, "one owner for each death")
+    finally:
+        site.stop()
+
+
+def endpoint_taken(args, root):
+    """Something else at the operator endpoint costs the operator command, not the stores."""
+    if WINDOWS:
+        print("  skipped: written for a file at a socket's path", flush=True)
+        return
+    path = root / "repcache-store.sock"
+    site = Site(args, root)
+    path.write_text("not a socket")
+    site.start()
+    try:
+        site.serve()
+        time.sleep(10)
+        ensure(site.get("gate-s") == 200 and len(site.starts()) == 1, f"the owner was started again: {site.starts()}")
+        ensure(site.events().count("event=endpoint_failed") == 1, "endpoint_failed")
+        ensure("endpoint path is taken" in site.errors(), "not in the error log")
+        ensure(path.read_text() == "not a socket", "somebody's file was removed")
+        path.unlink()
+        if os.geteuid() != 0:                          # else the owner's account cannot open it any more
+            until(lambda: site.operator().returncode == 0, 8, "the endpoint once the name is free")
+    finally:
+        site.stop()
+
+
+def fault(site):
+    """Preloads tests/hosting_fault.c; gives the files that switch fork and /dev/null off, or None where it cannot."""
+    if sys.platform != "linux" or not shutil.which("cc"):
+        print("  skipped: needs Linux and a C compiler", flush=True)
+        return None
+    library = site.root / "fault.so"
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", library, Path(__file__).with_name("hosting_fault.c"), "-ldl"], check=True)
+    site.env = {"LD_PRELOAD": str(library), "REPCACHE_FAULT": str(site.root / "fault")}
+    return site.root / "fault.fork", site.root / "fault.open"
+
+
+def early_end(args, root):
+    """An owner that ends before it runs a node is not started again without a pause."""
+    site = Site(args, root)
+    switches = fault(site)
+    if not switches:
+        return
+    no_open = switches[1]
+    no_open.touch()
+    site.start()
+    try:
+        until(lambda: len(site.starts()) >= 5, 14, "five starts")
+        ensure([s[2] for s in site.starts()] == [0, 1000, 2000, 4000, 8000], f"delays: {site.starts()}")
+        ensure("no null device" in site.errors(), "the reason in the error log")
+        ensure(site.get("gate-s") == 503 and site.get("plain") == 200, "the gate without an owner")
+        no_open.unlink()
+        until(lambda: site.operator().returncode == 0, 12, "a start that works")
+        site.serve()
+    finally:
+        site.stop()
+
+
+def no_fork(args, root):
+    """A fork that fails is tried again by the parent, without a reload, for as long as somebody wants an owner."""
+    site = Site(args, root)
+    switches = fault(site)
+    if not switches:
+        return
+    no_fork = switches[0]
+    def lose():
+        """The owner dies and no other can be started."""
+        no_fork.touch()
+        os.kill(site.starts()[-1][0], KILL)
+        until(lambda: site.get("gate-s") == 503, 2.5, "the gate closes after a crash")
+    no_fork.touch()                                    # the first start fails, too
+    site.start()
+    try:
+        ensure(site.get("gate-s") == 503 and not site.starts(), "no owner expected")
+        ensure(site.errors().count("cannot be started") == 1, "the first failure is said")
+        no_fork.unlink()
+        until(site.starts, 15, "the first owner")
+        site.running()                                 # what the control file holds before that is not carried out
+        site.serve()
+        lose()
+        time.sleep(12)
+        ensure(site.errors().count("cannot be started") == 2 and len(site.starts()) == 1, "said once for each time it goes wrong")
+        no_fork.unlink()
+        until(lambda: len(site.starts()) == 2, 15, "a new owner")
+        site.running()
+        site.serve()
+        # While there is none, a graceful reload takes new settings at once.
+        lose()
+        until(lambda: site.errors().count("cannot be started") == 3, 5, "the third failure")
+        site.write(("s", "t"))
+        graceful(site)
+        no_fork.unlink()
+        until(lambda: len(site.starts()) == 3, 15, "an owner with the new settings")
+        site.running()
+        now = site.report()
+        ensure([s["name"] for s in now["store"]] == ["s", "t"] and now["owner"][0]["config_differs"] == "0", f"new settings: {now}")
+        site.serve("s", "t")
+        # And when they have no store, nobody wants an owner.
+        lose()
+        until(lambda: site.errors().count("cannot be started") == 4, 5, "the fourth failure")
+        site.write(())
+        graceful(site)
+        no_fork.unlink()
+        time.sleep(12)
+        ensure(len(site.starts()) == 3 and site.get("plain") == 200, "an owner that nobody asked for")
+    finally:
+        site.stop()
+
+
+def hang(args, root):
+    """An owner that shows no life closes the gate and is ended."""
+    if WINDOWS:
+        print("  skipped: written for Unix signals", flush=True)
+        return
+    site = Site(args, root)
+    site.start()
+    try:
+        site.serve()
+        first, _ = site.running()
+        site.command("hang")
+        until(lambda: site.get("gate-s") == 503, 4, "the gate closes when the owner hangs")
+        ensure(site.get("plain") == 200, "a hung owner reached another host")
+        begin = time.monotonic()
+        for _ in range(50):
+            ensure(site.get("gate-s") == 503, "gate")
+        ensure(time.monotonic() - begin < 3, "the gate waited for the owner")
+        until(lambda: not alive(first), 50, "a hung owner is ended")
+        ensure("shows no life" in site.errors(), "not logged")
+        second, epoch = site.running(but=first)
+        ensure(epoch == 2, "the epoch after a hang")
+        # A restart does not wait for one, either.
+        site.serve()
+        site.command("hang")
+        time.sleep(1.2)                                # until the owner's main thread waits, too
+        site.proc.send_signal(signal.SIGHUP)
+        third, epoch = site.running(but=second)
+        ensure(epoch == 3 and not alive(second), "a restart with a hung owner")
+        until(lambda: answers(site, "plain") == 200, 5, "the server after a restart")
+        site.command("hang")
+        time.sleep(1.2)
+        ensure(site.operator(timeout=10).returncode == 3, "the operator command must give up on a hung owner")
+    finally:
+        begin = time.monotonic()
+        site.stop()
+    ensure(time.monotonic() - begin < 15 and not alive(third), "a hung owner held or outlived the stop")
+
+
+def graceful_stop(args, root):
+    if WINDOWS:
+        print("  skipped: there is no such signal", flush=True)
+        return
+    site = Site(args, root)
+    site.start()
+    try:
+        site.serve()
+        pid, _ = site.running()
+        site.proc.send_signal(signal.SIGWINCH)
+        site.proc.wait(timeout=20)
+    finally:
+        site.stop()
+    ensure(not alive(pid) and "event=owner_leave" in site.events(), "the owner outlived a graceful stop")
+    ensure("ended with status" not in site.errors(), "a planned leave was taken for a crash")
+
+
+def failed(args, root):
+    """A store that cannot be made exists as failed; the others are not touched."""
+    site = Site(args, root)
+    site.write(("s",), extra="<RepCacheStore bad>\nRepCacheStoreBinding b\n</RepCacheStore>\n"
+               f"<VirtualHost 127.0.0.1:{site.port}>\nServerName gate-bad\nRepCacheRequire bad\n</VirtualHost>")
+    site.start()
+    try:
+        ensure("store bad will be failed: a store needs at least one class" in site.errors(), "no reason in the error log")
+        site.serve()
+        ensure(site.get("gate-bad") == 503, "a failed store must gate its host")
+        rows = {s["name"]: s for s in site.report()["store"]}
+        ensure((rows["bad"]["state"], rows["bad"]["cause"], rows["s"]["state"]) == ("failed", "config", "serving"), f"states: {rows}")
+    finally:
+        site.stop()
+
+
+def bad_enrollment(args, root):
+    """An enrollment that cannot be used fails the stores and is tried again by the same owner."""
+    site = Site(args, root, node="RepCacheNodePeer 2 unusable")
+    site.start()
+    try:
+        until(lambda: "event=start_failed reason=unsafe_enrollment_path" in site.events(), 5, "start_failed")
+        pid, epoch = site.running()
+        ensure(site.get("gate-s") == 503 and site.report()["store"][0]["state"] == "failed", "must be failed, not absent")
+        time.sleep(4)
+        ensure(site.events().count("event=start_failed") == 1, "a repeated line")
+        ensure(site.running() == (pid, epoch) == (pid, 1), "the owner was lost")
+        ensure(site.operator("serve-alone").returncode == 5, "serve-alone without a node")
+    finally:
+        site.stop()
+
+
+def own_log(args, root):
+    """The owner's log comes back after it was removed, names no record, and the parent says when it cannot be written."""
+    site = Site(args, root)
+    site.start()
+    try:
+        site.serve()
+        ensure(site.command("fill s 8 32") == "8", "fill")     # names context-<n> and key-<n>
+        log, = site.own.glob("store_*.log")
+        log.unlink()
+        site.command(f"state s {FROZEN} {PEER_LOST}")
+        until(lambda: "state=frozen" in site.events(), 3, "the log after it was removed")
+        for line in site.events().splitlines():
+            ensure(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ pid=\d+ event=[a-z_]+( [a-z_]+=[A-Za-z0-9_.:-]+)*", line), "line format: " + line)
+        ensure("event=state store=s state=frozen cause=peer_lost records=8" in site.events(), "the record count")
+        ensure("context-" not in site.events() and "key-" not in site.events(), "a record's name in the log")
+        if WINDOWS:
+            return
+        log, = site.own.glob("store_*.log")
+        log.unlink()
+        site.own.chmod(0o555)
+        ensure(site.operator("serve-alone").returncode == 0, "a line for the log")
+        until(lambda: "the store owner cannot write its log" in site.errors(), 15, "the parent says so")
+        ensure(site.get("gate-s") == 200, "a log that cannot be written closed the gate")
+        site.own.chmod(0o755)
+        until(lambda: "request=serve-alone" in site.events(), 5, "the line is written later")
+    finally:
+        site.own.chmod(0o755)
+        site.stop()
+
+
 CASES = [config_test, without_stores, closed_gate, inherited_gate, gate, single_process, one_owner, confined, relative_paths,
-         parent_gone, operator, no_endpoint, command_alone]
+         keeps_copy, crash, endpoint_taken, early_end, no_fork, hang, parent_gone, graceful_stop, failed, bad_enrollment,
+         operator, no_endpoint, command_alone, own_log]
 
 
 def main():

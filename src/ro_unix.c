@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* The Apache parent's side of the store owner on Linux and macOS: it resolves
- * the accounts and defaults, makes the shared page and starts the owner. */
+ * the accounts and defaults, makes the shared page and starts, watches and
+ * stops the owner. */
 #include "mod_stores.h"
+#include "ap_mpm.h"
 #include "http_log.h"
+#include "mpm_common.h"
 #include "unixd.h"
 #include "apr_general.h"
 #include "apr_strings.h"
@@ -23,6 +26,9 @@ APLOG_USE_MODULE(repcache);
 #define ENDPOINT_MAX 100           /* a socket address holds little more on some systems */
 #define RETAINED "repcache_owner"
 #define LAYOUT 0x52434f02u         /* raise it when this struct or ro::Page changes */
+#define HUNG_MS 30000
+#define AGAIN_MS 10000             /* two looks at a heartbeat must be this far apart */
+#define STEADY_MS 60000            /* an owner that ran this long did not fail at its start */
 typedef struct {
     unsigned layout;               /* these three keep their place in every version, so */
     int live;                      /* that a later module can end an owner whose other */
@@ -33,12 +39,17 @@ typedef struct {
     char *encoded;                 /* what the owner runs with; NULL when no owner is wanted */
     size_t length;
     pid_t parent;
-    uint32_t leave_ms, epoch, early, log_failures;
-    uint64_t started, delay, seen, seen_at;
-    int noted, told;
+    uint32_t leave_ms, epoch;
+    uint32_t early;                /* owners that died in a row, none of them after a long run */
+    uint32_t log_failures;         /* the last number seen, of this owner */
+    uint64_t started, delay;       /* of the last owner */
+    uint64_t seen, seen_at;        /* its last new heartbeat and when that was seen */
+    int noted, told;               /* proc is known to the pool; the failure to start one was logged */
 } retained;
 
 static retained *R;                /* looked up again after each load of the module */
+static apr_pool_t *conf;           /* these two are the configuration's */
+static server_rec *server;
 
 /* Two views of one new piece of memory that has no name any more. */
 static apr_status_t open_page(void) {
@@ -78,11 +89,18 @@ static apr_status_t open_page(void) {
     return APR_SUCCESS;
 }
 
-static void start_owner(server_rec *s) {
-    const uint32_t delay = 0;
+static void maintain(int reason, void *data, apr_wait_t status);
+/* For one configuration, and again in the next. Never in the process pool,
+ * which outlives this module's code. */
+static void watch(void) { apr_proc_other_child_register(R->proc, maintain, R->proc, NULL, conf); }
+
+static void start_owner(void) {
+    uint32_t delay = 0;
     sigset_t all, before;
     apr_status_t status;
     pid_t pid;
+    if (R->started && ro_mono_ms() >= R->started + R->delay + STEADY_MS) R->early = 0;
+    if (R->early) delay = R->early > 5 ? 30000 : 1000u << (R->early - 1);
     ro_page_no_owner(R->page, ++R->epoch);
     /* A signal for the child that comes before it has its own handlers waits. */
     sigfillset(&all);
@@ -91,21 +109,42 @@ static void start_owner(server_rec *s) {
     if (!pid) ro_owner_main(R->encoded, R->length, R->page, R->epoch, delay, (long)R->parent);
     status = errno;
     sigprocmask(SIG_SETMASK, &before, NULL);
-    if (pid < 0) {
-        ap_log_error(APLOG_MARK, APLOG_CRIT, status, s, "repcache: the store owner cannot be started; hosts that need "
-                     "a store answer 503 until the next reload");
+    if (pid < 0) {                 /* the monitor hook tries again */
+        if (!R->told)
+            ap_log_error(APLOG_MARK, APLOG_CRIT, status, server, "repcache: the store owner cannot be started; hosts that need "
+                         "a store answer 503 while the server goes on trying");
+        R->told = 1;
         return;
     }
+    R->told = 0;
     R->started = ro_mono_ms();
     R->delay = delay;
+    R->seen = R->seen_at = 0;
+    R->log_failures = 0;
     R->proc->pid = R->pid = pid;
     R->live = 1;
     if (!R->noted) {               /* APR's own code, so it outlives this module's; TERM, 3 s, KILL */
-        apr_pool_note_subprocess(s->process->pool, R->proc, APR_KILL_AFTER_TIMEOUT);
+        apr_pool_note_subprocess(server->process->pool, R->proc, APR_KILL_AFTER_TIMEOUT);
         R->noted = 1;
     }
-    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s, "repcache: store owner %" APR_PID_T_FMT
+    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, server, "repcache: store owner %" APR_PID_T_FMT
                  " started, epoch %u, delay %u ms", pid, R->epoch, delay);
+    watch();
+}
+static int stopping(void) {
+    int state = AP_MPMQ_RUNNING;
+    ap_mpm_query(AP_MPMQ_MPM_STATE, &state);
+    return state == AP_MPMQ_STOPPING;
+}
+static void maintain(int reason, void *data, apr_wait_t status) {
+    if (reason != APR_OC_REASON_DEATH && reason != APR_OC_REASON_LOST) return;
+    R->live = 0;
+    ro_page_no_owner(R->page, R->epoch);
+    apr_proc_other_child_unregister(data);      /* comes back here with UNREGISTER */
+    ++R->early;
+    ap_log_error(APLOG_MARK, APLOG_ERR, 0, server, "repcache: store owner %" APR_PID_T_FMT
+                 " ended with status %d; its records are gone from this node", R->pid, (int)status);
+    if (!stopping()) start_owner();
 }
 /* A child that was waited for already is left alone: its number may be
  * another process's by now. */
@@ -128,13 +167,15 @@ static void end_process(pid_t pid, uint32_t ms) {
 
 int hosting_parent(void) { return 1; }
 int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
+    const int graceful = ap_unixd_mpm_get_retained_data()->was_graceful;
     const char *encoded;
     size_t length = 0;
     apr_status_t status;
-    (void)pconf;
+    conf = pconf;
+    server = s;
     R = ap_retained_data_get(RETAINED);
     if (R && R->layout != LAYOUT) {
-        if (ap_unixd_mpm_get_retained_data()->was_graceful) {
+        if (graceful) {
             ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "repcache: the store owner was started by another version of the "
                          "module; hosts that need a store answer 503 until the server is restarted, not gracefully");
             R = NULL;
@@ -144,23 +185,39 @@ int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
         R->live = 0;
         R = NULL;
     }
-    if (R ? R->live : !b) return OK;
+    if (!R && !b) return OK;
     if (!R) {
         R = ap_retained_data_create(RETAINED, sizeof *R);
         R->layout = LAYOUT;
         R->proc = apr_pcalloc(s->process->pool, sizeof *R->proc);
     }
-    free(R->encoded);
+    R->parent = getpid();
+    if (!graceful) {
+        if (R->live) end_process(R->pid, R->leave_ms + 1000u);
+        R->live = 0;
+        R->early = 0;
+    }
+    encoded = b ? ro_encoded(b, &length) : NULL;
+    if (R->live) {                 /* it may have died meanwhile, which the watch reports then */
+        const int differs = !encoded || length != R->length || memcmp(encoded, R->encoded, length);
+        ro_page_differs(R->page, differs);
+        if (differs)
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "repcache: the store settings changed; the owner keeps the old ones "
+                         "and its records until the server is restarted, not gracefully%s",
+                         b && ro_accounts_differ(b, R->encoded, R->length)
+                         ? "; the accounts changed too, and until then the old operator account keeps its access" : "");
+        watch();
+        return OK;
+    }
+    free(R->encoded);              /* also when no store is left: no owner may be started then */
     R->encoded = NULL;
     if (R->page) ro_page_no_owner(R->page, R->epoch);
     if (!b) return OK;
-    R->parent = getpid();
     if (!R->page && (status = open_page())) {
         ap_log_error(APLOG_MARK, APLOG_CRIT, status, s, "repcache: no memory to share the stores' states; hosts that need a "
                      "store answer 503 until the next reload");
         return OK;                 /* the other hosts work */
     }
-    encoded = ro_encoded(b, &length);
     if (!encoded || !ro_page_lay_out(R->page, encoded, length, R->epoch + 1) || !(R->encoded = malloc(length))) {
         ap_log_error(APLOG_MARK, APLOG_CRIT, APR_ENOMEM, s, "repcache: no memory for the store settings; hosts that need a "
                      "store answer 503 until the next reload");
@@ -169,8 +226,39 @@ int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
     memcpy(R->encoded, encoded, length);
     R->length = length;
     R->leave_ms = ro_leave_ms(b);
-    start_owner(s);
+    start_owner();
     return OK;
+}
+
+/* About every 10 seconds, in the parent. */
+static int monitor(apr_pool_t *p, server_rec *s) {
+    uint64_t now, seen;
+    uint32_t failures;
+    (void)p;
+    if (!R || !R->encoded || stopping()) return DECLINED;
+    if (!R->live) {                /* the last start failed */
+        start_owner();
+        return DECLINED;
+    }
+    now = ro_mono_ms();
+    seen = ro_page_beat(R->page);
+    if (!seen) seen = R->started + R->delay;
+    /* An owner that shows no life holds nothing anybody can read, so ending it
+     * loses nothing more. The same heartbeat has to be seen twice, because
+     * after the machine was paused the first look can come before the owner
+     * had a turn. */
+    if (seen != R->seen) {
+        R->seen = seen;
+        R->seen_at = now;
+    } else if (now > seen + HUNG_MS && now >= R->seen_at + AGAIN_MS) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "repcache: store owner %" APR_PID_T_FMT " shows no life, ending it", R->pid);
+        kill(R->pid, SIGKILL);     /* maintain does the rest */
+    }
+    failures = ro_page_log_failures(R->page);
+    if (failures > R->log_failures)
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "repcache: the store owner cannot write its log");
+    R->log_failures = failures;
+    return DECLINED;
 }
 const ro_page *hosting_attach(apr_pool_t *pchild, server_rec *s) {
     (void)pchild; (void)s;
@@ -181,7 +269,10 @@ const ro_page *hosting_attach(apr_pool_t *pchild, server_rec *s) {
     }
     return R->view;
 }
-void hosting_hooks(apr_pool_t *pool) { (void)pool; }
+void hosting_hooks(apr_pool_t *pool) {
+    (void)pool;
+    ap_hook_monitor(monitor, NULL, NULL, APR_HOOK_MIDDLE);
+}
 
 const char *hosting_accounts(cmd_parms *cmd, ro_builder *b, const char *user, const char *operator_name) {
     (void)b; (void)user; (void)operator_name;
