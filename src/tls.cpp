@@ -8,6 +8,8 @@
 #include <openssl/x509v3.h>
 #include <algorithm>
 #include <cstdio>
+#include <exception>
+#include <utility>
 #if OPENSSL_VERSION_NUMBER < 0x30500000L
 # error "Peer TLS requires OpenSSL 3.5 or newer"
 #endif

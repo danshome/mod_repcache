@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Errors the system reports only on some platforms or under load. The socket
-// source is compiled into this test with three calls replaced, so every
+// source is compiled into this test with some calls replaced, so every
 // platform runs the same cases; with nothing planned they are the real calls.
 #include "peer_enroll.hpp"
 #include "poll.hpp"
@@ -17,7 +17,7 @@ using Count = int;
 static void set_error(int e) { WSASetLastError(e); }
 constexpr int aborted = WSAECONNRESET, shortage = WSAEMFILE, bad_option = WSAEINVAL,
               interrupted = WSAEINTR, would_block = WSAEWOULDBLOCK, no_buffers = WSAENOBUFS,
-              unreachable = WSAENETUNREACH;
+              unreachable = WSAENETUNREACH, in_progress = WSAEWOULDBLOCK, not_started = WSAEINPROGRESS;
 #else
 # include <arpa/inet.h>
 # include <fcntl.h>
@@ -30,12 +30,20 @@ using Count = ssize_t;
 static void set_error(int e) { errno = e; }
 constexpr int aborted = ECONNABORTED, shortage = EMFILE, bad_option = EINVAL,
               interrupted = EINTR, would_block = EWOULDBLOCK, no_buffers = ENOBUFS,
-              unreachable = ENETUNREACH;
+              unreachable = ENETUNREACH, in_progress = EINPROGRESS, not_started = EAGAIN;
+// Systems without this option get a pretend one that the replacement answers.
+# ifndef SO_NOSIGPIPE
+#  define SO_NOSIGPIPE 0x7ffe
+constexpr bool pretend_option = true;
+# else
+constexpr bool pretend_option = false;
+# endif
 #endif
 
 // Errors for the next calls, in order; 0 lets that call through.
-static std::deque<int> accept_plan, option_plan, send_plan;
+static std::deque<int> accept_plan, option_plan, send_plan, connect_plan, poll_plan;
 static int accept_calls = 0;
+static bool refuse_nosigpipe = false;
 static int planned(std::deque<int>& plan) {
     if (plan.empty()) return 0;
     int e = plan.front();
@@ -51,6 +59,15 @@ static Handle test_accept(Handle fd, sockaddr* address, Length* length) {
 }
 template<class T>
 static int test_setsockopt(Handle fd, int level, int name, const T* value, Length length) {
+#ifdef SO_NOSIGPIPE
+    if (level == SOL_SOCKET && name == SO_NOSIGPIPE) {
+        if (refuse_nosigpipe) {
+            set_error(bad_option);
+            return -1;
+        }
+        if (pretend_option) return 0;
+    }
+#endif
     int e = planned(option_plan);
     if (!e) return ::setsockopt(fd, level, name, value, length);
     set_error(e);
@@ -63,13 +80,36 @@ static Count test_send(Handle fd, const char* bytes, Size n, int flags) {
     set_error(e);
     return -1;
 }
+static int test_connect(Handle fd, const sockaddr* address, Length length) {
+    int e = planned(connect_plan);
+    if (!e) return ::connect(fd, address, length);
+    set_error(e);
+    return -1;
+}
+template<class Slot, class Size>
+static int test_poll(Slot* slots, Size count, int timeout) {
+    int e = planned(poll_plan);
+#ifdef _WIN32
+    if (!e) return ::WSAPoll(slots, count, timeout);
+#else
+    if (!e) return ::poll(slots, count, timeout);
+#endif
+    set_error(e);
+    return -1;
+}
 #define accept test_accept
 #define setsockopt test_setsockopt
 #define send test_send
+#define connect test_connect
+#define poll test_poll
+#define WSAPoll test_poll
 #include "socket.cpp"
 #undef accept
 #undef setsockopt
 #undef send
+#undef connect
+#undef poll
+#undef WSAPoll
 
 using namespace peer;
 
@@ -104,7 +144,7 @@ static void aborted_connections() {
     listener.socket.wait(false, soon());
     option_plan = {bad_option};
     CHECK(accept_now(listener.socket, out, nullptr) && option_plan.empty());
-    dead.wait(false, soon());
+    wait_closed(dead);
     Byte byte;
     CHECK(recv_now(dead, &byte, 1) == -1 && recv_now(live, &byte, 1) == 0);
 
@@ -205,6 +245,98 @@ static void empty_wait() {
     CHECK(Clock::now() - start >= Millis(30));
 }
 
+static void starting_connections() {
+    Listener listener;
+    const Address any("127.0.0.1:1"), dest(listener.address);
+
+    // An address from a range reserved for documentation, so not on this machine.
+    CHECK(throws_with("cannot bind outgoing interface",
+                      [&] { connect_start(Address("192.0.2.1:1"), dest); }));
+
+    // Not started is a failure: such a socket never becomes ready.
+    for (int e : {not_started, unreachable}) {
+        connect_plan = {e};
+        CHECK(throws_with("peer connect failed", [&] { connect_start(any, dest); }));
+        CHECK(connect_plan.empty());
+    }
+    connect_plan = {in_progress};
+    auto pending = connect_start(any, dest);
+    CHECK(connect_plan.empty() && !connect_done(pending));
+#ifndef _WIN32
+    connect_plan = {interrupted}; // goes on in the background
+    CHECK(!connect_done(connect_start(any, dest)) && connect_plan.empty());
+#endif
+
+#ifdef __linux__
+    // A real one: with room for one waiting connection the second gets no
+    // answer until the first is accepted.
+    CHECK(::listen(static_cast<Handle>(listener.socket.get()), 0) == 0);
+    auto first = listener.dial();
+    listener.socket.wait(false, soon());
+    auto second = connect_start(any, dest);
+    Waiter waiter;
+    auto slot = waiter.add(second, false, true);
+    waiter.wait(50);
+    CHECK(!waiter.writable(slot) && !waiter.failed(slot) && !connect_done(second));
+    Socket out;
+    CHECK(accept_now(listener.socket, out, nullptr));
+    waiter.wait(10000);
+    CHECK(waiter.writable(slot) && connect_done(second));
+#endif
+}
+
+// Without SO_NOSIGPIPE a write to a closed connection could end the process.
+static void sigpipe_option() {
+#ifdef SO_NOSIGPIPE
+    Listener listener;
+    const Address any("127.0.0.1:1"), dest(listener.address);
+    auto dead = listener.dial();
+    listener.socket.wait(false, soon());
+    refuse_nosigpipe = true;
+    Socket out;
+    CHECK(!accept_now(listener.socket, out, nullptr) && out.get() == invalid_socket);
+    CHECK(throws_with("cannot configure socket", [&] { connect_start(any, dest); }));
+    // The blocking calls go on without it, as they always did.
+    auto client = listener.dial();
+    auto server = listener.socket.accept_one(soon());
+    refuse_nosigpipe = false;
+    wait_closed(dead);
+    Byte byte;
+    CHECK(recv_now(dead, &byte, 1) == -1 && recv_now(server, &byte, 1) == 0);
+#endif
+}
+
+// A peer that does not read: send_now reports a full buffer as no progress.
+static void full_buffer() {
+    Listener listener;
+    auto client = listener.dial();
+    listener.socket.wait(false, soon());
+    Socket server;
+    CHECK(accept_now(listener.socket, server, nullptr));
+    const Bytes block(65536, 1);
+    long n = 1;
+    for (auto until = soon(); n > 0 && Clock::now() < until;) n = send_now(server, block.data(), block.size());
+    CHECK(n == 0);
+    Bytes into(65536);
+    CHECK(recv_now(client, into.data(), into.size()) > 0); // the connection is still good
+}
+
+static void interrupted_wait() {
+    Wake wake;
+    Waiter waiter;
+    auto slot = waiter.add(wake.socket(), true, false);
+    wake.signal();
+    waiter.wait(10000);
+    CHECK(waiter.readable(slot));
+    poll_plan = {interrupted};
+    waiter.wait(10000);
+    CHECK(poll_plan.empty() && !waiter.readable(slot)); // nothing left from the wait before
+    poll_plan = {bad_option};
+    CHECK(throws_with("poll failed", [&] { waiter.wait(10000); }));
+    waiter.wait(10000);
+    CHECK(waiter.readable(slot));
+}
+
 int main() {
     aborted_connections();
     listener_failures();
@@ -212,4 +344,8 @@ int main() {
     broken_connection();
     wakes();
     empty_wait();
+    starting_connections();
+    sigpipe_option();
+    full_buffer();
+    interrupted_wait();
 }

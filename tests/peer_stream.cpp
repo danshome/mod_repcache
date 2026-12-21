@@ -188,18 +188,32 @@ static void listening(const Profile& a, const Profile& b) {
         return echoed == 2;
     });
     client.get();
-    sock.wait(false, soon());
+    wait_closed(sock);
     Byte byte;
     CHECK(recv_now(sock, &byte, 1) == -1);
     server.feed(nullptr, 0);
     CHECK(server.closed() && !server.receive(got));
 }
 
-// Nobody listens on the port, so the attempt must be reported as failed.
+// Nobody listens on the port, so the attempt must be reported as failed. A
+// socket holds the port meanwhile: were it free, the system could choose it as
+// the source port too, and the socket would then connect to itself.
 static void refused_connect() {
     const std::string host = "127.0.0.1:";
+    const Address any(host + "1"); // starts networking on Windows
+    const Socket held(static_cast<SocketHandle>(::socket(AF_INET, SOCK_STREAM, 0)));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#ifdef _WIN32
+    auto fd = static_cast<SOCKET>(held.get());
+#else
+    auto fd = static_cast<int>(held.get());
+#endif
+    CHECK(held.get() != invalid_socket &&
+          ::bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
     CHECK(throws_with("peer connect failed", [&] {
-        auto sock = connect_start(Address(host + "1"), Address(host + std::to_string(free_port())));
+        auto sock = connect_start(any, Address(host + std::to_string(port_of(held))));
         Waiter waiter;
         auto slot = waiter.add(sock, false, true);
         waiter.wait(10000);

@@ -17,10 +17,10 @@ struct Raw {
     Session session;
     BIO *input = nullptr, *output = nullptr; // owned by session
 
-    explicit Raw(const Identity& id) {
+    explicit Raw(const Identity& id, uint8_t fragment = TLSEXT_max_fragment_length_DISABLED) {
         configure(context.get(), id);
         session.reset(SSL_new(context.get()));
-        CHECK(session);
+        CHECK(session && SSL_set_tlsext_max_fragment_length(session.get(), fragment) == 1);
         input = BIO_new(BIO_s_mem());
         output = BIO_new(BIO_s_mem());
         CHECK(input && output);
@@ -167,6 +167,113 @@ static void headers(const Identity& a, const Identity& b) {
     CHECK(server.receive(got) && got == Bytes({7, 8, 9}));
 }
 
+// Bytes one frame takes once encrypted: the header's record, then the body's.
+static size_t encrypted(size_t n) { return 8 + 22 + n + 22 * ((n + 16383) / 16384); }
+
+// The largest frame sent at the last moment can_send() allows stays under the
+// ceiling, and the stream then still serves its peer.
+static void edge(const Identity& a, const Identity& b, size_t max_frame) {
+    for (size_t target : {65535, 65536}) {
+        Stream server(a, true, b.pin, {}, max_frame);
+        Raw client(b);
+        client.connect(server);
+        Byte rest[16384];
+        while (server.take_out(rest, sizeof(rest))) {}
+        const Bytes frame(max_frame, 5);
+        while (target - server.pending_out() > encrypted(1000) + encrypted(500))
+            server.send(frame.data(), 1000);
+        // Two frames that fill the rest exactly.
+        server.send(frame.data(), 500);
+        server.send(frame.data(), target - server.pending_out() - encrypted(0) - 22);
+        CHECK(server.pending_out() == target);
+        CHECK(server.can_send() == (target < 65536));
+        if (!server.can_send()) {
+            CHECK(throws_with("stream not ready", [&] { server.send(frame.data(), 1); }));
+            continue;
+        }
+        server.send(frame.data(), frame.size());
+        CHECK(server.pending_out() == target + encrypted(max_frame));
+        CHECK(server.pending_out() < 65536 + encrypted(max_frame) && !server.can_send());
+        client.write(frame_header(0x52435002, 1));
+        client.write({6});
+        client.give(server);
+        Bytes got;
+        CHECK(server.receive(got) && got == Bytes{6} && !server.receive(got));
+    }
+}
+
+// Small fragments would add a record's overhead to every few hundred bytes of
+// our own output and take it past the ceiling.
+static void fragments(const Identity& a, const Identity& b) {
+    Stream server(a, true, b.pin, {}, limit);
+    Raw client(b, TLSEXT_max_fragment_length_512);
+    CHECK(throws_with("unexpected fragment length", [&] { client.connect(server); }));
+    CHECK(!server.established() && !server.can_send());
+
+    // An unknown peer is reported as such whatever it negotiated.
+    Stream strict(a, true, random_nonce(), {}, limit);
+    Raw stranger(b, TLSEXT_max_fragment_length_512);
+    CHECK(throws_with("peer key mismatch", [&] { stranger.connect(strict); }));
+}
+
+static void not_ready(const Identity& a, const Identity& b) {
+    const Byte byte = 1;
+    Stream fresh(a, true, b.pin, {}, limit);
+    CHECK(!fresh.can_send());
+    CHECK(throws_with("stream not ready", [&] { fresh.send(&byte, 1); }));
+
+    Stream ended(a, true, b.pin, {}, limit);
+    Raw client(b);
+    client.connect(ended);
+    CHECK(ended.can_send());
+    ended.feed(nullptr, 0);
+    CHECK(!ended.can_send());
+    CHECK(throws_with("stream not ready", [&] { ended.send(&byte, 1); }));
+}
+
+static void broken_records(const Identity& a, const Identity& b) {
+    const Bytes garbage(200, 0x5a);
+    Stream listening(a, true, b.pin, {}, limit), dialing(b, false, a.pin, {}, limit);
+    CHECK(throws_with("TLS failure", [&] { listening.feed(garbage.data(), garbage.size()); }));
+    CHECK(throws_with("TLS failure", [&] { dialing.feed(garbage.data(), garbage.size()); }));
+
+    Stream server(a, true, b.pin, {}, limit);
+    Raw client(b);
+    client.connect(server);
+    client.write(frame_header(0x52435002, 1));
+    auto bytes = client.take();
+    bytes.back() ^= 1;
+    CHECK(throws_with("TLS failure", [&] { server.feed(bytes.data(), bytes.size()); }));
+    CHECK(!server.can_send());
+    // The alert that tells the peer why can still be written.
+    CHECK(server.pending_out() && server.take_out(bytes.data(), bytes.size()));
+}
+
+// A frame that is already whole, perhaps a farewell with its reason, is handed
+// out before the fault behind it is reported.
+static void frame_before_fault(const Identity& a, const Identity& b) {
+    for (bool tamper : {false, true}) for (bool by_feed : {false, true}) {
+        Stream server(a, true, b.pin, {}, limit);
+        Raw client(b);
+        client.connect(server);
+        client.write(frame_header(0x52435002, 2));
+        client.write({3, 4});
+        client.write(frame_header(0x52435001, 1));
+        auto bytes = client.take();
+        if (tamper) bytes.back() ^= 1;
+        server.feed(bytes.data(), bytes.size());
+        Bytes got;
+        CHECK(server.receive(got) && got == Bytes({3, 4}));
+        CHECK(!server.can_send());
+        Byte byte = 0;
+        auto next = [&] {
+            if (by_feed) server.feed(&byte, 1); else server.receive(got);
+        };
+        CHECK(throws_with(tamper ? "TLS failure" : "unknown protocol", next));
+        CHECK(throws_with("stream failed", next));
+    }
+}
+
 int main() {
     TempDir dir;
     loopback_pair(dir);
@@ -177,4 +284,10 @@ int main() {
     honest_updates(a, b);
     close_notify(a, b);
     headers(a, b);
+    edge(a, b, limit);
+    edge(a, b, 40000);
+    fragments(a, b);
+    not_ready(a, b);
+    broken_records(a, b);
+    frame_before_fault(a, b);
 }
