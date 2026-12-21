@@ -51,6 +51,14 @@ static retained *R;                /* looked up again after each load of the mod
 static apr_pool_t *conf;           /* these two are the configuration's */
 static server_rec *server;
 
+typedef struct {
+    uid_t uid;
+    gid_t gid;
+    const char *name;
+} account;
+static const account *named_owner, *named_operator;    /* by this configuration's directives, or NULL */
+static int shared_owner, shared_operator;              /* whether the request workers have that account, too */
+
 /* Two views of one new piece of memory that has no name any more. */
 static apr_status_t open_page(void) {
     unsigned char random[8];
@@ -180,6 +188,18 @@ static void end_process(pid_t pid, uint32_t ms) {
     }
 }
 
+/* Once for new settings, not at each reload of the same. */
+static void warn_shared(server_rec *s) {
+    if (shared_owner)
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, s, "repcache: the store owner and the request workers use one account, so a "
+                     "worker that is taken over can disturb the owner; RepCacheNodeUser separates them in a server that is "
+                     "started as root");
+    if (shared_operator)
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, s, "repcache: the operator command and the request workers use one account, so "
+                     "a worker that is taken over can use the command; RepCacheNodeOperator separates them in a server that is "
+                     "started as root");
+}
+
 int hosting_parent(void) { return 1; }
 int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
     const int graceful = ap_unixd_mpm_get_retained_data()->was_graceful;
@@ -217,11 +237,13 @@ int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
     if (R->live) {                 /* it may have died just now, which the watch reports then */
         const int differs = !encoded || length != R->length || memcmp(encoded, R->encoded, length);
         ro_page_differs(R->page, differs);
-        if (differs)
+        if (differs) {
             ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "repcache: the store settings changed; the owner keeps the old ones "
                          "and its records until the server is restarted, not gracefully%s",
                          b && ro_accounts_differ(b, R->encoded, R->length)
                          ? "; the accounts changed too, and until then the old operator account keeps its access" : "");
+            if (b) warn_shared(s);
+        }
         watch();
         return OK;
     }
@@ -242,6 +264,7 @@ int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
     memcpy(R->encoded, encoded, length);
     R->length = length;
     R->leave_ms = ro_leave_ms(b);
+    warn_shared(s);
     start_owner();
     return OK;
 }
@@ -289,14 +312,51 @@ const ro_page *hosting_attach(apr_pool_t *pchild, server_rec *s) {
     }
     return R->view;
 }
+/* Before the directives are read: one that was removed must not linger. */
+static int forget_accounts(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp) {
+    (void)pconf; (void)plog; (void)ptemp;
+    named_owner = named_operator = NULL;
+    return OK;
+}
 void hosting_hooks(apr_pool_t *pool) {
     (void)pool;
+    ap_hook_pre_config(forget_accounts, NULL, NULL, APR_HOOK_MIDDLE);
     ap_hook_monitor(monitor, NULL, NULL, APR_HOOK_MIDDLE);
 }
 
+/* A name, or # and the decimal user id of an existing account. */
+static const account *find_account(apr_pool_t *p, const char *name) {
+    const struct passwd *pw;
+    account *found;
+    if (*name == '#') {
+        unsigned long long id = 0;
+        const char *c = name + 1;
+        if (!*c) return NULL;
+        for (; *c; ++c) {
+            if (*c < '0' || *c > '9') return NULL;
+            id = id * 10 + (unsigned)(*c - '0');
+            if (id >= UINT32_MAX) return NULL;     /* that one means no account */
+        }
+        pw = getpwuid((uid_t)id);
+    } else {
+        pw = getpwnam(name);
+    }
+    if (!pw || pw->pw_uid == (uid_t)-1) return NULL;
+    found = apr_palloc(p, sizeof *found);
+    found->uid = pw->pw_uid;
+    found->gid = pw->pw_gid;
+    found->name = apr_pstrdup(p, pw->pw_name);
+    return found;
+}
 const char *hosting_accounts(cmd_parms *cmd, ro_builder *b, const char *user, const char *operator_name) {
-    (void)b; (void)user; (void)operator_name;
-    return apr_psprintf(cmd->pool, "%s is not supported yet", cmd->cmd->name);
+    const char *name = user ? user : operator_name;
+    const account **named = user ? &named_owner : &named_operator, *found;
+    (void)b;
+    if (*named) return apr_psprintf(cmd->pool, "%s is given twice", cmd->cmd->name);
+    if (!(found = find_account(cmd->pool, name))) return apr_psprintf(cmd->pool, "%s: no account %s", cmd->cmd->name, name);
+    if (user && !found->uid && !geteuid()) return "RepCacheNodeUser must not be root";
+    *named = found;
+    return NULL;
 }
 
 /* The account an owner of this configuration runs under. */
@@ -351,14 +411,24 @@ static const char *resolve_identity(apr_pool_t *p, identity *who) {
     who->uid = geteuid();
     who->gid = getegid();
     who->user = "";
-    if (!who->uid) {
+    if (who->uid) {
+        if (named_owner && named_owner->uid != who->uid)
+            return "RepCacheNodeUser names another account, which needs a server that is started as root";
+    } else if (named_owner) {      /* with its own groups; Group is for the workers */
+        who->uid = named_owner->uid;
+        who->gid = named_owner->gid;
+        who->user = named_owner->name;
+        if (!who->uid) return "RepCacheNodeUser must not be root";
+        if (!who->gid) return "the store owner must not have group id 0, which is the group of the RepCacheNodeUser account";
+        if (who->gid == (gid_t)-1) return "the store owner needs a group, and the RepCacheNodeUser account has none";
+    } else {
         const struct passwd *pw;
         who->uid = ap_unixd_config.user_id;
         who->gid = ap_unixd_config.group_id;
-        if (!who->uid) return "the store owner must not be root, so User has to name another account";
-        if (who->uid == (uid_t)-1) return "the store owner needs an account, so User has to be set";
+        if (!who->uid) return "RepCacheNodeUser must not be root, and neither must User when it is not given";
+        if (who->uid == (uid_t)-1) return "the store owner needs an account, so RepCacheNodeUser or User has to be set";
         if (!who->gid) return "the store owner must not have group id 0, so Group has to name another group";
-        if (who->gid == (gid_t)-1) return "the store owner needs a group, so Group has to be set";
+        if (who->gid == (gid_t)-1) return "the store owner needs a group, so RepCacheNodeUser or Group has to be set";
         if (ap_unixd_config.user_name && *ap_unixd_config.user_name != '#') who->user = ap_unixd_config.user_name;
         else if ((pw = getpwuid(who->uid))) who->user = apr_pstrdup(p, pw->pw_name);
     }
@@ -375,17 +445,22 @@ static const char *resolve_endpoint(apr_pool_t *p, const ro_builder *b, const ch
     return NULL;
 }
 const char *hosting_check(apr_pool_t *p, const ro_builder *b) {
-    const char *endpoint, *error = resolve_endpoint(p, b, &endpoint);
+    const char *endpoint, *error;
     identity who;
+    if (!ro_any(b)) return "RepCacheNodeUser and RepCacheNodeOperator need RepCacheNode";    /* nothing else was read */
+    error = resolve_endpoint(p, b, &endpoint);
     return error ? error : resolve_identity(p, &who);
 }
 const char *hosting_resolve(apr_pool_t *p, server_rec *s, ro_builder *b) {
-    const uid_t self = geteuid();
+    const uid_t self = geteuid(), worker = self ? self : ap_unixd_config.user_id;
+    const uid_t operator_uid = named_operator ? named_operator->uid : self;
     const char *endpoint, *error;
     identity who;
     (void)s;
     if ((error = resolve_endpoint(p, b, &endpoint)) || (error = resolve_identity(p, &who))) return error;
-    ro_accounts(b, who.user, who.uid, who.gid, self, 0, self != who.uid, endpoint);
+    shared_owner = who.uid == worker;
+    shared_operator = operator_uid == worker;
+    ro_accounts(b, who.user, who.uid, who.gid, operator_uid, !shared_owner, !shared_operator && operator_uid != who.uid, endpoint);
     if (!self) ro_groups(b, who.groups, who.count);
     return NULL;
 }

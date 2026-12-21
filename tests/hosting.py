@@ -214,7 +214,7 @@ DocumentRoot "{root}/www"
         got = reply.read_text().split(" ", 1) if reply.exists() else []
         return got[1].strip() if len(got) == 2 and got[0] == str(self.count) and got[1].endswith("\n") else None
 
-    def command(self, text):
+    def command(self, text, seconds=5):
         """Has the stand-in carry out one line once and gives its answer."""
         # What the file holds when a stand-in first looks is not carried out.
         # So before the first command to each owner, lines that do nothing are
@@ -229,7 +229,7 @@ DocumentRoot "{root}/www"
                     self.heard = starts
                 time.sleep(0.01)
         self.send(text)
-        return None if text in ("crash", "hang") else until(self.answered, 5, "stand-in " + text)
+        return None if text in ("crash", "hang") else until(self.answered, seconds, "stand-in " + text)
 
     def serve(self, *stores):
         for s in stores or ("s",):
@@ -296,6 +296,13 @@ def owner_accounts(site):
         code, out = site.test()
         ensure(code == 0, "an account that is not the owner's was refused: " + out)
         site.user = kept
+        # Only root could give the owner another one.
+        for setting, text in ((f'RepCacheNodeUser "#{os.geteuid()}"', None), ("RepCacheNodeUser root", "started as root"),
+                              ("RepCacheNodeUser daemon", "started as root"), ('RepCacheNodeUser "#x"', "no account #x"),
+                              ('RepCacheNodeOperator "#x"', "no account #x"), ("RepCacheNodeOperator root", None)):
+            site.write(("s",), node=setting)
+            code, out = site.test()
+            ensure((code == 0) == (text is None) and (text or "") in out, f"{setting}: {out}")
         return
     for user, text in (("User www-data\nGroup #0", "must not have group id 0"),
                        ("User www-data", "Group has to be set"),
@@ -310,6 +317,9 @@ def owner_accounts(site):
         if "User #0" not in user:
             site.write(())
             ensure(site.test()[0] == 0, f"{user!r} was refused although there is no store")
+            site.write(("s",), node="RepCacheNodeUser nobody")
+            code, out = site.test()
+            ensure(code == 0, f"{user!r} was refused although the owner has an account of its own: {out}")
     site.user = kept
 
 
@@ -345,6 +355,16 @@ def config_test(args, root):
         site.write(("s",), node="RepCacheNodeHelper helper")
         code, out = site.test()
         ensure(code != 0 and "Windows only" in out, "a setting for Windows was taken: " + out)
+        for setting, text in (("RepCacheNodeOperator no-such-account", "RepCacheNodeOperator: no account no-such-account"),
+                              ("RepCacheNodeUser no-such-account", "RepCacheNodeUser: no account no-such-account"),
+                              ("RepCacheNodeOperator root\nRepCacheNodeOperator root", "RepCacheNodeOperator is given twice"),
+                              ("RepCacheNodeOperator root root", "takes one argument")):
+            site.write(("s",), node=setting)
+            code, out = site.test()
+            ensure(code != 0 and text in out, f"expected a refusal with '{text}': {out}")
+        site.write((), node="RepCacheNodeOperator root")
+        code, out = site.test()
+        ensure(code != 0 and "need RepCacheNode" in out, "an account without a node was taken: " + out)
         # An endpoint that no start would take, given or by default. One of exactly 100 bytes is sound.
         deep = root / ("x" * 100)
         deep.mkdir()
@@ -475,6 +495,10 @@ def one_owner(args, root):
         ensure(site.get("gate-s") == 200 and site.owner() == pid and len(site.starts()) == 1, "a reload touched the owner")
         ensure(site.events().count("event=owner_start") == 1, "a second owner")
         ensure("event=endpoint_failed" not in site.events(), "no operator endpoint")
+        if not WINDOWS:                                # said when the owner started, not at the reload
+            ensure(site.errors().count("the store owner and the request workers use one account") == 1, "one warning")
+            row, = site.report()["owner"]
+            ensure((row["apart_workers"], row["apart_operator"]) == ("0", "0" if os.geteuid() else "1"), f"accounts: {row}")
     finally:
         site.stop()
     ensure("event=owner_leave epoch=1" in site.events() and "cause=leave" in site.events(), "planned leave")
@@ -1142,9 +1166,100 @@ def own_log(args, root):
         site.stop()
 
 
+def separate(args, root):
+    """The owner and its operator with accounts of their own."""
+    if WINDOWS or os.geteuid() != 0 or not Path("/proc/self/status").exists():
+        print("  skipped: needs root and /proc", flush=True)
+        return
+    import pwd
+    settings = "RepCacheNodeUser nobody\nRepCacheNodeOperator "
+    site = Site(args, root)
+    for user, text in (("root", "must not be root"), ("#0", "must not be root"), ("#x", "no account"), ("#", "no account"),
+                       ("#-1", "no account"), ("#4294967295", "no account"), ("#4294967296", "no account"),
+                       ("#18446744073709551616", "no account"), ("#54321", "no account")):
+        site.write(("s",), node=f'RepCacheNodeUser "{user}"')
+        code, out = site.test()
+        ensure(code != 0 and text in out, f"RepCacheNodeUser {user}: {out}")
+    nobody = pwd.getpwnam("nobody")
+    site.write(("s",), node=settings + '"#0"')
+    os.chown(site.own, nobody.pw_uid, -1)
+    site.start()
+    try:
+        site.serve()
+        pid, _ = site.running()
+        row, = site.report()["owner"]
+        ensure(row["apart_workers"] == "1" and row["apart_operator"] == "1", f"separation is not reported: {row}")
+        ensure(re.search("event=owner_start .*apart_workers=1 apart_operator=1", site.events()), "separation is not logged")
+        status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
+        ensure(status["Uid"].split() == [str(nobody.pw_uid)] * 4 and status["Gid"].split() == [str(nobody.pw_gid)] * 4,
+               "account: " + str(status))
+        ensure(set(map(int, status["Groups"].split())) == set(os.getgrouplist("nobody", nobody.pw_gid)), "groups: " + status["Groups"])
+        kill = subprocess.run(["kill", "-TERM", str(pid)], user="www-data", capture_output=True)
+        time.sleep(0.5)
+        ensure(kill.returncode != 0 and alive(pid) and site.running()[0] == pid, "a worker's account can end the owner")
+        ensure("use one account" not in site.errors(), "a warning although all are separate")
+        # An owner that runs keeps its operator, and the error log says so.
+        site.write(("s",), node=settings + "daemon")
+        graceful(site)
+        ensure("the old operator account keeps its access" in site.errors(), "a changed account must be named")
+        ensure(site.running()[0] == pid and site.operator(user="daemon").returncode == 3, "the new operator before a restart")
+        # An account that is named no more does not linger. The default operator is the one that started.
+        site.write(("s",), node="RepCacheNodeUser nobody")
+        graceful(site)
+        ensure(site.report()["owner"][0]["config_differs"] == "0", "an account of the last configuration was kept")
+    finally:
+        site.stop()
+    site.write(("s",), node=settings + "daemon")
+    site.start()
+    try:
+        until(lambda: site.operator(user="daemon").returncode == 0, 5, "the operator's own account")
+        ensure(site.operator().returncode == 4 and site.operator(user="www-data").returncode == 3, "other accounts than the operator's")
+        ensure("use one account" not in site.errors(), "a warning although all are separate")
+    finally:
+        site.stop()
+    site.write(("s",), node=settings + "www-data")
+    site.start()
+    try:
+        until(lambda: site.operator(user="www-data").returncode == 0, 5, "the workers' account as operator")
+        ensure("apart_workers=1 apart_operator=0" in site.operator(user="www-data").stdout, "an operator that is not apart")
+        ensure(site.errors().count("the operator command and the request workers use one account") == 1, "no warning for the operator")
+        ensure("the store owner and the request workers use one account" not in site.errors(), "a warning for the owner")
+    finally:
+        site.stop()
+
+
+def memory(args, root):
+    """The owner's memory stays within the budget and a quarter more, whatever sizes were written."""
+    if not Path("/proc/self/status").exists():
+        print("  skipped: needs /proc", flush=True)
+        return
+    # The same names again and again with values of other sizes: what one size
+    # gives back must serve the next.
+    root.chmod(0o755)
+    churn = [(40000, 1000), (40000, 16), (20000, 2500), (20000, 16), (12000, 4000), (40000, 100), (12000, 16)] * 3
+    for what, fills, last in (("small values", [], 16), ("changes of size", churn, 300)):
+        site = Site(args, Path(tempfile.mkdtemp(dir=root)), budget="64M")
+        site.start()
+        try:
+            site.serve()
+            pid, _ = site.running()
+            def anonymous():
+                return int(re.search(r"RssAnon:\s+(\d+)", Path(f"/proc/{pid}/status").read_text()).group(1)) * 1024
+            before = anonymous()
+            for count, size in fills:
+                ensure(site.command(f"fill s {count} {size}", 30) == str(count), f"fill {count} {size}")
+            made = int(site.command(f"fill s 1000000 {last}", 30))              # until the class is full
+            used, grew = int(site.report()["class"][0]["used"]), anonymous() - before
+            print(f"  {what}: {made} records, counted {used >> 20} MiB, resident +{grew >> 20} MiB", flush=True)
+            ensure(used > 60 << 20 and used <= 64 << 20 and grew <= 1.25 * (64 << 20), "the owner outgrew its budget")
+            ensure(site.running()[0] == pid, "the owner was replaced meanwhile")
+        finally:
+            site.stop()
+
+
 CASES = [config_test, without_stores, closed_gate, inherited_gate, gate, single_process, one_owner, confined, relative_paths,
          keeps_copy, crash, endpoint_taken, early_end, no_fork, module_gone, lost_status, hang, parent_gone, graceful_stop,
-         failed, bad_enrollment, operator, no_endpoint, command_alone, own_log]
+         failed, bad_enrollment, operator, no_endpoint, command_alone, own_log, separate, memory]
 
 
 def main():
