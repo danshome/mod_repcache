@@ -26,12 +26,15 @@ const char *ro_endpoint(const ro_builder *);                    /* NULL when not
 const char *ro_helper(const ro_builder *);                      /* NULL when not given */
 void ro_accounts(ro_builder *, const char *user, uint32_t uid, uint32_t gid, uint32_t operator_uid,
                  int apart_workers, int apart_operator, const char *endpoint);
+/* after ro_accounts: every group of the owner's account, in any order. An
+ * owner that starts as another account takes these and looks nothing up. */
+void ro_groups(ro_builder *, const uint32_t *groups, size_t count);
 /* the number of stores; the text for store i is NULL when that store is sound */
 unsigned ro_stores(const ro_builder *);
 const char *ro_store_problem(ro_builder *, unsigned i, const char **name);
 uint32_t ro_leave_ms(const ro_builder *);                       /* the longest a planned leave takes */
 /* the canonical bytes of the configuration, until the next call; NULL when
- * there is no memory for them or was none in ro_accounts */
+ * there is no memory for them or was none in ro_accounts or ro_groups */
 const char *ro_encoded(ro_builder *, size_t *length);
 /* whether the owner's or the operator's account differs from the one in those bytes */
 int ro_accounts_differ(const ro_builder *, const char *encoded, size_t length);
@@ -45,6 +48,10 @@ uint32_t ro_page_log_failures(const ro_page *);
 void ro_need_set(ro_need *, const ro_page *, const char *name, int client);         /* the page may be NULL */
 int ro_admits(const ro_page *, const ro_need *, int count);                         /* all of them; 0 for a NULL page */
 uint64_t ro_mono_ms(void);
+#ifndef _WIN32
+/* Runs in the forked child and ends the process. */
+void ro_owner_main(const char *encoded, size_t length, ro_page *, uint32_t epoch, uint32_t delay_ms, long parent);
+#endif
 #ifdef __cplusplus
 }
 #endif

@@ -110,6 +110,8 @@ std::string encode(const HostConfig& c) {
     o.s(c.endpoint);
     o.s(c.helper);
     o.s(c.user);
+    o.n(c.groups.size());
+    for (uint32_t g : c.groups) o.n(g);
     o.n(c.uid);
     o.n(c.gid);
     o.n(c.operator_uid);
@@ -164,6 +166,7 @@ bool decode(std::string_view bytes, HostConfig& c) {
     c.endpoint = i.s();
     c.helper = i.s();
     c.user = i.s();
+    for (uint64_t k = i.count(65536); k && i.ok; --k) c.groups.push_back(static_cast<uint32_t>(i.n()));
     c.uid = static_cast<uint32_t>(i.n());
     c.gid = static_cast<uint32_t>(i.n());
     c.operator_uid = static_cast<uint32_t>(i.n());

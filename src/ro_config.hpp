@@ -17,7 +17,8 @@ struct HostConfig {
     std::string endpoint;           // Unix socket path, or pipe name on Windows
     std::string helper;             // Windows: the owner's executable
     uint32_t uid = 0, gid = 0, operator_uid = 0;   // Unix accounts, resolved in the parent
-    std::string user;               // for initgroups
+    std::string user;               // the owner's account by name; empty when it has none
+    std::vector<uint32_t> groups;   // every group of that account, looked up in the parent
     bool apart_workers = false, apart_operator = false;   // whether the accounts really differ
 };
 std::string encode(const HostConfig&);

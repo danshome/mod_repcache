@@ -125,6 +125,7 @@ int main() {
         const std::vector<std::function<void(ro::HostConfig&)>> edits = {
             [](ro::HostConfig& x) { x.log += "x"; }, [](ro::HostConfig& x) { x.endpoint += "x"; },
             [](ro::HostConfig& x) { x.helper += "x"; }, [](ro::HostConfig& x) { x.user += "x"; },
+            [](ro::HostConfig& x) { x.groups = {7, 4000000000u}; },
             [](ro::HostConfig& x) { ++x.uid; }, [](ro::HostConfig& x) { ++x.gid; }, [](ro::HostConfig& x) { ++x.operator_uid; },
             [](ro::HostConfig& x) { x.apart_workers = true; }, [](ro::HostConfig& x) { x.apart_operator = true; },
             [](ro::HostConfig& x) { ++x.node.rotate_after_s; }, [](ro::HostConfig& x) { ++x.node.spec.timing.sweep; },

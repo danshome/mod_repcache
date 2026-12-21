@@ -4,14 +4,18 @@ import argparse
 import http.client
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
-SERVING, MERGED = 2, 4                                 # rl::State, rl::Cause
+JOINING, SERVING, FROZEN = 1, 2, 3                     # rl::State
+MERGED, PEER_LOST, STALE_COPY = 4, 8, 12               # rl::Cause
 WINDOWS = os.name == "nt"
+KILL = getattr(signal, "SIGKILL", signal.SIGTERM)      # on Windows os.kill ends the process at once
 STORE = """<RepCacheStore {name}>
     RepCacheStoreBinding synthetic
     RepCacheStoreClass small {budget} 4096
@@ -54,13 +58,27 @@ def tell(pid, what):
     ensure(done, "cannot signal " + what)
 
 
+def alive(pid):
+    """Whether this Unix process runs; one that ended and was not waited for does not."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return not Path("/proc/self/stat").exists()    # gone meanwhile, or a system without /proc
+
+
 class Site:
     """One Apache with the given node settings; plain, gated and client hosts."""
 
-    def __init__(self, args, root, stores=("s",), node="", extra="", budget="1M"):
-        self.args, self.root = args, root
+    def __init__(self, args, root, stores=("s",), node="", extra="", budget="1M", single=False, log=None):
+        self.args, self.root, self.single, self.log = args, root, single, log
         self.httpd = str(args.httpd.resolve())
-        self.port, self.count, self.proc = free_port(), 0, None
+        self.port, self.count, self.heard, self.proc = free_port(), 0, None, None
         self.endpoint = f"\\\\.\\pipe\\hosting-{os.getpid()}-{self.port}" if WINDOWS else str(root / "repcache-store.sock")
         root.chmod(0o755)
         (root / "www").mkdir()
@@ -113,11 +131,11 @@ EnableSendfile Off
 EnableMMAP Off
 KeepAlive Off
 {'ThreadsPerChild 8' if WINDOWS else 'StartServers 2'}
-MaxConnectionsPerChild {20 if WINDOWS else 5}
+MaxConnectionsPerChild {0 if self.single else 20 if WINDOWS else 5}
 {self.user}
 {chr(10).join(load)}
 LoadModule repcache_module "{binary}/mod_repcache.so"
-{'RepCacheNode 1' + chr(10) + f'RepCacheNodeLog "{own}/store"' if stores else ''}
+{'RepCacheNode 1' + chr(10) + f'RepCacheNodeLog "{self.log or own + "/store"}"' if stores else ''}
 {node}
 {defs}{extra}
 DocumentRoot "{root}/www"
@@ -133,7 +151,9 @@ DocumentRoot "{root}/www"
 
     def launch(self):
         env = dict(os.environ, REPCACHE_STAND_IN=str(self.control))
-        self.proc = subprocess.Popen([self.httpd, "-f", str(self.conf), "-DFOREGROUND"], env=env, start_new_session=not WINDOWS)
+        self.heard = None                              # what starts() gave when the stand-in last answered
+        self.proc =subprocess.Popen([self.httpd, "-f", str(self.conf), "-X" if self.single else "-DFOREGROUND"],
+                                     env=env, start_new_session=not WINDOWS)
 
     def start(self):
         self.launch()
@@ -175,23 +195,48 @@ DocumentRoot "{root}/www"
             s.sendall(b"GET /page HTTP/1.1\r\nHost: plain\r\nno header\r\n\r\n")
             return b"".join(iter(lambda: s.recv(4096), b"")).decode(errors="replace")
 
-    def command(self, text):
-        """Has the stand-in carry out one line and gives its answer."""
+    def send(self, text):
         self.count += 1
         fresh = self.control.with_suffix(".new")
         fresh.write_text(f"{self.count} {text}\n")
         fresh.chmod(0o644)
         os.replace(fresh, self.control)
+
+    def answered(self):
+        """The stand-in's answer to the last line sent, or None."""
         reply = Path(str(self.control) + ".reply")
-        def answered():
-            got = reply.read_text().split(" ", 1) if reply.exists() else []
-            return got[1].strip() if len(got) == 2 and got[0] == str(self.count) and got[1].endswith("\n") else None
-        return None if text in ("crash", "hang") else until(answered, 5, "stand-in " + text)
+        got = reply.read_text().split(" ", 1) if reply.exists() else []
+        return got[1].strip() if len(got) == 2 and got[0] == str(self.count) and got[1].endswith("\n") else None
+
+    def command(self, text):
+        """Has the stand-in carry out one line once and gives its answer."""
+        # What the file holds when a stand-in first looks is not carried out.
+        # So before the first command to each owner, lines that do nothing are
+        # sent, each with a new number, until one is answered.
+        end = time.monotonic() + 5
+        while self.heard != (starts := self.starts()):
+            ensure(time.monotonic() < end, "Timed out: a stand-in that answers")
+            self.send("ping")
+            pause = time.monotonic() + 0.3
+            while self.heard != starts and time.monotonic() < pause:
+                if self.answered() is not None:
+                    self.heard = starts
+                time.sleep(0.01)
+        self.send(text)
+        return None if text in ("crash", "hang") else until(self.answered, 5, "stand-in " + text)
 
     def serve(self, *stores):
         for s in stores or ("s",):
             ensure(self.command(f"state {s} {SERVING} {MERGED}") == "ok", "stand-in state")
             until(lambda: self.get("gate-" + s) == 200, 3, "open gate")
+
+    def starts(self):
+        """(pid, epoch, delay in ms) of every owner the parent started, from the error log."""
+        return [tuple(map(int, m)) for m in re.findall(r"store owner (\d+) started, epoch (\d+), delay (\d+) ms", self.errors())]
+
+    def owner(self):
+        """The pid of the last owner that runs a node, from its own log."""
+        return int(until(lambda: re.findall(r" pid=(\d+) event=owner_start ", self.events()), 5, "an owner")[-1])
 
     def errors(self):
         log = self.root / "error.log"
@@ -199,6 +244,44 @@ DocumentRoot "{root}/www"
 
     def events(self):
         return "".join(p.read_text() for p in sorted(self.own.glob("store_*.log")))
+
+
+def graceful(site):
+    lines = site.errors().count("resuming normal operations")
+    if WINDOWS:
+        tell(site.proc.pid, "restart")
+    else:
+        site.proc.send_signal(signal.SIGUSR1)
+    until(lambda: site.errors().count("resuming normal operations") > lines, 30, "reload")
+    time.sleep(1.5)                                    # the workers of the last configuration leave
+
+
+def owner_accounts(site):
+    """The configuration test refuses every account that an owner must not have."""
+    kept = site.user
+    if os.geteuid() != 0:
+        # The owner has the account that starts the server, whatever Group says.
+        ensure(0 not in (os.getegid(), *os.getgroups()), "this test needs an account without the group 0")
+        site.user = "Group #0"
+        site.write(("s",))
+        code, out = site.test()
+        ensure(code == 0, "an account that is not the owner's was refused: " + out)
+        site.user = kept
+        return
+    for user, text in (("User www-data\nGroup #0", "must not have group id 0"),
+                       ("User www-data", "Group has to be set"),
+                       ("User www-data\nGroup #4294967295", "Group has to be set"),
+                       ("Group www-data", "User has to be set"),
+                       ("User #4294967295\nGroup www-data", "User has to be set"),
+                       ("User #0\nGroup www-data", "root")):      # Apache may refuse this one before the module does
+        site.user = user
+        site.write(("s",))
+        code, out = site.test()
+        ensure(code != 0 and text in out, f"{user!r} was taken for the owner: {out}")
+        if "User #0" not in user:
+            site.write(())
+            ensure(site.test()[0] == 0, f"{user!r} was refused although there is no store")
+    site.user = kept
 
 
 def config_test(args, root):
@@ -242,6 +325,12 @@ def config_test(args, root):
             code, out = site.test()
             ensure((code == 0) == sound and ("the RepCacheNodeEndpoint path must be at most 100 bytes" in out) != sound,
                    f"the endpoint's length, {setting}: {out}")
+        # A relative one starts at the server's root, which counts.
+        for more, sound in ((0, True), (1, False)):
+            site.write(("s",), extra=f'RepCacheNodeEndpoint "{"x" * (99 - len(str(root)) + more)}"')
+            code, out = site.test()
+            ensure((code == 0) == sound and ("must be at most 100 bytes" in out) != sound, "a relative endpoint: " + out)
+        owner_accounts(site)
     # Other sections that Apache takes away while it reads do not hide the block.
     site.write(("s",), extra="<RepCacheStore t>\n<IfModule repcache_module>\nRepCacheStoreBinding x\n</IfModule>\n"
                "RepCacheStoreClass small 1M 4096\n</RepCacheStore>\nRepCacheRequire t\nRepCacheNodePeer 2 peer")
@@ -287,8 +376,167 @@ def inherited_gate(args, root):
         # Refused before any gate; the redirect to the host's error page is not.
         got = site.malformed()
         ensure(got.startswith("HTTP/1.1 400 ") and "CONTENT" not in got, "an error page passed the closed gate: " + got)
+        site.serve("s")
+        ensure(site.get("plain") == 200, "the main server's store serves")
+        ensure(site.get("gate-t") == 503, "a host's own requirement was lost")
+        ensure("CONTENT-err" in site.malformed(), "the error page of an open host")
+        site.serve("t")
+        site.command(f"state s {FROZEN} {PEER_LOST}")
+        until(lambda: site.get("plain") == 503, 1, "the main server's closed gate")
+        ensure(site.get("gate-t") == 503, "a host with its own requirement lost the main server's")
+        site.serve("s")
+        ensure(site.get("gate-t") == 200, "a host with both, and both serve")
     finally:
         site.stop()
+
+
+def gate(args, root):
+    """The gate follows the state that the owner publishes."""
+    site = Site(args, root, extra=f'RepCacheName g{os.getpid()}\nSetEnvIf Request_URI "^/check$" REPCACHE_KEY=' + "a" * 64 +
+                '\nHeader always set X-Count "%{REPCACHE_COUNT}e"\nErrorDocument 404 /err')
+    site.start()
+    try:
+        ensure(site.get("plain") == 200, "a host without a requirement is not touched")
+        got = site.get("gate-s", body=True)
+        ensure(got == (503, "store not ready\n"), f"closed gate: {got}")
+        ensure(site.get("gate-s", "/no-such") == 503, "no exemption")
+        ensure([site.get("gate-s", "/check") for _ in range(2)] == [503, 503], "closed gate")
+        site.serve()
+        status, _, headers = site.fetch("gate-s", "/check")
+        ensure(status == 200 and headers["X-Count"] == "1", f"refused requests were counted: {headers['X-Count']}")
+        got = site.get("gate-s", "/no-such", body=True)
+        ensure(got == (404, "CONTENT-err"), f"the error page of an admitted request: {got}")
+        ensure(site.get("client") == 503, "a required client is not attached")
+        for state, cause in ((FROZEN, PEER_LOST), (JOINING, STALE_COPY), (0, 2)):
+            site.command(f"state s {state} {cause}")
+            until(lambda: site.get("gate-s") == 503, 1, "closed gate")
+            ensure(site.get("plain") == 200, "plain host while closed")
+            site.serve()
+        until(lambda: "event=state store=s state=frozen cause=peer_lost records=0" in site.events(), 2, "state line")
+    finally:
+        site.stop()
+
+
+def single_process(args, root):
+    site = Site(args, root, single=True)
+    site.start()
+    try:
+        site.serve()
+        os.kill(site.owner(), KILL)
+        until(lambda: site.get("gate-s") == 503, 2.5, "gate without a supervisor")
+        ensure(site.get("plain") == 200, "the end of the owner reached another host")
+    finally:
+        site.stop()
+
+
+def one_owner(args, root):
+    """One owner for one parent: from the last configuration pass until the server stops."""
+    site = Site(args, root)
+    site.start()
+    try:
+        pid = site.owner()
+        ensure(site.starts() == [(pid, 1, 0)], f"owners started: {site.starts()}")
+        text = site.errors()
+        ensure(text.index("store owner") < text.index("resuming normal operations"), "the owner came after the workers")
+        ensure(site.test()[0] == 0, "configuration test beside a server")
+        site.serve()
+        for _ in range(20):                            # over workers that end after 5 each
+            ensure(site.get("gate-s") == 200, "request during recycling")
+        graceful(site)
+        ensure(site.get("gate-s") == 200 and site.owner() == pid and len(site.starts()) == 1, "a reload touched the owner")
+        ensure(site.events().count("event=owner_start") == 1, "a second owner")
+        ensure("event=endpoint_failed" in site.events(), "there is no operator endpoint yet")
+    finally:
+        site.stop()
+    ensure("event=owner_leave epoch=1" in site.events() and "cause=leave" in site.events(), "planned leave")
+    if not WINDOWS:
+        ensure(not alive(pid), "owner left behind")
+
+
+def confined(args, root):
+    """What the owner took from the parent and what it gave up."""
+    if WINDOWS:
+        print("  skipped: there is no fork", flush=True)
+        return
+    site = Site(args, root, extra=f'CoreDumpDirectory "{root}"')
+    site.start()
+    try:
+        site.serve()
+        pid = site.owner()
+        ensure(os.getpgid(pid) == pid, "the owner is in the server's process group")
+        if sys.platform != "linux":
+            return
+        status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
+        uid, gid, groups = os.geteuid(), os.getegid(), os.getgroups()
+        if uid == 0:
+            uid, gid = os.stat(site.own).st_uid, os.stat(site.own).st_gid
+            groups = os.getgrouplist("www-data", gid)
+        ensure(status["Uid"].split() == [str(uid)] * 4 and status["Gid"].split() == [str(gid)] * 4, "account: " + str(status))
+        ensure(set(map(int, status["Groups"].split())) == set(groups), "groups: " + status["Groups"])
+        # Linux gives these files to root when a process must not be dumped.
+        ensure(os.stat(f"/proc/{site.proc.pid}/environ").st_uid == os.geteuid(), "this check says nothing here")
+        ensure(os.stat(f"/proc/{pid}/environ").st_uid == 0, "the owner can be dumped")
+        limits = Path(f"/proc/{pid}/limits").read_text()
+        ensure(re.search(r"^Max core file size\s+0\s+0\s", limits, re.M), "the owner may write a core file: " + limits)
+    finally:
+        site.stop()
+
+
+def relative_paths(args, root):
+    """A relative path starts at ServerRoot, not where the server was started."""
+    site = Site(args, root, log="owner/store")
+    ensure(Path.cwd().resolve() != root.resolve(), "the test runs in the server's root")
+    site.start()
+    try:
+        site.owner()
+        site.serve()
+    finally:
+        site.stop()
+
+
+def parent_gone(args, root):
+    """An owner does not outlive its parent and holds nothing of the server's."""
+    if WINDOWS:
+        print("  skipped: there is no fork", flush=True)
+        return
+    def port_is_free():
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", site.port))
+                probe.listen()
+                return True
+            except OSError:
+                return False
+    def kill_all():                                    # the server leads its group; the owner is not in it
+        try:
+            os.killpg(site.proc.pid, KILL)
+        except ProcessLookupError:
+            pass
+        site.proc.wait(timeout=5)
+    site = Site(args, root)
+    try:
+        site.start()
+        site.serve()
+        pid = site.owner()
+        site.proc.kill()
+        until(lambda: not alive(pid), 5, "the owner leaves when the parent is gone")
+        ensure("event=owner_leave" in site.events(), "planned leave")
+    finally:
+        kill_all()
+    until(port_is_free, 5, "the workers' port")
+    try:
+        site.start()
+        until(lambda: site.events().count("event=owner_start") == 2, 5, "the next owner")
+        pid = site.owner()
+        site.command("hang")
+        time.sleep(1.2)                                # until the owner's main thread waits, too
+    finally:
+        kill_all()
+    ensure(alive(pid), "the owner was meant to be stuck")
+    until(port_is_free, 1, "the web server's port")
+    ensure(alive(pid), "the check came too late")
+    until(lambda: not alive(pid), 5, "a stuck owner ends itself")
 
 
 def without_stores(args, root):
@@ -301,7 +549,8 @@ def without_stores(args, root):
         site.stop()
 
 
-CASES = [config_test, without_stores, closed_gate, inherited_gate]
+CASES = [config_test, without_stores, closed_gate, inherited_gate, gate, single_process, one_owner, confined, relative_paths,
+         parent_gone]
 
 
 def main():

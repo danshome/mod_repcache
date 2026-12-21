@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <list>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -76,6 +77,13 @@ void ro_accounts(ro_builder* b, const char* user, uint32_t uid, uint32_t gid, ui
         c.endpoint = std::move(at);
         b->incomplete = false;
     } catch (...) {}
+}
+void ro_groups(ro_builder* b, const uint32_t* groups, size_t count) {
+    // In one order, so that the same groups are the same bytes.
+    try {
+        std::set<uint32_t> all(groups, groups + count);
+        b->b.config.groups.assign(all.begin(), all.end());
+    } catch (...) { b->incomplete = true; }
 }
 unsigned ro_stores(const ro_builder* b) { return static_cast<unsigned>(b->b.config.node.spec.stores.size()); }
 const char* ro_store_problem(ro_builder* b, unsigned i, const char** name) {
