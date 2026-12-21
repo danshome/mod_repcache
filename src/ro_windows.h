@@ -33,6 +33,10 @@ int ro_win_open(ro_win *);                      /* makes the page; 0 when it can
  * repcache-pair.exe beside the running program. 0 when it cannot, and then
  * there are no settings. */
 int ro_win_settings(ro_win *, const char *encoded, size_t length, uint32_t leave_ms, const char *helper);
+void ro_win_forget(ro_win *);                   /* no owner is wanted any more; none may run */
+/* Whether there is an owner. One that ended while nobody watched is reported
+ * and counted here. Only while no supervisor runs. */
+int ro_win_lives(ro_win *, ro_say, void *arg);
 int ro_win_launch(ro_win *, ro_say, void *arg);
 int ro_win_watch(ro_win *, ro_say, void *arg);  /* starts the supervisor thread; an owner that could not be launched is tried again */
 void ro_win_unwatch(ro_win *);                  /* joins it; the owner goes on */

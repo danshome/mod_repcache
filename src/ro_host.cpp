@@ -56,7 +56,14 @@ const char* ro_store_setting(ro_builder* b, const char* d, int argc, const char*
     return guarded(b, [&] { return b->b.store(d, words(argc, argv)); });
 }
 const char* ro_store_end(ro_builder* b) { return guarded(b, [&] { return b->b.end_store(); }); }
-const char* ro_finish(ro_builder* b) { return guarded(b, [&] { return b->b.finish(); }); }
+const char* ro_finish(ro_builder* b) {
+    return guarded(b, [&]() -> std::string {
+        // The settings can hold more, and so can what is made of them.
+        if (b->b.config.node.peers.size() > 1)
+            return "this release supports exactly two servers, so RepCacheNodePeer can be given only once";
+        return b->b.finish();
+    });
+}
 int ro_any(const ro_builder* b) { return b && b->b.any(); }
 int ro_has_store(const ro_builder* b, const char* name) { return b && b->b.has_store(name); }
 const char* ro_endpoint(const ro_builder* b) { return b->b.config.endpoint.empty() ? nullptr : b->b.config.endpoint.c_str(); }

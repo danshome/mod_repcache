@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ro_config.hpp"
 
+#include <cstring>
 #include <functional>
 #include <set>
+#include <string>
 #include <utility>
+#include <vector>
 
+#include "ro_host.h"
 #include "rs_check.hpp"
 
 namespace {
@@ -154,6 +158,21 @@ int main() {
         ro::Builder d = sound();
         d.begin_store("t"); d.store("RepCacheStoreDefault", {"none"}); d.end_store();
         CHECK(!d.finish().empty());
+    }
+    {   // the server takes one peer at most, whatever the settings can hold
+        for (int peers = 0; peers < 4; ++peers) {
+            ro_builder* b = ro_builder_new();
+            const auto node = [&](const char* directive, const std::vector<const char*>& a) {
+                return ro_node_setting(b, directive, static_cast<int>(a.size()), a.data());
+            };
+            CHECK(b && !node("RepCacheNode", {"1"}) && !node("RepCacheNodeLog", {"/log"}));
+            for (int i = 0; i < peers; ++i)
+                CHECK(!node("RepCacheNodePeer", {std::to_string(i + 2).c_str(), ("/p/" + std::to_string(i)).c_str()}));
+            CHECK(!ro_store_begin(b, "s") && !ro_store_end(b));
+            const char* wrong = ro_finish(b);
+            CHECK(peers < 2 ? !wrong : wrong && std::strstr(wrong, "exactly two servers") && std::strstr(wrong, "RepCacheNodePeer"));
+            ro_builder_free(b);
+        }
     }
     {   // equal bytes mean the same settings, and decode takes no others
         ro::Builder b = sound();

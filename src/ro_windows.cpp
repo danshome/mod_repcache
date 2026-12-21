@@ -101,6 +101,19 @@ HANDLE start(ro_win* w, uint32_t delay, DWORD& pid) {
     return ok ? pi.hProcess : nullptr;
 }
 
+// The owner's process has ended.
+void bury(ro_win& w, ro_say say, void* arg) {
+    char text[200];
+    DWORD code = 0;
+    GetExitCodeProcess(w.owner, &code);
+    std::snprintf(text, sizeof text, "store owner %lu ended with code %lu; its records are gone from this node%s", GetProcessId(w.owner),
+                  code, code == 2 ? "; its executable is of another version than the module" : "");
+    drop(w.owner);
+    ro_page_no_owner(w.page, w.epoch);
+    ++w.early;
+    say(arg, 1, text);
+}
+
 struct Supervisor { ro_win* w; ro_say say; void* arg; };
 unsigned __stdcall supervise(void* p) {
     const Supervisor s = *static_cast<Supervisor*>(p);
@@ -122,14 +135,7 @@ unsigned __stdcall supervise(void* p) {
             return 0;
         }
         if (got == WAIT_OBJECT_0 + 1) {
-            DWORD code = 0;
-            GetExitCodeProcess(w.owner, &code);
-            drop(w.owner);
-            ro_page_no_owner(w.page, w.epoch);
-            ++w.early;
-            std::snprintf(text, sizeof text, "store owner ended with code %lu; its records are gone from this node%s", code,
-                          code == 2 ? "; its executable is of another version than the module" : "");
-            s.say(s.arg, 1, text);
+            bury(w, s.say, s.arg);
             next = w.started + w.delay;
             continue;
         }
@@ -151,7 +157,8 @@ unsigned __stdcall supervise(void* p) {
             w.seen = beat;
             w.seen_at = now;
         } else if (now >= w.seen_at + again_ms) {
-            s.say(s.arg, 1, "store owner shows no life, ending it");
+            std::snprintf(text, sizeof text, "store owner %lu shows no life, ending it", GetProcessId(w.owner));
+            s.say(s.arg, 1, text);
             TerminateProcess(w.owner, 7);     // its handle is signalled then
         }
         const uint32_t failures = ro_page_log_failures(w.page);
@@ -184,8 +191,13 @@ int ro_win_open(ro_win* w) {
 }
 int ro_win_settings(ro_win* w, const char* encoded, size_t length, uint32_t leave_ms, const char* helper) {
     forget_settings(w);
+    w->told = 0;                    // a start that fails with these is reported again
     if (helper) {
         if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, helper, -1, w->helper, static_cast<int>(helper_most))) return 0;
+        // The web server writes paths with slashes. The system looks for the
+        // libraries of a program in the directory before its last backslash.
+        for (wchar_t* c = w->helper; *c; ++c)
+            if (*c == L'/') *c = L'\\';
     } else {                        // beside the web server's own executable
         const wchar_t own[] = L"repcache-pair.exe";
         const DWORD n = GetModuleFileNameW(nullptr, w->helper, static_cast<DWORD>(helper_most));
@@ -200,6 +212,11 @@ int ro_win_settings(ro_win* w, const char* encoded, size_t length, uint32_t leav
     w->length = length;
     w->leave_ms = leave_ms;
     return 1;
+}
+void ro_win_forget(ro_win* w) { forget_settings(w); }
+int ro_win_lives(ro_win* w, ro_say say, void* arg) {
+    if (w->owner && WaitForSingleObject(w->owner, 0) == WAIT_OBJECT_0) bury(*w, say, arg);
+    return w->owner != nullptr;
 }
 int ro_win_launch(ro_win* w, ro_say say, void* arg) {
     if (!w->encoded) return 0;      // no settings, so no owner is wanted

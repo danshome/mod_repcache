@@ -303,6 +303,17 @@ int main(int argc, char** argv) {
     said.errors = 0;
     CHECK(!ro_win_launch(&none, say, &said) && said.errors == 1 && !none.owner);
     CHECK(!ro_win_launch(&none, say, &said) && said.errors == 1);                // said once
+    CHECK(ro_win_settings(&none, bytes.data(), bytes.size(), 1000, "C:/no/such.exe") && !std::wcscmp(none.helper, L"C:\\no\\such.exe"));
+    CHECK(!ro_win_launch(&none, say, &said) && said.errors == 2 && !ro_win_lives(&none, say, &said));   // and again with new settings
+    // One that ended while no supervisor ran, as during a reload of the server.
+    CHECK(ro_win_settings(&none, bytes.data(), bytes.size(), 1000, pair.c_str()) && ro_win_launch(&none, say, &said));
+    CHECK(wait_for([&] { return lives(page_of(none)); }) && ro_win_lives(&none, say, &said) && said.errors == 2);
+    CHECK(TerminateProcess(none.owner, 99) && WaitForSingleObject(none.owner, 5000) == WAIT_OBJECT_0);
+    CHECK(!ro_win_lives(&none, say, &said) && !none.owner && !lives(page_of(none)) && none.early == 1 && said.errors == 3);
+    CHECK(!ro_win_lives(&none, say, &said) && said.errors == 3);                 // said once
+    ro_win_forget(&none);                                                        // nobody wants one any more
+    CHECK(!none.encoded && !ro_win_launch(&none, say, &said) && !none.owner && said.errors == 3);
+    none.early = 0;
     // One of another version, which the parent says, and starts it again only after a pause.
     CHECK(ro_win_settings(&none, bytes.data(), bytes.size(), 1000, self));
     CHECK(ro_win_launch(&none, say, &said) && ro_win_watch(&none, say, &said) && !said.versions);

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Replicated stores in a real Apache: their settings and the gate."""
 import argparse
+import contextlib
 import http.client
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 
 JOINING, SERVING, FROZEN = 1, 2, 3                     # rl::State
 MERGED, PEER_LOST, STALE_COPY = 4, 8, 12               # rl::Cause
@@ -47,13 +49,24 @@ def until(check, seconds, message):
     raise RuntimeError("Timed out: " + message)
 
 
-def tell(pid, what):
-    """What httpd -k does on Windows: signal the parent's named event."""
+def kernel():
+    """The calls of Windows that Python does not have."""
     import ctypes
     k = ctypes.WinDLL("kernel32", use_last_error=True)
-    k.OpenEventW.restype = ctypes.c_void_p
-    k.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
-    k.SetEvent.argtypes = k.CloseHandle.argtypes = [ctypes.c_void_p]
+    for name, result, arguments in (("OpenEventW", ctypes.c_void_p, [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]),
+                                    ("OpenProcess", ctypes.c_void_p, [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]),
+                                    ("CreateNamedPipeW", ctypes.c_void_p,
+                                     [ctypes.c_wchar_p] + [ctypes.c_uint32] * 6 + [ctypes.c_void_p]),
+                                    ("WaitForSingleObject", ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+                                    ("SetEvent", ctypes.c_int, [ctypes.c_void_p]), ("CloseHandle", ctypes.c_int, [ctypes.c_void_p])):
+        call = getattr(k, name)
+        call.restype, call.argtypes = result, arguments
+    return k
+
+
+def tell(pid, what):
+    """What httpd -k does on Windows: signal the parent's named event."""
+    k = kernel()
     event = k.OpenEventW(2, 0, f"ap{pid}_{what}")
     ensure(event, "no event to signal " + what)
     done = k.SetEvent(event)
@@ -62,7 +75,15 @@ def tell(pid, what):
 
 
 def alive(pid):
-    """Whether this Unix process runs; one that ended and was not waited for does not."""
+    """Whether this process runs; one of Unix that ended and was not waited for does not."""
+    if WINDOWS:                                        # os.kill(pid, 0) is no question there
+        k = kernel()
+        process = k.OpenProcess(0x00100000, 0, pid)    # SYNCHRONIZE
+        if not process:
+            return False
+        waits = k.WaitForSingleObject(process, 0) == 0x102
+        k.CloseHandle(process)
+        return waits
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -75,11 +96,22 @@ def alive(pid):
         return not Path("/proc/self/stat").exists()    # gone meanwhile, or a system without /proc
 
 
+def told(name, text):
+    """The end of a log, for whoever reads why a test failed."""
+    print(f"--- {name}\n{text[-6000:]}", flush=True)
+
+
 class Site:
     """One Apache with the given node settings; plain, gated and client hosts."""
+    all = []                                           # of the case that runs
 
-    def __init__(self, args, root, stores=("s",), node="", extra="", budget="1M", single=False, log=None):
+    def __init__(self, args, root, stores=("s",), node="", extra="", budget="1M", single=False, log=None, recycle=False):
         self.args, self.root, self.single, self.log = args, root, single, log
+        # On Windows a worker that ends makes the server read its settings
+        # again, so there only the cases about that have it.
+        self.recycle = (20 if recycle else 0) if WINDOWS else 0 if single else 5
+        self.helper = (args.dist.resolve() / "bin" / "repcache-pair.exe").as_posix()
+        self.all.append(self)
         self.httpd = str(args.httpd.resolve())
         self.port, self.count, self.heard, self.proc = free_port(), 0, None, None
         self.env = {}                                  # more of it for the server
@@ -112,7 +144,7 @@ class Site:
         if WINDOWS:
             load = [f'LoadFile "{binary}/repcache.dll"']
             if stores:
-                node += f'\nRepCacheNodeHelper "{binary}/repcache-pair.exe"\nRepCacheNodeEndpoint "{self.endpoint}"'
+                node += f'\nRepCacheNodeHelper "{self.helper}"\nRepCacheNodeEndpoint "{self.endpoint}"'
         for name in ("authz_core", "setenvif", "headers") + (() if WINDOWS else ("unixd",)):
             if f"mod_{name}.c" not in builtins:
                 load.append(f'LoadModule {name}_module "{modules}/mod_{name}.so"')
@@ -138,7 +170,7 @@ EnableSendfile Off
 EnableMMAP Off
 KeepAlive Off
 {'ThreadsPerChild 8' if WINDOWS else 'StartServers 2'}
-MaxConnectionsPerChild {0 if self.single else 20 if WINDOWS else 5}
+MaxConnectionsPerChild {self.recycle}
 {self.user}
 {chr(10).join(load)}
 LoadModule repcache_module "{binary}/mod_repcache.so"
@@ -170,7 +202,7 @@ DocumentRoot "{root}/www"
                 return self.get("plain") == 200
             except OSError:
                 return False
-        until(up, 15, "Apache start")
+        until(up, 30 if WINDOWS else 15, "Apache start")
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -181,16 +213,36 @@ DocumentRoot "{root}/www"
         if self.proc:
             self.proc.wait(timeout=45 if WINDOWS else 20)
         self.proc = None
+        if WINDOWS:                                    # it would be replaced, and fetch() forgives what that breaks
+            ensure(not re.search(r"child process \d+ exited with status", self.errors()), "a worker did not end as it should")
+
+    def abandon(self):
+        """After a failure: says what the server and the owner logged and leaves no process."""
+        told(f"{self.root.name}: error log", self.errors())
+        told(f"{self.root.name}: owner's log", self.events())
+        if self.proc and self.proc.poll() is None:
+            if WINDOWS:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)], capture_output=True, timeout=30)
+            else:
+                try:
+                    os.killpg(self.proc.pid, KILL)
+                except ProcessLookupError:
+                    pass
 
     def fetch(self, host, path="/page"):
         """The status, the body and the headers."""
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        try:
-            c.request("GET", path, headers={"Host": host})
-            r = c.getresponse()
-            return r.status, r.read().decode(errors="replace"), r.headers
-        finally:
-            c.close()
+        for tries in range(5):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                c.request("GET", path, headers={"Host": host})
+                r = c.getresponse()
+                return r.status, r.read().decode(errors="replace"), r.headers
+            except (ConnectionResetError, ConnectionAbortedError):
+                # A worker of Windows that ends resets what it did not begin.
+                if not WINDOWS or not self.recycle or tries == 4:
+                    raise
+            finally:
+                c.close()
 
     def get(self, host, path="/page", body=False):
         got = self.fetch(host, path)
@@ -207,7 +259,14 @@ DocumentRoot "{root}/www"
         fresh = self.control.with_suffix(".new")
         fresh.write_text(f"{self.count} {text}\n")
         fresh.chmod(0o644)
-        os.replace(fresh, self.control)
+        for tries in range(200):
+            try:
+                os.replace(fresh, self.control)
+                return
+            except PermissionError:                    # Windows, while the stand-in reads it
+                if tries == 199:
+                    raise
+                time.sleep(0.005)
 
     def answered(self):
         """The stand-in's answer to the last line sent, or None."""
@@ -276,10 +335,21 @@ DocumentRoot "{root}/www"
         return "".join(p.read_text() for p in sorted(self.own.glob("store_*.log")))
 
 
+def settled(site):
+    """Whether the Windows server is not between two workers."""
+    text = site.errors()
+    return (text.count("resuming normal operations") == text.count("worker threads.") and
+            text.rfind("reached MaxConnectionsPerChild") <= text.rfind("Received restart signal"))
+
+
 def graceful(site):
+    if WINDOWS:                                        # so that what follows is due to this and not to a worker that ended
+        time.sleep(0.3)
+        until(lambda: settled(site), 30, "the last worker's start")
     lines = site.errors().count("resuming normal operations")
     if WINDOWS:
         tell(site.proc.pid, "restart")
+        until(lambda: site.errors().count("resuming normal operations") > lines and settled(site), 30, "reload")
     else:
         site.proc.send_signal(signal.SIGUSR1)
     until(lambda: site.errors().count("resuming normal operations") > lines, 30, "reload")
@@ -348,6 +418,7 @@ def config_test(args, root):
                          ({"stores": ("s",), "extra": "<Location />\nRepCacheRequire s\n</Location>"}, "RepCacheRequire"),
                          ({"stores": ("s",), "node": 'RepCacheNodePeer 2 ""'}, "takes two arguments"),
                          ({"stores": ("s",), "node": "RepCacheNodePeer 1 peer"}, "names this node"),
+                         ({"stores": ("s",), "node": "RepCacheNodePeer 2 two\nRepCacheNodePeer 3 three"}, "supports exactly two servers"),
                          ({"stores": (), "extra": "RepCacheRequire t"}, "names store t"),
                          ({"stores": (), "node": "RepCacheNode 1"}, "at least one <RepCacheStore>"),
                          ({"stores": (), "extra": STORE.format(name="t", budget="1M")}, "stores need RepCacheNode")]:
@@ -383,6 +454,26 @@ def config_test(args, root):
             code, out = site.test()
             ensure((code == 0) == sound and ("must be at most 100 bytes" in out) != sound, "a relative endpoint: " + out)
         owner_accounts(site)
+    else:
+        for setting in ("RepCacheNodeUser SYSTEM", "RepCacheNodeOperator SYSTEM"):
+            site.write(("s",), node=setting)
+            code, out = site.test()
+            ensure(code != 0 and setting.split()[0] + " is not supported on Windows" in out, f"{setting}: {out}")
+        # The server's settings read two backslashes as one, so both ways to write a pipe's name are taken.
+        kept, name = site.endpoint, "\\\\.\\pipe\\"
+        for endpoint, sound in ((name + "x", True), ("\\\\\\\\.\\pipe\\x", True), (name, False), (name + "a\\b", False),
+                                ("\\\\server\\pipe\\x", False), ("repcache-store", False), (name + "x" * 191, True),
+                                (name + "x" * 192, False)):
+            site.endpoint = endpoint
+            site.write(("s",))
+            code, out = site.test()
+            ensure((code == 0) == sound and ("takes the name of a pipe" in out) != sound, f"the endpoint {endpoint}: {out}")
+        site.endpoint, helper = kept, site.helper
+        site.helper = "C:/" + "x" * 1022
+        site.write(("s",))
+        code, out = site.test()
+        ensure(code != 0 and ("too long" in out or "RepCacheNodeHelper has an invalid path" in out), "a helper's path without end: " + out)
+        site.helper = helper
     # Other sections that Apache takes away while it reads do not hide the block.
     site.write(("s",), extra="<RepCacheStore t>\n<IfModule repcache_module>\nRepCacheStoreBinding x\n</IfModule>\n"
                "RepCacheStoreClass small 1M 4096\n</RepCacheStore>\nRepCacheRequire t\nRepCacheNodePeer 2 peer")
@@ -483,7 +574,7 @@ def single_process(args, root):
 
 def one_owner(args, root):
     """One owner for one parent: from the last configuration pass until the server stops."""
-    site = Site(args, root)
+    site = Site(args, root, recycle=True)
     site.start()
     try:
         pid = site.owner()
@@ -496,21 +587,20 @@ def one_owner(args, root):
         ensure(text.index("store owner") < text.index("resuming normal operations"), "the owner came after the workers")
         ensure(site.test()[0] == 0, "configuration test beside a server")
         site.serve()
-        for _ in range(20):                            # over workers that end after 5 each
+        for _ in range(20):                            # over workers that end after 5 each, or 20 on Windows
             ensure(site.get("gate-s") == 200, "request during recycling")
         graceful(site)
         ensure(site.get("gate-s") == 200 and site.owner() == pid and len(site.starts()) == 1, "a reload touched the owner")
         ensure(site.events().count("event=owner_start") == 1, "a second owner")
         ensure("event=endpoint_failed" not in site.events(), "no operator endpoint")
-        if not WINDOWS:                                # said when the owner started, not at the reload
-            ensure(site.errors().count("the store owner and the request workers use one account") == 1, "one warning")
-            row, = site.report()["owner"]
-            ensure((row["apart_workers"], row["apart_operator"]) == ("0", "0" if os.geteuid() else "1"), f"accounts: {row}")
+        # Said when the owner started, not at the reload.
+        ensure(site.errors().count("the store owner and the request workers use one account") == 1, "one warning")
+        row, = site.report()["owner"]
+        ensure((row["apart_workers"], row["apart_operator"]) == ("0", "0" if WINDOWS or os.geteuid() else "1"), f"accounts: {row}")
     finally:
         site.stop()
     ensure("event=owner_leave epoch=1" in site.events() and "cause=leave" in site.events(), "planned leave")
-    if not WINDOWS:
-        ensure(not alive(pid), "owner left behind")
+    ensure(not alive(pid), "owner left behind")
 
 
 def confined(args, root):
@@ -559,8 +649,17 @@ def relative_paths(args, root):
 
 def parent_gone(args, root):
     """An owner does not outlive its parent and holds nothing of the server's."""
-    if WINDOWS:
-        print("  skipped: there is no fork", flush=True)
+    if WINDOWS:                                        # there is no fork, so the owner has nothing of the server's
+        site = Site(args, root)
+        site.start()
+        site.serve()
+        pid = site.owner()
+        workers = {int(n) for n in re.findall(r"Created child process (\d+)", site.errors())}
+        site.proc.kill()
+        site.proc.wait(timeout=5)
+        until(lambda: not alive(pid), 5, "the owner leaves when the parent is gone")
+        ensure("event=owner_leave" in site.events(), "planned leave")
+        until(lambda: not any(map(alive, workers)), 40, "the worker ends, too")
         return
     def port_is_free():
         with socket.socket() as probe:
@@ -629,7 +728,14 @@ def operator(args, root):
         until(lambda: re.search(f"event=operator request=serve-alone caller={who} allowed=1", site.events()), 2, "use is logged")
         ensure("state=serving cause=by_operator" in site.events(), "cause")
         ensure(site.operator("stop").returncode == 2, "unknown request")
-        if WINDOWS:
+        if WINDOWS:                                       # CI has no second account, so who may open the pipe is read
+            read = ("$ErrorActionPreference = 'Stop'; $p = New-Object IO.Pipes.NamedPipeClientStream('.', '%s', 'InOut'); "
+                    "$p.Connect(5000); $p.GetAccessControl().GetSecurityDescriptorSddlForm('Access, Owner'); $p.Dispose()"
+                    % site.endpoint.rsplit("\\", 1)[1])
+            run = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", read], capture_output=True, text=True, timeout=60)
+            sddl = run.stdout.strip()
+            ensure(sddl.startswith("O:BA") and "D:P" in sddl and re.findall(r"\((\w+);[^)]*;(\w+)\)", sddl) in
+                   ([("A", "SY"), ("A", "BA")], [("A", "BA"), ("A", "SY")]), f"the pipe's access list: {sddl} {run.stderr}")
             return
         path = root / "repcache-store.sock"
         ensure(path.stat().st_mode & 0o777 == 0o600, "endpoint mode")
@@ -933,23 +1039,24 @@ def slow_leave(args, root):
 
 def keeps_copy(args, root):
     """Workers and graceful reloads come and go; the owner and its records stay until a restart."""
-    if WINDOWS:
-        print("  skipped: written for Unix signals", flush=True)
-        return
-    site = Site(args, root)
+    site = Site(args, root, recycle=True)
     site.start()
     try:
         site.serve()
         ensure(site.command("fill s 200 64") == "200", "fill")
         first, epoch = site.running()
         ensure(epoch == 1, "the first epoch")
-        for _ in range(40):                            # over workers that end after 5 each
+        for _ in range(40):                            # over workers that end after 5 each, or 20 on Windows
             ensure(site.get("gate-s") == 200, "request during recycling")
         for n in range(2):
-            (root / "error.log").rename(root / f"error.log.{n}")
+            if WINDOWS:                                # the server has the file open
+                read = len(site.errors())
+            else:
+                read = 0
+                (root / "error.log").rename(root / f"error.log.{n}")
             graceful(site)
             ensure(site.get("gate-s") == 200, "a graceful reload closed the gate")
-            ensure("store" not in site.errors(), "a reload with the same settings has nothing to say: " + site.errors())
+            ensure("store" not in site.errors()[read:], "a reload with the same settings has nothing to say: " + site.errors())
         now = site.report()
         ensure(now["owner"][0]["pid"] == str(first) and now["store"][0]["records"] == "200", "the copy was not kept")
         # New settings do not reach an owner that runs, and it says so.
@@ -970,18 +1077,22 @@ def keeps_copy(args, root):
         now = site.report()
         ensure(now["owner"][0]["pid"] == str(first) and now["owner"][0]["config_differs"] == "1", "an owner nobody asks for any more")
         ensure(now["store"][0]["records"] == "200" and site.get("plain") == 200, "the copy after its settings were removed")
-        # A restart takes them.
+        # A restart takes them. On Windows every restart is graceful, so there it is a stop and a start.
         site.write(("s", "t"))
-        site.proc.send_signal(signal.SIGHUP)
+        if WINDOWS:
+            site.stop()
+            site.start()
+        else:
+            site.proc.send_signal(signal.SIGHUP)
         until(lambda: not alive(first), 5, "the old owner leaves")
         second, epoch = site.running(but=first)
         now = site.report()
-        ensure(epoch == 2 and [s["name"] for s in now["store"]] == ["s", "t"], f"the new settings: {now}")
+        ensure(epoch == (1 if WINDOWS else 2) and [s["name"] for s in now["store"]] == ["s", "t"], f"the new settings: {now}")
         ensure([s["records"] for s in now["store"]] == ["0", "0"] and now["owner"][0]["config_differs"] == "0", "a restart starts empty")
         until(lambda: answers(site, "gate-s") == 503, 5, "the gate after a restart")
         ensure("event=owner_leave epoch=1" in site.events() and "cause=leave" in site.events(), "planned leave")
-        ensure(site.starts()[-1] == (second, 2, 0), f"a planned leave was taken for an early death: {site.starts()}")
-        ensure("ended with status" not in site.errors(), "a planned leave was taken for a crash")
+        ensure(site.starts()[-1] == (second, epoch, 0), f"a planned leave was taken for an early death: {site.starts()}")
+        ensure(not re.search(r"store owner \d+ ended", site.errors()), "a planned leave was taken for a crash")
     finally:
         site.stop()
     ensure(not alive(second), "owner left behind")
@@ -997,11 +1108,8 @@ def answers(site, host):
 
 def crash(args, root):
     """An owner that dies is replaced, each time a little later, and nobody else notices."""
-    if WINDOWS:
-        print("  skipped: written for Unix signals", flush=True)
-        return
-    # The settings take a moment to read, for the last part.
-    site = Site(args, root, extra="".join(f'SetEnvIf User-Agent "^a[^b]*(c|d)+{n}$" unused\n' for n in range(40000)))
+    # The settings take a moment to read, for the last part. A worker of Windows reads them, too.
+    site = Site(args, root, extra="".join(f'SetEnvIf User-Agent "^a[^b]*(c|d)+{n}$" unused\n' for n in range(10000 if WINDOWS else 40000)))
     site.start()
     try:
         site.serve()
@@ -1026,18 +1134,29 @@ def crash(args, root):
                f"starts: {site.starts()}")
         # A restart begins the count again, and does not wait for the wait.
         waiting = site.starts()[-1][0]
-        site.proc.send_signal(signal.SIGHUP)
-        until(lambda: site.starts()[-1][1:] == (7, 0), 10, "an owner after a restart")
+        if WINDOWS:                                    # which only a stop and a start do there
+            begin = time.monotonic()
+            site.stop()
+            ensure(time.monotonic() - begin < 12, "the stop waited for the wait")
+            site.start()
+            epoch = 1
+        else:
+            site.proc.send_signal(signal.SIGHUP)
+            epoch = 7
+        until(lambda: site.starts()[-1][1:] == (epoch, 0), 10, "an owner after a restart")
         ensure(not alive(waiting), "the owner that waited")
         site.serve()
         # The death of one while the settings are read again is noticed, too.
         pid = site.starts()[-1][0]
         reloads = site.errors().count("resuming normal operations")
         read = len(site.errors())
-        site.proc.send_signal(signal.SIGUSR1)          # each MPM has its own words for what follows
-        until(lambda: re.search("doing (graceful )?restart", site.errors()[read:], re.I), 5, "the reload")
+        if WINDOWS:
+            tell(site.proc.pid, "restart")
+        else:
+            site.proc.send_signal(signal.SIGUSR1)      # each MPM has its own words for what follows
+        until(lambda: re.search("doing (graceful )?restart|Received restart signal", site.errors()[read:], re.I), 5, "the reload")
         os.kill(pid, KILL)
-        until(lambda: site.starts()[-1][1:] == (8, 1000), 15, "an owner after a death during a reload")
+        until(lambda: site.starts()[-1][1:] == (epoch + 1, 1000), 15, "an owner after a death during a reload")
         until(lambda: site.errors().count("resuming normal operations") > reloads, 15, "the end of the reload")
         ensure(site.errors().count(f"store owner {pid} ended") == 1, "that death is reported once")
         site.running(but=pid)
@@ -1049,22 +1168,28 @@ def crash(args, root):
 
 def endpoint_taken(args, root):
     """Something else at the operator endpoint costs the operator command, not the stores."""
-    if WINDOWS:
-        print("  skipped: written for a file at a socket's path", flush=True)
-        return
     path = root / "repcache-store.sock"
     site = Site(args, root)
-    path.write_text("not a socket")
+    if WINDOWS:                                        # a pipe of that name, which this process holds
+        k = kernel()
+        taken = k.CreateNamedPipeW(site.endpoint, 3, 0, 1, 256, 256, 0, None)
+        ensure(taken not in (None, 2 ** 64 - 1), "no pipe of that name")
+    else:
+        path.write_text("not a socket")
     site.start()
     try:
         site.serve()
         time.sleep(10)
         ensure(site.get("gate-s") == 200 and len(site.starts()) == 1, f"the owner was started again: {site.starts()}")
         ensure(site.events().count("event=endpoint_failed") == 1, "endpoint_failed")
-        ensure("endpoint path is taken" in site.errors(), "not in the error log")
-        ensure(path.read_text() == "not a socket", "somebody's file was removed")
-        path.unlink()
-        until(lambda: site.operator().returncode == 0, LATER, "the endpoint once the name is free")
+        if WINDOWS:
+            ensure(site.errors().count("the store owner's operator endpoint cannot be opened") == 1, "not once in the error log")
+            k.CloseHandle(taken)
+        else:
+            ensure("endpoint path is taken" in site.errors(), "not in the error log")
+            ensure(path.read_text() == "not a socket", "somebody's file was removed")
+            path.unlink()
+        until(lambda: site.operator().returncode == 0, 8 if WINDOWS else LATER, "the endpoint once the name is free")
         ensure(len(site.starts()) == 1, f"the owner was started again: {site.starts()}")
     finally:
         site.stop()
@@ -1154,8 +1279,48 @@ def no_fork(args, root):
         site.stop()
 
 
+def no_helper(args, root):
+    """An executable that is not there is looked for again, and a reload can name another one."""
+    if not WINDOWS:
+        print("  skipped: the owner is no program of its own", flush=True)
+        return
+    site = Site(args, root)
+    helper, there = site.helper, root / "helper" / "repcache-pair.exe"
+    there.parent.mkdir()
+    site.helper = there.as_posix()
+    site.write(("s",))
+    ensure(site.test()[0] == 0, "an executable that is missing is no mistake in the settings")
+    site.start()
+    try:
+        ensure(site.get("gate-s") == 503 and site.get("plain") == 200 and not site.starts(), "no owner expected")
+        ensure(site.errors().count("the store owner cannot be started") == 1, "the failure is said")
+        shutil.copy(helper, there)
+        until(site.starts, 40, "the supervisor's next try")
+        ensure(site.errors().count("the store owner cannot be started") == 1, "said more than once")
+        site.running()
+        site.serve()
+        # While there is none, a reload takes new settings at once.
+        site.stop()
+        site.helper = str(root / "none.exe")
+        site.write(("s",))
+        site.start()
+        ensure(site.get("gate-s") == 503 and len(site.starts()) == 1, "no owner expected")
+        site.helper = helper
+        site.write(("s", "t"))
+        graceful(site)
+        until(lambda: len(site.starts()) == 2, 5, "an owner with the new settings")
+        site.running()
+        now = site.report()
+        ensure([s["name"] for s in now["store"]] == ["s", "t"] and now["owner"][0]["config_differs"] == "0", f"new settings: {now}")
+        site.serve("s", "t")
+    finally:
+        site.stop()
+
+
 def reaped(pid):
     """Whether this process ended and its parent took its status."""
+    if WINDOWS:
+        return not alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -1173,9 +1338,6 @@ def write_without_module(site):
 
 def module_removed(args, root):
     """A hard restart into a configuration without the module, or without a store, ends the owner."""
-    if WINDOWS:
-        print("  skipped: written for Unix signals", flush=True)
-        return
     def restart():
         lines = site.errors().count("resuming normal operations")
         site.proc.send_signal(signal.SIGHUP)
@@ -1187,6 +1349,13 @@ def module_removed(args, root):
         site.serve()
         first, _ = site.running()
         write_without_module(site)
+        if WINDOWS:                                    # there is no such restart, and the module is gone at the end
+            graceful(site)
+            ensure(site.running() == (first, 1), "a restart without the module touched the owner")
+            site.stop()
+            until(lambda: not alive(first), 5, "the owner leaves with a server that does not know it")
+            ensure("event=owner_leave epoch=1" in site.events(), "planned leave")
+            return
         restart()
         ensure(not alive(first), "a hard restart without the module left the owner running")
         ensure("event=owner_leave epoch=1" in site.events() and "cause=leave" in site.events(), "planned leave")
@@ -1216,9 +1385,6 @@ def module_removed(args, root):
 
 def module_gone(args, root):
     """An owner that ends while no configuration has the module is replaced when the module is back."""
-    if WINDOWS:
-        print("  skipped: written for Unix signals", flush=True)
-        return
     def without_module():
         write_without_module(site)
         graceful(site)
@@ -1283,9 +1449,6 @@ def lost_status(args, root):
 
 def hang(args, root):
     """An owner that shows no life closes the gate and is ended."""
-    if WINDOWS:
-        print("  skipped: written for Unix signals", flush=True)
-        return
     site = Site(args, root)
     site.start()
     try:
@@ -1306,12 +1469,17 @@ def hang(args, root):
         site.serve()
         site.command("hang")
         time.sleep(1.2)                                # until the owner's main thread waits, too
-        site.proc.send_signal(signal.SIGHUP)
-        third, epoch = site.running(but=second)
-        ensure(epoch == 3 and not alive(second), "a restart with a hung owner")
-        until(lambda: answers(site, "plain") == 200, 5, "the server after a restart")
-        site.command("hang")
-        time.sleep(1.2)
+        if WINDOWS:                                    # a reload changes nothing about it
+            third = second
+            graceful(site)
+            ensure(site.get("plain") == 200 and site.get("gate-s") == 503 and alive(second), "a reload with a hung owner")
+        else:
+            site.proc.send_signal(signal.SIGHUP)
+            third, epoch = site.running(but=second)
+            ensure(epoch == 3 and not alive(second), "a restart with a hung owner")
+            until(lambda: answers(site, "plain") == 200, 5, "the server after a restart")
+            site.command("hang")
+            time.sleep(1.2)
         ensure(site.operator(timeout=10).returncode == 3, "the operator command must give up on a hung owner")
     finally:
         begin = time.monotonic()
@@ -1367,9 +1535,6 @@ def stalled(args, root):
 
 def steady(args, root):
     """The delays begin again after an owner that ran for long. The test build takes how long that is from the environment."""
-    if WINDOWS:
-        print("  skipped: written for Unix signals", flush=True)
-        return
     site = Site(args, root)
     site.env = {"REPCACHE_STAND_IN_STEADY_MS": "20000"}
     site.start()
@@ -1638,9 +1803,30 @@ def memory(args, root):
 
 
 CASES = [config_test, without_stores, closed_gate, inherited_gate, gate, single_process, one_owner, confined, relative_paths,
-         writable_page, keeps_copy, crash, steady, endpoint_taken, early_end, no_fork, module_gone, module_removed, lost_status,
+         writable_page, keeps_copy, crash, steady, endpoint_taken, early_end, no_fork, no_helper, module_gone, module_removed, lost_status,
          hang, stalled, parent_gone, graceful_stop, failed, bad_enrollment, operator, late_order, no_endpoint, shared_endpoint, slow_leave,
          command_alone, own_log, separate, group_zero, memory]
+
+
+@contextlib.contextmanager
+def limited(name, seconds):
+    """Ends the whole test when what is inside takes longer, and says where it was and what the servers logged."""
+    test = threading.get_ident()
+    def end():
+        try:
+            print(f"FAILED {name}: not done after {seconds:.0f} s, at", flush=True)
+            print("".join(traceback.format_stack(sys._current_frames()[test])), flush=True)
+            for site in Site.all:
+                site.abandon()
+        finally:
+            os._exit(1)
+    timer = threading.Timer(seconds, end)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
 
 
 def main():
@@ -1649,15 +1835,25 @@ def main():
         parser.add_argument(arg, type=Path)
     parser.add_argument("--mpm", default="event", choices=("event", "worker", "prefork"))
     parser.add_argument("--only", default="", help="cases, separated by commas")
+    parser.add_argument("--limit", type=float, default=300, help="seconds that one case may take")
     args = parser.parse_args()
     only = args.only.split(",") if args.only else [case.__name__ for case in CASES]
     unknown = set(only) - {case.__name__ for case in CASES}
     ensure(not unknown, "no such case: " + ", ".join(sorted(unknown)))
     for case in CASES:
         if case.__name__ in only:
-            with tempfile.TemporaryDirectory() as directory:
-                case(args, Path(directory))
-            print("ok", args.mpm, case.__name__, flush=True)
+            Site.all.clear()
+            begin = time.monotonic()
+            # What an end by force leaves open cannot be removed on Windows.
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=WINDOWS) as directory, limited(case.__name__, args.limit):
+                try:
+                    case(args, Path(directory))
+                except BaseException:
+                    print("FAILED", args.mpm, case.__name__, flush=True)
+                    for site in Site.all:
+                        site.abandon()
+                    raise
+            print("ok", "winnt" if WINDOWS else args.mpm, case.__name__, f"{time.monotonic() - begin:.0f} s", flush=True)
 
 
 if __name__ == "__main__":
