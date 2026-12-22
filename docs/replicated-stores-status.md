@@ -31,15 +31,18 @@ and CI lines for it on every platform. None of them has been through CI yet (see
 
 ## Continue here
 
-### 1. Check the two-server resync rules (everything in replication waits for this)
+### 1. Resync rules for one writer at a time (everything in replication waits for this)
 
-The draft is [replicated-stores-two-servers.md](replicated-stores-two-servers.md). Its author's model
-ran 108 million random and 603 million exhaustive schedules without a report. **No independent check
-has finished**, and earlier rule sets passed their author's model and then failed one, so:
+An earlier draft that let both servers write while apart failed its independent checks and is withdrawn.
+The rules are being rewritten for this behaviour:
 
-1. Have it modelled again from the text alone, by someone who has not seen the first model.
-2. Have it attacked step by step, also against the code as built.
-3. Settle the open decisions listed below.
+- While linked, both servers serve and one of them orders every write.
+- A planned stop or restart first hands the writer role to the other server.
+- While the servers are apart, only the writer changes data. The other server drains: its health page
+  answers 503 at once, it keeps answering reads, and after a drain limit it answers 503 for everything.
+- A returning server always takes a complete copy before it serves. Copies are never merged.
+
+The new rules must pass an independent model check and an attack before any code is built on them.
 
 ### 2. Peer link
 
@@ -77,17 +80,14 @@ Review of both branches as a whole, then a release candidate on a new release br
 
 ## Decisions still open
 
-| Question | Draft's choice |
-| --- | --- |
-| When both servers served apart and the link returns, may one stop serving while it takes the other's copy? | Yes, briefly. A server that kept serving could show removed records |
-| Which server's copy leads? | The one that is serving, then the one with more records, then the lower node number |
-| If that copy is cut half-way, may the server serve what it has? | Yes by default, a mix of old and new; the strict setting does not |
-| A newer version of a record does not fit during resync | The older version stays; the alternative is to drop the key |
-| Acceptance of the draft's written exceptions | Open, above all writes that exist on one server only while the other takes its copy |
+Whatever the rewritten resync rules leave to the project, once they have passed their checks.
 
 ## Decisions made
 
 - Two servers in the first release; three or more are refused with a clear error, and settings and wire format leave room for them.
 - No new executables. On Windows the owner runs as `repcache-pair.exe`; elsewhere Apache's parent forks it.
-- By default the surviving server keeps serving. A strict setting stops instead.
+- One writer at a time, as described above. A returning server answers 503 until its copy is complete,
+  and a copy that was cut short is never served.
+- If the writer is lost without a hand-over, the other server stops serving. It becomes the writer only
+  when the operator runs `serve-alone`.
 - The module contains nothing specific to any one client.
