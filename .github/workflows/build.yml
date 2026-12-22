@@ -150,6 +150,26 @@ jobs:
           name: runtime-win64
           path: runtime/
           if-no-files-found: error
+  # Beside the windows job, so that neither nears its limit. Builds with a test
+  # stand-in for the store node; nothing of it is packaged or uploaded.
+  windows-hosting:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - name: Stamp a disposable preview
+        if: inputs.preview_version != ''
+        env:
+          PREVIEW_VERSION: ${{ inputs.preview_version }}
+        shell: bash
+        run: python ci/release_version.py "$PREVIEW_VERSION"
+      - name: Install verified Apache Lounge Win64
+        run: ./ci/apache.ps1
+      - name: Host stores in Apache, Release and Debug
+        run: ./ci/windows.ps1 -Hosting
   service-test:
     needs: windows
     runs-on: windows-2022

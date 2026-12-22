@@ -514,7 +514,7 @@ def inherited_gate(args, root):
                 return site.get("plain")
             except OSError:
                 return None
-        ensure(until(answer, 15, "Apache start") == 503, "the main server's requirement was not inherited")
+        ensure(until(answer, 30 if WINDOWS else 15, "Apache start") == 503, "the main server's requirement was not inherited")
         ensure(site.get("gate-t") == 503, "a host with both")
         # Refused before any gate; the redirect to the host's error page is not.
         got = site.malformed()
@@ -1689,7 +1689,14 @@ def own_log(args, root):
         site.serve()
         ensure(site.command("fill s 8 32") == "8", "fill")     # names context-<n> and key-<n>
         log, = site.own.glob("store_*.log")
-        log.unlink()
+        for tries in range(200):
+            try:
+                log.unlink()
+                break
+            except PermissionError:                    # Windows, while the owner writes it
+                if not WINDOWS or tries == 199:
+                    raise
+                time.sleep(0.005)
         site.command(f"state s {FROZEN} {PEER_LOST}")
         until(lambda: "state=frozen" in site.events(), 3, "the log after it was removed")
         for line in site.events().splitlines():
