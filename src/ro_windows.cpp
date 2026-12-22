@@ -101,8 +101,10 @@ HANDLE start(ro_win* w, uint32_t delay, DWORD& pid) {
     return ok ? pi.hProcess : nullptr;
 }
 
-// The owner's process has ended.
-void bury(ro_win& w, ro_say say, void* arg) {
+// The owner's process has ended. True when it cannot have waited out its
+// delay: it was of another version, which ends with 2 before it reads its
+// delay, or the system could not run it and gave a status of its own.
+bool bury(ro_win& w, ro_say say, void* arg) {
     char text[200];
     DWORD code = 0;
     GetExitCodeProcess(w.owner, &code);
@@ -112,6 +114,7 @@ void bury(ro_win& w, ro_say say, void* arg) {
     ro_page_no_owner(w.page, w.epoch);
     ++w.early;
     say(arg, 1, text);
+    return code == 2 || code >= 0xC0000000u;
 }
 
 struct Supervisor { ro_win* w; ro_say say; void* arg; };
@@ -121,8 +124,9 @@ unsigned __stdcall supervise(void* p) {
     ro_win& w = *s.w;
     char text[200];
     // While there is no owner, when one is started again. An owner waits out
-    // its delay itself; an executable that ended before that does not know how
-    // to, and is not started without a pause either.
+    // its delay itself, so after a death, also one during that wait, the next
+    // starts at once and waits its own, longer one. An executable that could
+    // not have waited is started again only when the last delay is over.
     uint64_t next = w.told ? ro::mono_ms() + retry_ms : w.started + w.delay;
     for (;;) {
         const uint64_t before = ro::mono_ms();
@@ -135,8 +139,7 @@ unsigned __stdcall supervise(void* p) {
             return 0;
         }
         if (got == WAIT_OBJECT_0 + 1) {
-            bury(w, s.say, s.arg);
-            next = w.started + w.delay;
+            next = bury(w, s.say, s.arg) ? w.started + w.delay : ro::mono_ms();
             continue;
         }
         if (!w.owner) {

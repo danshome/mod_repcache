@@ -1578,14 +1578,44 @@ def group_zero(args, root):
 
 def writable_page(args, root):
     """Only the parent and the owner have a view of the states that can be written."""
-    if sys.platform != "linux" or not (args.modules / "mod_cgid.so").exists():
-        print("  skipped: needs /proc and mod_cgid", flush=True)
+    if sys.platform != "linux":
+        print("  skipped: needs /proc", flush=True)
+        return
+    if not (args.modules / "mod_cgid.so").exists():
+        print("  skipped: there is no mod_cgid", flush=True)
         return
     # The directory for core files lets a child that gave up root be read by its own account.
-    site = Site(args, root, extra=f'LoadModule cgid_module "{args.modules.resolve()}/mod_cgid.so"\nScriptSock "{root}/cgid.sock"\n'
+    sock = f"{root}/cgid.sock"
+    site = Site(args, root, extra=f'LoadModule cgid_module "{args.modules.resolve()}/mod_cgid.so"\nScriptSock "{sock}"\n'
                 f'CoreDumpDirectory "{root}"\nLogLevel notice cgid:trace1')
+    code, out = site.test()
+    if code and "mod_cgid.so" in out:
+        print("  skipped: mod_cgid cannot be loaded:", out.strip().splitlines()[0], flush=True)
+        return
+    ensure(code == 0, f"the settings: {out}")
     def daemon():
-        return int(until(lambda: re.findall(r"cgid daemon listening on .*pid (\d+)", site.errors()), 5, "the daemon")[-1])
+        """The child that listens on mod_cgid's socket, whose name gets the parent's number. Not every
+        version of Apache logs the daemon's number, and one that does must agree."""
+        def find():
+            listening = set()
+            for line in Path("/proc/net/unix").read_text().splitlines()[1:]:
+                field = line.split()                   # Num RefCount Protocol Flags Type St Inode Path
+                if len(field) == 8 and int(field[3], 16) & 0x10000 and field[7].startswith(sock + "."):
+                    listening.add(f"socket:[{field[6]}]")
+            found = [pid for pid in children() if listening & descriptors(pid)]
+            said = re.findall(r"cgid daemon listening on .*pid (\d+)", site.errors())
+            return found[0] if len(found) == 1 and (not said or int(said[-1]) == found[0]) else None
+        return until(find, 5, "the daemon")
+    def descriptors(pid):
+        """The sockets this process has open, or none when it is gone. Read as its own account, as its views are."""
+        try:
+            it = os.stat(f"/proc/{pid}")
+            account = {"user": it.st_uid, "group": it.st_gid, "extra_groups": []} if it.st_uid != os.geteuid() else {}
+            run = subprocess.run(["find", f"/proc/{pid}/fd", "-mindepth", "1", "-lname", "socket:*", "-printf", "%l\\n"],
+                                 capture_output=True, text=True, **account)
+        except FileNotFoundError:
+            return set()
+        return set(run.stdout.split())
     def views(pid):
         """How this process has the page, or None when it is gone."""
         try:
@@ -1856,7 +1886,7 @@ def main():
                 try:
                     case(args, Path(directory))
                 except BaseException:
-                    print("FAILED", args.mpm, case.__name__, flush=True)
+                    print("FAILED", "winnt" if WINDOWS else args.mpm, case.__name__, flush=True)
                     for site in Site.all:
                         site.abandon()
                     raise

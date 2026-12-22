@@ -129,7 +129,10 @@ int parent(const char* pair, const char* log, const char* endpoint, const char* 
 
 int main(int argc, char** argv) {
     if (argc == 6 && !std::strcmp(argv[1], "parent")) return parent(argv[2], argv[3], argv[4], argv[5]);
-    if (argc == 3 && !std::strcmp(argv[1], "--owner")) return 2;                 // as an older version answers what it does not know
+    if (argc == 3 && !std::strcmp(argv[1], "--owner")) {                         // as an older version answers what it does not know
+        const char* code = std::getenv("RO_WINDOWS_OWNER_EXIT");                 // or as the system ends a program it cannot run
+        return code ? static_cast<int>(std::strtoul(code, nullptr, 10)) : 2;
+    }
     CHECK(argc == 2);
     const std::string pair = argv[1], id = std::to_string(GetCurrentProcessId());
     char temp[MAX_PATH], self[MAX_PATH];
@@ -206,8 +209,10 @@ int main(int argc, char** argv) {
     CHECK(wait_for([&] { return page->epoch.load() == 2 && lives(page); }) && page->pid.load() != first);
     CHECK(said.errors == 1 && !ro::admits(view, ro::need(view, "s", false), ro::mono_ms()));
     for (uint32_t epoch : {3u, 4u}) {                                            // the second of these dies in its wait
+        const uint64_t killed = ro::mono_ms();
         CHECK(TerminateProcess(w.owner, 99));
         CHECK(wait_for([&] { return page->epoch.load() == epoch; }));
+        CHECK(ro::mono_ms() - killed < 1000);                                    // the next one starts at once, and waits itself
         Sleep(300);                                                              // launched, and waiting
     }
     ro_win_unwatch(&w);
@@ -321,6 +326,17 @@ int main(int argc, char** argv) {
     CHECK(wait_for([&] { return said.versions == 4; }, 30000) && ro::mono_ms() - begin >= 3000);   // at once, then after 1 s and 2 s
     ro_win_unwatch(&none);
     CHECK(none.early == 4 && none.delay == 4000 && !none.owner);
+    // One that the system could not run, as when a library is missing, cannot
+    // have waited either.
+    CHECK(!_putenv_s("RO_WINDOWS_OWNER_EXIT", "3221225781"));                    // 0xC0000135
+    none.early = 0;
+    said.errors = 0;
+    CHECK(ro_win_launch(&none, say, &said) && ro_win_watch(&none, say, &said));
+    const uint64_t unloadable = ro::mono_ms();
+    CHECK(wait_for([&] { return said.errors == 4; }, 30000) && ro::mono_ms() - unloadable >= 3000);
+    ro_win_unwatch(&none);
+    CHECK(none.early == 4 && none.delay == 4000 && !none.owner);
+    CHECK(!_putenv_s("RO_WINDOWS_OWNER_EXIT", ""));
     ro_win_close(&none);
 
     const std::string text = take_log(ro::wide(log));
