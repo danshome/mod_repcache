@@ -54,7 +54,7 @@ jobs:
           brew install httpd apr apr-util openssl@3
           echo "CMAKE_PREFIX_PATH=$(brew --prefix httpd):$(brew --prefix apr):$(brew --prefix apr-util):$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
           echo "$(brew --prefix httpd)/bin" >> "$GITHUB_PATH"
-      - run: bash ci/unix.sh
+      - run: bash ci/unix.sh module
       - name: Verify standalone ModSecurity enforcement
         if: runner.os == 'Linux'
         run: |
@@ -70,6 +70,46 @@ jobs:
           cmake -S . -B build/sanitize -DBUILD_HTTPD=ON -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra"
           cmake --build build/sanitize --parallel
           ctest --test-dir build/sanitize --output-on-failure
+  # Beside the unix job, so that neither nears its limit: one pass of the
+  # hosting cases waits about 8 minutes for restart pauses and hung owners, and
+  # Linux makes three. Builds with a test stand-in for the store node; nothing
+  # of it is packaged or uploaded.
+  unix-hosting:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - name: Stamp a disposable preview
+        if: inputs.preview_version != ''
+        env:
+          PREVIEW_VERSION: ${{ inputs.preview_version }}
+        shell: bash
+        run: python ci/release_version.py "$PREVIEW_VERSION"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y apache2-dev libapache2-mod-security2 libssl-dev
+      - if: runner.os == 'macOS'
+        run: |
+          brew install httpd apr apr-util openssl@3
+          echo "CMAKE_PREFIX_PATH=$(brew --prefix httpd):$(brew --prefix apr):$(brew --prefix apr-util):$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "$(brew --prefix httpd)/bin" >> "$GITHUB_PATH"
+      - name: Host stores in Apache
+        run: bash ci/unix.sh hosting
+      - name: Check the store owner's account separation
+        if: runner.os == 'Linux'
+        run: sudo python3 -B tests/hosting.py /usr/sbin/apache2 /usr/lib/apache2/modules dist-hosting --only operator,separate,memory
+      - name: Check the store owner's memory safety
+        if: runner.os == 'Linux'
+        run: |
+          cmake -S . -B build/sanitize-owner -DBUILD_HTTPD=OFF -DREPCACHE_STAND_IN=ON -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra"
+          cmake --build build/sanitize-owner --parallel
+          ctest --test-dir build/sanitize-owner -R rs_owner --output-on-failure --timeout 300
   thread-sanitizer:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -83,6 +123,9 @@ jobs:
           cmake -S . -B build/tsan -DBUILD_HTTPD=OFF -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread -g"
           cmake --build build/tsan --parallel
           ctest --test-dir build/tsan -R "rs_" --output-on-failure
+          cmake -S . -B build/tsan-owner -DBUILD_HTTPD=OFF -DREPCACHE_STAND_IN=ON -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread -g"
+          cmake --build build/tsan-owner --parallel
+          ctest --test-dir build/tsan-owner -R rs_owner --output-on-failure --timeout 300
   windows:
     outputs:
       manifest: ${{ steps.receipt.outputs.manifest }}

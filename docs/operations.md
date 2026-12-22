@@ -1,5 +1,7 @@
 # Operating a pair
 
+Replicated stores, which no released build has yet, are described in [their own guide](stores.md).
+
 ## Runtime diagnostics
 
 After RepCachePeer, optionally configure a local event file prefix and

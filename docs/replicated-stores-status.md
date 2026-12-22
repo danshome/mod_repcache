@@ -14,8 +14,8 @@ until its copy is complete. The first release supports exactly two servers.
 | `feature/replicated-store` | Store core, peer link engine (incomplete), TLS transport | `721edea`, all jobs passed |
 | `feature/apache-hosting` | All of that, plus the store owner process and its Apache side | `c233903`, all jobs passed |
 
-The commits on `feature/apache-hosting` after `c233903` hold this document and unfinished work (see
-"Apache hosting" below).
+The commits on `feature/apache-hosting` after `c233903` hold this document, the Windows side of the module
+and CI lines for it on every platform. None of them has been through CI yet (see "Apache hosting" below).
 
 ## What is done
 
@@ -25,8 +25,9 @@ The commits on `feature/apache-hosting` after `c233903` hold this document and u
   to be replaced by the two-server rules.
 - **Transport** (`src/stream.*`, `src/poll.hpp`, `src/socket.cpp`): complete, tested on Linux, Windows and macOS.
 - **Store owner process** (`src/ro_*`, `src/mod_stores.*`): complete on Linux with a stand-in for the
-  store node. The Windows owner process passes its own tests in CI, outside Apache. Not yet run on macOS.
-  Build it with `-DREPCACHE_STAND_IN=ON`.
+  store node. The Windows owner process passes its own tests in CI, outside Apache. In Apache on Windows
+  and on macOS it has not run yet. Build it with `-DREPCACHE_STAND_IN=ON`; user documentation is
+  [stores.md](stores.md).
 
 ## Continue here
 
@@ -48,12 +49,21 @@ all of it.
 
 ### 3. Apache hosting
 
-- **Windows side of the module:** started, not finished and not reviewed. `src/ro_win.c`, `src/ro_windows.*`,
-  `src/ro_host.cpp` and the matching tests. It builds on Linux and the 25 CTest tests pass there. The changed
-  `tests/hosting.py` was not run, and nothing of it was compiled or run on Windows.
-- **Still to do for it:** CI lines that run `tests/hosting.py` on Windows, then a review.
-- **Next:** `tests/hosting.py` in the Linux and macOS CI jobs, a refusal of more than one peer in the
-  configuration test, and user documentation.
+As of 2026-12-22:
+
+- **Windows side of the module** (`src/ro_win.c`, `src/ro_windows.*`): built. It was compiled with MinGW and
+  run under Wine as far as Wine allows, never with MSVC or on Windows. A CI job of its own,
+  `windows-hosting`, runs `ci/windows.ps1 -Hosting`: the stand-in build and `tests/hosting.py`, every case
+  in Release and a chosen set in Debug.
+- **More than one peer** is refused by the configuration test, which says that this release supports
+  exactly two servers. The settings format keeps its member list for later.
+- **Linux and macOS CI:** a job of its own, `unix-hosting`, beside `unix`, runs `ci/unix.sh hosting`: the
+  stand-in build, its CTest tests and `tests/hosting.py` on event, worker and prefork (event only on
+  macOS). On Linux it then runs the account cases as root and the owner's tests under ASan with UBSan; the
+  `thread-sanitizer` job runs them under TSan. Its limit is 45 minutes; in the lab the three passes took
+  about 24 minutes. The packager refuses a stand-in build.
+- **User documentation:** [stores.md](stores.md), linked from the operating guide.
+- **Next:** push for CI, read the first Windows and macOS results, then a review of the whole hosting work.
 - **After the peer link:** swap the stand-in for the real node, test two real servers in Apache, packaging.
 
 ### 4. Client interface

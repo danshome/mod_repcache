@@ -45,6 +45,9 @@ def package(dist, output):
                 raise ValueError(f"Invalid input for {entry}")
             if entry.startswith("Release/"):
                 verify_windows(data)
+                # A build that hosts the test stand-in for the store node.
+                if b"REPCACHE_STAND_IN" in data:
+                    raise ValueError("A test build cannot be packaged")
             info = zipfile.ZipInfo(entry)
             info.create_system = 3
             info.external_attr = 0o100644 << 16

@@ -52,4 +52,16 @@ if __name__=="__main__":
         with zipfile.ZipFile(first) as z:
             if len(z.namelist())!=5 or any("Debug" in s for s in z.namelist()):
                 raise RuntimeError("Unexpected runtime contents")
+        # The module and the program that runs the owner on Windows both carry
+        # the mark of a build with the test stand-in.
+        for fn in ("mod_repcache.so","repcache-pair.exe"):
+            marked=dist/"Release/bin"/fn
+            marked.write_bytes(image(0x4160)+b"\0REPCACHE_STAND_IN\0")
+            try:
+                module.package(dist,root/"third")
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError("Packager accepted a test build")
+            marked.write_bytes(image(0x4160))
     print("Runtime allowlist, determinism and required Windows protections passed")
