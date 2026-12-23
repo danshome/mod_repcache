@@ -56,7 +56,7 @@ server's health paths and its own.
 | `RepCacheNodeOperator <account>` | Unix only. The one account that may use the operator command, written the same way. May be root | the account that starts Apache |
 | `RepCacheNodeHelper <path>` | Windows only. The program that runs the owner | `repcache-pair.exe` beside `httpd.exe` |
 | `<RepCacheStore name>` | One store. A name is 1 to 64 of `A-Za-z0-9_.-`; a node holds at most 256 stores | |
-| `RepCacheRequire <store> [client]` | 503 unless the store serves and, with `client`, a client is attached. Repeatable | none |
+| `RepCacheRequire <store> [client]` | 503 unless the store serves, or drains within its drain limit, and, with `client`, a client is attached. Repeatable | none |
 | `RepCacheHealthPath <path>` | A path that the load balancer checks: 503 unless every store the host requires serves fully. Only in a host that requires a store. Repeatable, at most 16 in a host with the main server's. See [Health path and draining](#health-path-and-draining) | none |
 
 Inside `<RepCacheStore>`:
@@ -126,7 +126,8 @@ account.
 `RepCacheRequire` is checked before any other module sees the request. It reads the shared page and
 nothing else: no lock, no file and no call to the owner, so a worker never waits for it. Without a page,
 with a heartbeat older than 2 s, with an unknown store or an unknown state it answers
-`503 store not ready`. A host without `RepCacheRequire` is not touched.
+`503 store not ready`. A store that drains is admitted until its drain limit, except on a health path: see
+[Health path and draining](#health-path-and-draining). A host without `RepCacheRequire` is not touched.
 
 Known limits:
 
@@ -159,35 +160,38 @@ RepCacheNodeTiming drain 60000
 unless every store the host requires serves fully, with a live owner. A store that drains, joins, is
 frozen or has failed closes it at once. Otherwise the request goes on like any other and reaches the page
 behind it, which may be a page of a backend. The check is made where the gate is made, so a refused
-request never reaches the backend. Point the load balancer's health check at this path, and it stops
-sending new connections to the node as soon as a store there drains.
+request never reaches the backend. Point the load balancer's health check at this path, and set the load
+balancer so that a node that fails the check gets no new clients but keeps those it has. Make the drain
+limit longer than the time the load balancer takes to notice, plus the time clients need to finish.
 
-- It must be a path on a host that requires a store. The configuration test refuses `RepCacheHealthPath`
-  in a host, or in the main server, without `RepCacheRequire`, because nothing would ever close it there.
+- `RepCacheHealthPath` needs a host that requires a store. The configuration test refuses it in a host, or
+  in the main server, without `RepCacheRequire`, because nothing would ever close it there.
 - The load balancer's check must send the name of that host, in the `Host` header and, over TLS, as the
   server name. Apache gives an HTTP/1.0 request without a `Host` header, or a request with a name that no
   host has, to the first virtual host of the address, and there the path is an ordinary page that may
   answer 200. It answers an HTTP/1.1 request without a `Host` header with 400.
-- It is matched against the path of the request as it was received (on Windows with `\` already turned
-  into `/`): exactly, by case, and before Apache decodes it or takes out `.` and `..` segments. A query is not part of the path. `/Health.html`,
-  `/%68ealth.html` or `/x/../health.html` is another path, and an ordinary gated page. Give the load
-  balancer the path exactly as it is written here.
+- It is matched against the path of the request as it was received, except that Apache has already made
+  leading slashes one and, on Windows, turned `\` into `/`: exactly, by case, and before Apache decodes it
+  or takes out `.` and `..` segments. A query is not part of the path. `/Health.html`, `/%68ealth.html` or
+  `/x/../health.html` is another path, and an ordinary gated page. Name the path that the load balancer
+  asks for, exactly as it sends it, not one that a redirect or rewrite leads to.
 - A path is 1 to 1024 bytes and begins with `/`. It has only ASCII letters, digits and
   `/-._~!$&'()*+,;=:@`, no `.` or `..` segment, and no empty segment except at the end: `/a/` is taken,
   `//a` and `/a//b` are not. The configuration test refuses any other path, on every platform: a client, a
   proxy or Apache may change it on the way, and then it would be judged as an ordinary page.
 - A host may have up to 16, counting those of the main server.
 
-**Draining.** The store node puts a store into draining; neither Apache nor the owner does. The node of
-this release never does: it does so from the release that adds replication.
+**Draining.** Only the store node puts a store into draining; neither Apache nor the owner does. Nothing in
+this repository does so yet except the test stand-in, so the 503 of a draining node cannot be seen on real
+servers until there is replication.
 
 While a store drains, the other gated requests of the hosts that require it keep working
 until the drain limit, `RepCacheNodeTiming drain`, has passed since the store began to drain. After that
 they answer 503 too. The owner writes the moment the store began to drain into the shared page, so every
 worker closes at the same moment, also the workers that a graceful reload starts. The limit is the one the
 running owner was started with: like the other store settings, a new value takes effect at a full restart.
-A store that serves again opens every path, and a later drain has its own limit. A store that joins or has
-failed answers 503 on every path at once, as before.
+A store that serves again opens every path, and a later drain has its own limit. A store that joins, is
+frozen or has failed answers 503 on every gated path at once.
 
 `report` shows the limit as `drain_ms` on the `owner` line, and a draining store as `state=draining` with
 `drain_left_ms`, the time until its gated requests answer 503; 0 once they do. The owner's log has the
@@ -200,6 +204,9 @@ not in between, with the name of the host that has the directive:
 ```sh
 curl -s -o /dev/null -w '%{http_code}\n' --resolve www.example.com:443:127.0.0.1 https://www.example.com/health.html
 ```
+
+In place of `127.0.0.1` use an address that the virtual host listens on. On Windows use `curl.exe` and
+`-o NUL`.
 
 The node that serves fully answers 200. On the node that is not the writer, while it drains, the same
 command answers 503, `report` there shows the store `draining`, and an ordinary page of the host still
