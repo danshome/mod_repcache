@@ -116,14 +116,16 @@ public:
         std::vector<std::string> lines;
         {
             std::lock_guard<std::mutex> guard(mutex_);
-            const uint64_t limit = page_.drain_ms.load();
             for (unsigned i = 0; i < page_.stores && i < config_.node.spec.stores.size(); ++i) {
-                const uint64_t since = page_.slot[i].drain_since.load();
-                if (page_.slot[i].state.load() != static_cast<uint8_t>(rl::State::draining) || !since || passed_[i] == since ||
-                    now < since || now - since < limit)
+                const Slot& s = page_.slot[i];
+                const uint64_t since = s.drain_since.load();
+                // Without a start no drain began, so none has passed.
+                if (s.state.load() != static_cast<uint8_t>(rl::State::draining) || !since || passed_[i] == since ||
+                    drain_left(page_, s, now))
                     continue;
                 passed_[i] = since;
-                lines.push_back("event=drain_passed store=" + config_.node.spec.stores[i].name + " drain_ms=" + std::to_string(limit));
+                lines.push_back("event=drain_passed store=" + config_.node.spec.stores[i].name +
+                                " drain_ms=" + std::to_string(page_.drain_ms.load()));
             }
         }
         for (const auto& l : lines) log_.line(l);
@@ -189,11 +191,8 @@ std::string describe(const rl::Report& r, const Page& page) {
         const auto& s = r.stores[i];
         out << "store name=" << s.name << " state=" << state_name(s.state) << " cause=" << cause_name(s.reason)
             << " records=" << s.records << " attached=" << (i < page.stores ? page.slot[i].attached.load() : 0);
-        if (s.state == rl::State::draining) {   // how long its gate stays open; 0 once it has closed
-            const uint64_t since = i < page.stores ? page.slot[i].drain_since.load() : 0, now = mono_ms();
-            const uint64_t limit = page.drain_ms.load(), gone = now > since ? now - since : 0;
-            out << " drain_left_ms=" << (since && gone < limit ? limit - gone : 0);
-        }
+        if (s.state == rl::State::draining)     // how long its gate stays open; 0 once it has closed
+            out << " drain_left_ms=" << (i < page.stores ? drain_left(page, page.slot[i], mono_ms()) : 0);
         out << " corrupt=" << s.corrupt << " merge_refused=" << s.merge_refused << " merge_invalid=" << s.merge_invalid
             << " commits=" << s.commits << " aborts=" << s.aborts << " in_doubt=" << s.in_doubt
             << " link_allowance=" << s.link.allowance << " link_fixed=" << s.link.fixed << " link_used=" << s.link.used

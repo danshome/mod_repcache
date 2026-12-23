@@ -8,6 +8,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef REPCACHE_STAND_IN
+#include <cstdlib>
+#include <fstream>
+#endif
 
 #include "ro_config.hpp"
 #include "ro_page.hpp"
@@ -37,6 +41,14 @@ const ro::Page* page(const ro_page* p) { return reinterpret_cast<const ro::Page*
 std::vector<std::string> words(int argc, const char* const* argv) { return {argv, argv + argc}; }
 template <class F> const char* guarded(ro_builder* b, F f) {
     try { return b->keep(f()); } catch (...) { return "out of memory"; }
+}
+// Whether every need is met, all at the time of the call.
+int all_meet(const ro_page* p, const ro_need* needs, int count, bool (*meets)(const ro::Page*, const ro::Need&, uint64_t)) {
+    if (!p) return 0;
+    const uint64_t now = ro::mono_ms();
+    for (int i = 0; i < count; ++i)
+        if (!meets(page(p), reinterpret_cast<const ro::Need&>(needs[i]), now)) return 0;
+    return 1;
 }
 }  // namespace
 
@@ -135,22 +147,19 @@ void ro_need_set(ro_need* n, const ro_page* p, const char* name, int client) {
     const ro::Need made = ro::need(page(p), name, client != 0);
     std::memcpy(n, &made, sizeof *n);
 }
-int ro_admits(const ro_page* p, const ro_need* needs, int count) {
-    if (!p) return 0;
-    const uint64_t now = ro::mono_ms();
-    for (int i = 0; i < count; ++i)
-        if (!ro::admits(page(p), reinterpret_cast<const ro::Need&>(needs[i]), now)) return 0;
-    return 1;
-}
-int ro_healthy(const ro_page* p, const ro_need* needs, int count) {
-    if (!p) return 0;
-    const uint64_t now = ro::mono_ms();
-    for (int i = 0; i < count; ++i)
-        if (!ro::healthy(page(p), reinterpret_cast<const ro::Need&>(needs[i]), now)) return 0;
-    return 1;
-}
-const char* ro_health_path(const char* path) {
-    try { return ro::health_path(path).empty() ? nullptr : ro::bad_health_path; } catch (...) { return "out of memory"; }
-}
+int ro_admits(const ro_page* p, const ro_need* needs, int count) { return all_meet(p, needs, count, ro::admits); }
+int ro_healthy(const ro_page* p, const ro_need* needs, int count) { return all_meet(p, needs, count, ro::healthy); }
+const char* ro_health_path(const char* path) { return ro::health_path(path); }
 uint64_t ro_mono_ms(void) { return ro::mono_ms(); }
+#ifdef REPCACHE_STAND_IN
+unsigned ro_test_layout(unsigned own) {
+    try {
+        const char* name = std::getenv("REPCACHE_STAND_IN_LAYOUT");
+        if (!name) return own;
+        std::ifstream file(name);
+        unsigned given = 0;
+        return file >> std::hex >> given ? given : own;
+    } catch (...) { return own; }
+}
+#endif
 }

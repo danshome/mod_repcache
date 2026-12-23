@@ -50,6 +50,9 @@ uint64_t mono_ms();                      // the same clock in every process of t
 void lay_out(Page&, const std::vector<std::string>& names, uint32_t epoch);   // new settings: names and all
 void no_owner(Page&, uint32_t epoch);    // no life, no states; names, magic and differs stay
 Need need(const Page*, std::string_view name, bool client);
+// Milliseconds until the gate of a store that drains closes; 0 when it is
+// closed. The caller knows that the store drains.
+uint64_t drain_left(const Page&, const Slot&, uint64_t now_ms);
 // Both false for a null page and without a live owner. admits is the gate's:
 // a store that serves, or one that drains and began less than drain_ms ago.
 // healthy is the health path's: a store that serves, and nothing else.

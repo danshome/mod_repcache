@@ -168,15 +168,14 @@ sending new connections to the node as soon as a store there drains.
   server name. Apache gives an HTTP/1.0 request without a `Host` header, or a request with a name that no
   host has, to the first virtual host of the address, and there the path is an ordinary page that may
   answer 200. It answers an HTTP/1.1 request without a `Host` header with 400.
-- It is matched against the path of the request as it was received: exactly, by case, and before Apache
-  decodes it or takes out `.` and `..` segments. A query is not part of the path. `/Health.html`,
+- It is matched against the path of the request as it was received (on Windows with `\` already turned
+  into `/`): exactly, by case, and before Apache decodes it or takes out `.` and `..` segments. A query is not part of the path. `/Health.html`,
   `/%68ealth.html` or `/x/../health.html` is another path, and an ordinary gated page. Give the load
   balancer the path exactly as it is written here.
-- A path is 1 to 1024 bytes and begins with `/` but not `//`. It has no `.` or `..` segment, and no `%`,
-  `\`, space, control character, `?`, `#` or byte above 126. Apache folds a leading `//` before the check,
-  clients and proxies may decode escapes or take out dot segments, and Apache on Windows turns `\` into
-  `/`, so a request might never match such a path as it is written; the configuration test refuses it, on
-  every platform.
+- A path is 1 to 1024 bytes and begins with `/`. It has only ASCII letters, digits and
+  `/-._~!$&'()*+,;=:@`, no `.` or `..` segment, and no empty segment except at the end: `/a/` is taken,
+  `//a` and `/a//b` are not. The configuration test refuses any other path, on every platform: a client, a
+  proxy or Apache may change it on the way, and then it would be judged as an ordinary page.
 - A host may have up to 16, counting those of the main server.
 
 **Draining.** The store node puts a store into draining; neither Apache nor the owner does. The node of

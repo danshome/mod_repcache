@@ -33,6 +33,11 @@ def ensure(check, message):
         raise RuntimeError(message)
 
 
+def health_paths(count, prefix=""):
+    """That many RepCacheHealthPath lines, each after a line's end."""
+    return "".join(f"\nRepCacheHealthPath /{prefix}{n}" for n in range(count))
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -428,12 +433,12 @@ def config_test(args, root):
                          ({"stores": ("s",), "extra": "<Location />\nRepCacheHealthPath /h\n</Location>"}, "RepCacheHealthPath"),
                          # Apache folds a leading //, and clients and proxies may decode escapes or take out dot segments.
                          # On Windows Apache turns a backslash into /. Its configuration parser keeps a single one inside a word.
-                         *(({"stores": ("s",), "extra": "RepCacheRequire s\nRepCacheHealthPath " + path}, "begins with / but not //")
+                         *(({"stores": ("s",), "extra": "RepCacheRequire s\nRepCacheHealthPath " + path}, "has no . or .. segment and no empty one")
                            for path in ("//health", "/./health", "/a/../health", "/health/.", "/%68ealth", "/a\\health")),
-                         ({"stores": ("s",), "extra": "RepCacheRequire s" + "".join(f"\nRepCacheHealthPath /{n}" for n in range(17))},
+                         ({"stores": ("s",), "extra": "RepCacheRequire s" + health_paths(17)},
                           "RepCacheHealthPath takes at most 16 paths in one host"),
-                         ({"stores": ("s",), "extra": "RepCacheRequire s" + "".join(f"\nRepCacheHealthPath /{n}" for n in range(9)) +
-                           "\n<VirtualHost *:1>" + "".join(f"\nRepCacheHealthPath /v{n}" for n in range(8)) + "\n</VirtualHost>"},
+                         ({"stores": ("s",), "extra": "RepCacheRequire s" + health_paths(9) + "\n<VirtualHost *:1>" + health_paths(8, "v") +
+                           "\n</VirtualHost>"},
                           "a host has 17 health paths with those of the main server; at most 16 are taken"),
                          ({"stores": ("s",), "node": "RepCacheNodeTiming drain 0"}, "drain takes milliseconds from 1 to 3600000"),
                          ({"stores": ("s",), "node": "RepCacheNodeTiming drain 5\nRepCacheNodeTiming drain 6"}, "drain is given twice"),
@@ -503,13 +508,11 @@ def config_test(args, root):
     code, out = site.test()
     ensure(code == 0, "sound health paths refused: " + out)
     # Sixteen in one host, and sixteen with the main server's.
-    site.write(("s",), extra="RepCacheRequire s" + "".join(f"\nRepCacheHealthPath /{n}" for n in range(8)) + "\n<VirtualHost *:1>" +
-               "".join(f"\nRepCacheHealthPath /v{n}" for n in range(8)) + "\n</VirtualHost>\n<VirtualHost *:2>\nRepCacheRequire s" +
-               "".join(f"\nRepCacheHealthPath /w{n}" for n in range(8)) + "\n</VirtualHost>")
+    site.write(("s",), extra="RepCacheRequire s" + health_paths(8) + "\n<VirtualHost *:1>" + health_paths(8, "v") +
+               "\n</VirtualHost>\n<VirtualHost *:2>\nRepCacheRequire s" + health_paths(8, "w") + "\n</VirtualHost>")
     code, out = site.test()
     ensure(code == 0, "sixteen health paths refused: " + out)
-    site.write(("s",), extra="<VirtualHost *:1>\nRepCacheRequire s" + "".join(f"\nRepCacheHealthPath /{n}" for n in range(16)) +
-               "\n</VirtualHost>")
+    site.write(("s",), extra="<VirtualHost *:1>\nRepCacheRequire s" + health_paths(16) + "\n</VirtualHost>")
     code, out = site.test()
     ensure(code == 0, "sixteen health paths of one host refused: " + out)
 

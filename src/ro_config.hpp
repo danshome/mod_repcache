@@ -25,12 +25,9 @@ struct HostConfig {
     uint32_t drain_ms = 60000;
 };
 std::string encode(const HostConfig&);
-// "", or bad_health_path: a path that a request line can carry exactly as
-// written, and that Apache does not change before the gate compares it.
-constexpr const char* bad_health_path =
-    "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with / but not //, has no . or .. segment and has no %, \\, "
-    "space, control character, ?, # or byte above 126";
-std::string health_path(const std::string& path);
+// Null when a request can carry the path exactly as written and nothing on the
+// way to the gate changes it; otherwise what is wrong, a text that stays.
+const char* health_path(std::string_view path) noexcept;
 bool decode(std::string_view, HostConfig&);      // false, and the result unspecified, for anything encode did not make
 
 // Collects directives. Every call returns "" or what is wrong with it.

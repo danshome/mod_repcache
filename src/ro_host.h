@@ -52,6 +52,11 @@ int ro_healthy(const ro_page *, const ro_need *, int count);                    
 /* NULL, or why this cannot be a health path */
 const char *ro_health_path(const char *path);
 uint64_t ro_mono_ms(void);
+#ifdef REPCACHE_STAND_IN
+/* A test runs this build as another version of the module: the hex number in
+ * the file that REPCACHE_STAND_IN_LAYOUT names, or own when there is none. */
+unsigned ro_test_layout(unsigned own);
+#endif
 #ifndef _WIN32
 /* Runs in the forked child and ends the process. handover is the owner's end
  * of a socket pair on which the parent can send an endpoint, or -1. */

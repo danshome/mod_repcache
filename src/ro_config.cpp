@@ -341,23 +341,22 @@ std::string Builder::finish() {
     return {};
 }
 
-std::string health_path(const std::string& path) {
+const char* health_path(std::string_view path) noexcept {
     // A path that no request matches would answer as any other page, 200 also
-    // while a store drains. A request's path never holds a space, a query or a
-    // fragment. Apache folds a leading //, and clients and proxies may decode
-    // escapes or take out . and .. segments, so none of those is taken either.
-    // Apache on Windows turns every \ into / before the gate, so no platform
-    // takes a \.
-    const bool fits = !path.empty() && path.size() <= 1024 && path[0] == '/' && path.compare(0, 2, "//") &&
-                      std::all_of(path.begin(), path.end(),
-                                  [](char c) { return c > 32 && c < 127 && c != '?' && c != '#' && c != '%' && c != '\\'; });
-    if (!fits) return bad_health_path;
-    for (size_t at = 0; at != std::string::npos; at = path.find('/', at + 1)) {
-        const size_t end = std::min(path.find('/', at + 1), path.size());
-        const std::string_view segment = std::string_view(path).substr(at + 1, end - at - 1);
-        if (segment == "." || segment == "..") return bad_health_path;
+    // while a store drains. So only the characters that RFC 3986 allows in a
+    // path are taken, without %: a client, a proxy or Apache may change any
+    // other, an escape, an empty segment or a . or .. one on the way.
+    constexpr std::string_view allowed = "/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@";
+    constexpr const char* wrong =
+        "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with /, has no . or .. segment and no empty one except "
+        "at the end, and has only letters, digits and /-._~!$&'()*+,;=:@";
+    if (path.empty() || path.size() > 1024 || path[0] != '/' || path.find_first_not_of(allowed) != path.npos) return wrong;
+    for (size_t at = 0, end; at < path.size(); at = end) {
+        end = std::min(path.find('/', at + 1), path.size());
+        const std::string_view segment = path.substr(at + 1, end - at - 1);
+        if (segment == "." || segment == ".." || (segment.empty() && end < path.size())) return wrong;
     }
-    return {};
+    return nullptr;
 }
 
 std::string explain(const rl::StoreSpec& s, const rl::Timing& t, size_t members) {

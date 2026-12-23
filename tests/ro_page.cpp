@@ -118,6 +118,24 @@ int main() {
         CHECK(!gate(da, 10000) && !gate(da, 9990));
         d.drain_ms.store(3000);
         CHECK(gate(da, 10000));
+
+        // The time left, which the gate, the report and the owner's log share.
+        auto left = [&](uint64_t since, uint32_t limit, uint64_t now) {
+            d.slot[0].drain_since.store(since);
+            d.drain_ms.store(limit);
+            const uint64_t ms = ro::drain_left(d, d.slot[0], now);
+            CHECK(gate(da, now) == (ms > 0));
+            return ms;
+        };
+        CHECK(left(10000, 3000, 10000) == 3000 && left(10000, 3000, 11000) == 2000);
+        CHECK(left(10000, 3000, 12999) == 1 && left(10000, 3000, 13000) == 0 && left(10000, 3000, 13001) == 0);
+        CHECK(left(0, 3000, 10000) == 0 && left(0, 3000, 1) == 0);          // no start, also while the clock is young
+        CHECK(left(10000, 0, 10000) == 0 && left(10000, 0, 9990) == 0);     // no limit
+        CHECK(left(10000 + ro::stale_ms + 1, 3000, 10000) == 0);            // a start too far ahead
+        CHECK(left(10000 + ro::stale_ms, 3000, 10000) == ro::stale_ms + 3000);
+        CHECK(left(10000, 3000, 9990) == 3010);                             // one just ahead
+        CHECK(left(10000, UINT32_MAX, 10001) == uint64_t{UINT32_MAX} - 1);
+        CHECK(left(10000, 3000, 10000) == 3000);
         for (int s = 0; s < 256; ++s) {                                     // a start opens nothing but draining
             d.slot[0].state.store(static_cast<uint8_t>(s));
             CHECK(gate(da, 11000) == (s == serving || s == draining));

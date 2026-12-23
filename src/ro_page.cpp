@@ -63,15 +63,16 @@ Need need(const Page* p, std::string_view name, bool client) {
     if (p) n.slot = find(*p, n.name);
     return n;
 }
-namespace {
-// Whether a draining store still admits. The start is written before the
-// state, so a state of draining comes with its start. No start, no limit or a
-// start too far ahead to be of this clock: as if the limit had passed.
-bool still_drains(const Page& p, const Slot& s, uint64_t now_ms) {
+// The start is written before the state, so a state of draining comes with its
+// start. No start, no limit or a start too far ahead to be of this clock: as
+// if the limit had passed.
+uint64_t drain_left(const Page& p, const Slot& s, uint64_t now_ms) {
     const uint64_t since = s.drain_since.load(std::memory_order_acquire), limit = p.drain_ms.load(std::memory_order_acquire);
-    if (!since || !limit || since > now_ms + stale_ms) return false;
-    return now_ms <= since || now_ms - since < limit;
+    if (!since || !limit || since > now_ms + stale_ms) return 0;
+    const uint64_t end = since + limit;
+    return end > now_ms ? end - now_ms : 0;
 }
+namespace {
 bool judge(const Page* p, const Need& n, uint64_t now_ms, bool health) {
     if (!p || !n.name[0] || p->magic.load(std::memory_order_acquire) != page_magic || p->version != page_version ||
         p->bytes != sizeof(Page) || p->stores > max_stores)
@@ -90,7 +91,7 @@ bool judge(const Page* p, const Need& n, uint64_t now_ms, bool health) {
     const Slot& s = p->slot[slot];
     const uint8_t state = s.state.load(std::memory_order_acquire);
     // rl::State::serving, or rl::State::draining for the gate only
-    if (state != 2 && (health || state != 4 || !still_drains(*p, s, now_ms))) return false;
+    if (state != 2 && (health || state != 4 || !drain_left(*p, s, now_ms))) return false;
     if (n.client && s.attached.load(std::memory_order_acquire) == 0) return false;
     std::atomic_thread_fence(std::memory_order_acquire);
     return p->epoch.load(std::memory_order_relaxed) == epoch;

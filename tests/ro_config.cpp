@@ -182,9 +182,9 @@ int main() {
         CHECK(bytes != ro::encode(plain.config) && ro::decode(bytes, out) && out.drain_ms == 2500 && same(out, b.config));
     }
     {   // a health path is a path as a request carries it, and that Apache keeps as it is until the gate
-        for (const char* good : {"/", "/health.html", "/a/b/c", "/Health", "/a;b=c", "/a//b", "/a/", "/.well-known/health", "/a.",
-                                 "/..a", "/a../b", "/...", "/a/.b/c"})
-            CHECK(ro::health_path(good).empty());
+        for (const char* good : {"/", "/health.html", "/a/b/c", "/Health", "/a;b=c", "/a/", "/.well-known/health", "/a.",
+                                 "/..a", "/a../b", "/...", "/a/.b/c", "/-._~!$&'()*+,;=:@/azAZ09"})
+            CHECK(!ro::health_path(good) && !ro_health_path(good));
         for (const std::string& bad : {std::string(), std::string("health"), std::string("*"), std::string("http://x/health"),
                                        std::string("/a b"), std::string("/a?b"), std::string("/a#b"), std::string("/a\tb"),
                                        std::string("/a\x7f"), std::string("/a\0b", 4), std::string("/\xc3\xa9"), "/" + std::string(1024, 'a'),
@@ -192,10 +192,17 @@ int main() {
                                        std::string("/./x"), std::string("/../x"), std::string("/a/./b"), std::string("/a/../b"),
                                        std::string("/a/."), std::string("/a/.."), std::string("/a/./"), std::string("/%7Ehealth"),
                                        std::string("/%"), std::string("/a%2Fb"), std::string("/?"), std::string("/#"),
-                                       std::string("/a\\b"), std::string("/a\\..\\b")})
-            CHECK(ro::health_path(bad) == "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with / but not //, has no . "
-                                          "or .. segment and has no %, \\, space, control character, ?, # or byte above 126");
-        CHECK(ro::health_path("/" + std::string(1023, 'a')).empty());
+                                       std::string("/a\\b"), std::string("/a\\..\\b"), std::string("/a//b"), std::string("/a//"),
+                                       std::string("/a{b"), std::string("/a|b"), std::string("/a}b"), std::string("/a\"b"),
+                                       std::string("/a<b"), std::string("/a>b"), std::string("/a[b"), std::string("/a]b"),
+                                       std::string("/a^b"), std::string("/a`b")}) {
+            const char* wrong = ro::health_path(bad);
+            CHECK(wrong && std::string(wrong) == "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with /, has no . or .. "
+                                                 "segment and no empty one except at the end, and has only letters, digits and "
+                                                 "/-._~!$&'()*+,;=:@");
+        }
+        CHECK(!ro::health_path("/" + std::string(1023, 'a')));
+        CHECK(ro_health_path("/a//b") && std::strstr(ro_health_path("/a//b"), "RepCacheHealthPath takes a path"));
     }
     {   // the server takes one peer at most, whatever the settings can hold
         for (int peers = 0; peers < 4; ++peers) {

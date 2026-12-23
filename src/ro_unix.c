@@ -16,7 +16,6 @@
 #include <grp.h>
 #include <pwd.h>
 #include <signal.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -41,21 +40,9 @@ static uint64_t steady_ms(void) {
     return given ? strtoull(given, NULL, 10) : 60000;
 }
 #define STEADY_MS steady_ms()
-/* A test runs this build as another version of the module: while the file that
- * REPCACHE_STAND_IN_LAYOUT names holds a number, a configuration takes that
- * one for its layout. */
-static unsigned test_layout;
-static void take_layout(void) {
-    const char *name = getenv("REPCACHE_STAND_IN_LAYOUT");
-    FILE *file = name ? fopen(name, "r") : NULL;
-    unsigned given = 0;
-    if (file) {
-        if (fscanf(file, "%x", &given) != 1) given = 0;
-        fclose(file);
-    }
-    test_layout = given ? given : THIS_LAYOUT;
-}
+static unsigned test_layout;       /* read again for each configuration */
 #define LAYOUT test_layout
+#define take_layout() ((void)(test_layout = ro_test_layout(THIS_LAYOUT)))
 #else
 #define STEADY_MS 60000            /* an owner that ran this long did not fail at its start */
 #define LAYOUT THIS_LAYOUT
