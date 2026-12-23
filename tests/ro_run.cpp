@@ -388,6 +388,81 @@ int main() {
     CHECK(std::string(ro::cause_name(rl::Cause::shape_tolerance)) == "shape_tolerance");
     CHECK(std::string(ro::cause_name(rl::Cause::by_operator)) == "by_operator" && std::string(ro::cause_name(rl::Cause::pin)) == "pin");
     CHECK(std::string(ro::cause_name(static_cast<rl::Cause>(200))) == "unknown" && std::string(ro::state_name(rl::State::frozen)) == "frozen");
+    CHECK(std::string(ro::state_name(rl::State::draining)) == "draining" &&
+          std::string(ro::state_name(static_cast<rl::State>(5))) == "unknown");
+    {   // draining: the owner writes when it began, once, and the limit it runs with; the report and the log follow it
+        const fs::path own = dir / "drain";
+        fs::create_directory(own);
+        ro::HostConfig c = config(own, "");
+        c.drain_ms = 400;
+        const std::string control = (own / "control").string();
+        std::ofstream(control) << "0 none\n";
+#ifdef _WIN32
+        CHECK(_putenv_s("REPCACHE_STAND_IN", control.c_str()) == 0);
+#else
+        CHECK(setenv("REPCACHE_STAND_IN", control.c_str(), 1) == 0);
+#endif
+        ro::Page page{};
+        ro::lay_out(page, {"s"}, 9);
+        const ro::Need s = ro::need(&page, "s", false);
+        std::atomic<bool> stop{false};
+        Seen idle;
+        const ro::Life life = life_of(9, stop);
+        std::thread owner([&] { ro::run(c, page, std::make_unique<Idle>(idle), nullptr, life); });
+        CHECK(wait_for([&] { return idle.ready && page.slot[0].state.load() == 1; }));
+        CHECK(page.drain_ms.load() == 400);
+        int number = 0;
+        // One line to the stand-in, and its answer; empty when it gave none.
+        auto tell = [&](const std::string& line, int ms) {
+            const std::string n = std::to_string(++number);
+            std::ofstream(control, std::ios::trunc) << n << ' ' << line << '\n';
+            std::string got;
+            wait_for([&] {
+                std::ifstream in(control + ".reply");
+                std::string k;
+                return in >> k && k == n && std::getline(in, got);
+            }, ms);
+            return got;
+        };
+        // What the file holds when the stand-in first looks is not carried out.
+        CHECK(wait_for([&] { return !tell("ping", 200).empty(); }));
+        CHECK(ro::answer("serve-alone", "uid:0", true, idle.control) == "ok\nend\n");
+        CHECK(page.slot[0].state.load() == 2 && page.slot[0].drain_since.load() == 0 && ro::healthy(&page, s, ro::mono_ms()));
+        const uint64_t before = ro::mono_ms();
+        CHECK(tell("drain t", 5000) == " no store" && page.slot[0].state.load() == 2);
+        CHECK(tell("drain s", 5000) == " ok");
+        const uint64_t after = ro::mono_ms(), since = page.slot[0].drain_since.load();
+        CHECK(page.slot[0].state.load() == 4 && page.slot[0].cause.load() == static_cast<uint8_t>(rl::Cause::peer_lost));
+        CHECK(since >= before && since <= after);
+        CHECK(ro::admits(&page, s, after) && !ro::healthy(&page, s, after));
+        std::string report = ro::answer("report", "uid:0", true, idle.control);
+        CHECK(report.find("store name=s state=draining cause=peer_lost records=0 attached=0 drain_left_ms=") != std::string::npos);
+        const size_t at = report.find("drain_left_ms=") + 14;
+        CHECK(std::strtoull(report.c_str() + at, nullptr, 10) <= 400);
+        CHECK(wait_for([&] { return !ro::admits(&page, s, ro::mono_ms()); }, 3000));
+        CHECK(ro::mono_ms() - since >= 400 && page.slot[0].state.load() == 4);
+        CHECK(page.slot[0].drain_since.load() == since);                    // the page is written again and again; the start stays
+        CHECK(wait_for([&] { return count(all(own), "event=drain_passed store=s drain_ms=400\n") == 1; }));
+        report = ro::answer("report", "uid:0", true, idle.control);
+        CHECK(report.find("state=draining cause=peer_lost records=0 attached=0 drain_left_ms=0 ") != std::string::npos);
+        CHECK(tell("state s 2 4", 5000) == " ok");
+        CHECK(page.slot[0].state.load() == 2 && ro::healthy(&page, s, ro::mono_ms()) && ro::admits(&page, s, ro::mono_ms()));
+        CHECK(ro::answer("report", "uid:0", true, idle.control).find("drain_left_ms") == std::string::npos);
+        CHECK(tell("drain s", 5000) == " ok");                              // a new drain, a new start
+        CHECK(page.slot[0].drain_since.load() > since && ro::admits(&page, s, ro::mono_ms()));
+        stop = true;
+        owner.join();
+        CHECK(page.slot[0].state.load() == 3 && !ro::admits(&page, s, ro::mono_ms()));   // the planned leave
+#ifdef _WIN32
+        CHECK(_putenv_s("REPCACHE_STAND_IN", "") == 0);
+#else
+        CHECK(unsetenv("REPCACHE_STAND_IN") == 0);
+#endif
+        const std::string log = all(own);
+        CHECK(count(log, "event=owner_start epoch=9 stores=1 apart_workers=0 apart_operator=0 drain_ms=400\n") == 1);
+        CHECK(count(log, "event=state store=s state=draining cause=peer_lost records=0") == 2);
+        CHECK(count(log, "event=state store=s state=frozen cause=leave records=0") == 1);
+    }
     fs::remove_all(dir);
     return 0;
 }

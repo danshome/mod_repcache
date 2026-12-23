@@ -70,7 +70,8 @@ struct In {
         return ok ? v : 0;
     }
 };
-constexpr uint64_t format = 0x7265706f776e0001;
+constexpr uint64_t format = 0x7265706f776e0002;   // 2: the drain limit
+constexpr uint64_t longest_drain_ms = 3600000;
 }  // namespace
 
 std::string encode(const HostConfig& c) {
@@ -117,6 +118,7 @@ std::string encode(const HostConfig& c) {
     o.n(c.operator_uid);
     o.n(c.apart_workers);
     o.n(c.apart_operator);
+    o.n(c.drain_ms);
     return o.bytes;
 }
 
@@ -172,6 +174,7 @@ bool decode(std::string_view bytes, HostConfig& c) {
     c.operator_uid = static_cast<uint32_t>(i.n());
     c.apart_workers = i.n() != 0;
     c.apart_operator = i.n() != 0;
+    c.drain_ms = static_cast<uint32_t>(i.n());
     // A number cut to its field, a flag other than 0 or 1 and members out of
     // order all read as something, but not as what encode writes for it.
     return i.ok && i.left.empty() && encode(c) == bytes;
@@ -200,6 +203,10 @@ std::string Builder::node(const std::string& d, const std::vector<std::string>& 
     } else if (d == "RepCacheNodeSetting") {
         if (a[0] != "available" && a[0] != "strict") return "RepCacheNodeSetting takes available or strict";
         n.strict = a[0] == "strict";
+    } else if (d == "RepCacheNodeTiming" && a[0] == "drain") {
+        if (!number(a[1], 1, longest_drain_ms, v))
+            return "RepCacheNodeTiming drain takes milliseconds from 1 to " + std::to_string(longest_drain_ms);
+        config.drain_ms = static_cast<uint32_t>(v);
     } else if (d == "RepCacheNodeTiming") {
         const auto f = std::find_if(std::begin(timing), std::end(timing), [&](const Field& t) { return a[0] == t.name; });
         if (f == std::end(timing)) return "RepCacheNodeTiming does not know " + a[0];
@@ -332,6 +339,14 @@ std::string Builder::finish() {
     whole.generation = 1;
     if (rl::Engine::validate(whole) != rl::Cause::none) return "the node settings do not hold together";
     return {};
+}
+
+std::string health_path(const std::string& path) {
+    // A request's path never holds a space, a query or a fragment, so a path
+    // with one would never be met, and the page would answer as any other.
+    const bool fits = !path.empty() && path.size() <= 1024 && path[0] == '/' &&
+                      std::all_of(path.begin(), path.end(), [](char c) { return c > 32 && c < 127 && c != '?' && c != '#'; });
+    return fits ? std::string() : bad_health_path;
 }
 
 std::string explain(const rl::StoreSpec& s, const rl::Timing& t, size_t members) {

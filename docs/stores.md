@@ -38,15 +38,16 @@ directory. Relative paths are taken from `ServerRoot`.
 
 ## Directives
 
-All of them belong to the main server, except `RepCacheRequire`, which belongs to a server or a virtual
-host. A virtual host requires the main server's stores and its own.
+All of them belong to the main server, except `RepCacheRequire` and `RepCacheHealthPath`, which belong to a
+server or a virtual host. A virtual host requires the main server's stores and its own, and has the main
+server's health paths and its own.
 
 | Directive | Meaning | Default |
 | --- | --- | --- |
 | `RepCacheNode <1-65535>` | This node's number | required |
 | `RepCacheNodePeer <number> <directory>` | The other server and its enrollment directory. This release takes it only once: the configuration test refuses a second one, because it supports exactly two servers | none |
 | `RepCacheNodeSetting available\|strict` | `available`: a server that is left alone keeps serving. `strict`: it stops. `strict` needs a peer | `available` |
-| `RepCacheNodeTiming <field> <ms>` | One time bound of the peer link, by its name: `peer_wait`, `startup_wait`, `backoff_min`, `backoff_max`, `touch_batch`, `keepalive`, `refresh`, `refresh_stagger`, `resume_wait`, `exchange_stall`, `busy_retry` or `sweep`. See below | the link's own |
+| `RepCacheNodeTiming <field> <ms>` | One time bound of the peer link, by its name: `peer_wait`, `startup_wait`, `backoff_min`, `backoff_max`, `touch_batch`, `keepalive`, `refresh`, `refresh_stagger`, `resume_wait`, `exchange_stall`, `busy_retry` or `sweep`; or `drain`, the drain limit, which the owner keeps. See below | the link's own; `drain` 60000 |
 | `RepCacheNodeChunk <bytes>` | Size of a link frame, 1024 to 64M | 64K |
 | `RepCacheNodeRotate <seconds>` | Age of a link key before it is replaced, 3600 or more | 60 days |
 | `RepCacheNodeLog <prefix>` | The owner's log, `<prefix>_YYYYMMDD.log` | required |
@@ -56,6 +57,7 @@ host. A virtual host requires the main server's stores and its own.
 | `RepCacheNodeHelper <path>` | Windows only. The program that runs the owner | `repcache-pair.exe` beside `httpd.exe` |
 | `<RepCacheStore name>` | One store. A name is 1 to 64 of `A-Za-z0-9_.-`; a node holds at most 256 stores | |
 | `RepCacheRequire <store> [client]` | 503 unless the store serves and, with `client`, a client is attached. Repeatable | none |
+| `RepCacheHealthPath <path>` | A path that the load balancer checks: 503 unless every store the host requires serves fully. Only in a host that requires a store. Repeatable. See [Health path and draining](#health-path-and-draining) | none |
 
 Inside `<RepCacheStore>`:
 
@@ -77,7 +79,8 @@ Sizes take a `K`, `M` or `G` suffix.
 **Time bounds.** `peer_wait` is at most 1200 ms, because Apache gives a process it started 3 seconds to
 end and a planned leave takes up to twice `peer_wait`. `resume_wait` must be less than 6 x `peer_wait`.
 With the default `resume_wait` of 3000 ms, a `peer_wait` of 500 ms or less therefore needs a lower
-`resume_wait` too, or the configuration test refuses it.
+`resume_wait` too, or the configuration test refuses it. `drain` is 1 to 3600000 ms; it is not a bound of
+the link but of the gate, and is kept by the owner.
 
 **Two kinds of mistake.** A mistake that cannot be a store or a node at all stops the configuration test
 (`httpd -t`): bad syntax, a missing required directive, a duplicate, a second `RepCacheNodePeer`, a
@@ -136,6 +139,63 @@ Known limits:
   answers 503.
 - A machine that stalls for more than 2 s answers 503 for that time.
 
+## Health path and draining
+
+A store *drains* on a node that may still read it but no longer write it: of two servers, the one that is
+not the writer, while it cannot follow the writer. Such a node should get no new clients, but the clients
+it already has may finish what they do. That is what the health path and the drain limit are for.
+
+```apache
+RepCacheNodeTiming drain 60000
+
+<VirtualHost *:443>
+    ServerName www.example.com
+    RepCacheRequire sessions
+    RepCacheHealthPath /health.html
+</VirtualHost>
+```
+
+**The health path.** A request for a path given with `RepCacheHealthPath` answers `503 store not ready`
+unless every store the host requires serves fully, with a live owner. A store that drains, joins, is
+frozen or has failed closes it at once. Otherwise the request goes on like any other and reaches the page
+behind it, which may be a page of a backend. The check is made where the gate is made, so a refused
+request never reaches the backend. Point the load balancer's health check at this path, and it stops
+sending new connections to the node as soon as a store there drains.
+
+- It must be a path on a host that requires a store. The configuration test refuses `RepCacheHealthPath`
+  in a host, or in the main server, without `RepCacheRequire`, because nothing would ever close it there.
+- It is matched against the path of the request as it was received: exactly, by case, and before Apache
+  decodes it or takes out `.` and `..` segments. A query is not part of the path. `/Health.html`,
+  `/%68ealth.html` or `/x/../health.html` is another path, and an ordinary gated page. Give the load
+  balancer the path exactly as it is written here.
+- A path is 1 to 1024 bytes, begins with `/` and has no space, control character, `?`, `#` or byte above
+  126. A host may have more than one.
+
+**Draining.** While a store drains, the other gated requests of the hosts that require it keep working
+until the drain limit, `RepCacheNodeTiming drain`, has passed since the store began to drain. After that
+they answer 503 too. The owner writes the moment the store began to drain into the shared page, so every
+worker closes at the same moment, also the workers that a graceful reload starts. The limit is the one the
+running owner was started with: like the other store settings, a new value takes effect at a full restart.
+A store that serves again opens every path, and a later drain has its own limit. A store that joins or has
+failed answers 503 on every path at once, as before.
+
+`report` shows the limit as `drain_ms` on the `owner` line, and a draining store as `state=draining` with
+`drain_left_ms`, the time until its gated requests answer 503; 0 once they do. The owner's log has the
+`state` line when the store begins to drain, and `event=drain_passed store=<name> drain_ms=<limit>` once
+the limit has passed.
+
+**Checking it.** On each node, ask for the health URL from the node itself, so that the load balancer is
+not in between, with the name of the host that has the directive:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' --resolve www.example.com:443:127.0.0.1 https://www.example.com/health.html
+```
+
+The node that serves fully answers 200. On the node that is not the writer, while it drains, the same
+command answers 503, `report` there shows the store `draining`, and an ordinary page of the host still
+answers 200 until `drain_left_ms` reaches 0. If the health URL answers 200 on a node whose store drains,
+the path or the host name is not the one with `RepCacheHealthPath`.
+
 ## Accounts and directories
 
 On Unix the owner runs under `RepCacheNodeUser`, or under `User` when it is not given. It is never root and
@@ -191,19 +251,21 @@ lines and closes it again, so the file can be rotated, moved or deleted at any t
 labels, store names, counts, timings, states and reason codes only, never a context, key, value or path:
 
 ```text
-2026-01-01T00:00:00Z pid=4242 event=owner_start epoch=1 stores=1 apart_workers=1 apart_operator=1
+2026-01-01T00:00:00Z pid=4242 event=owner_start epoch=1 stores=1 apart_workers=1 apart_operator=1 drain_ms=60000
 2026-01-01T00:00:01Z pid=4242 event=state store=sessions state=serving cause=merged records=0
 ```
 
 The owner's own events are `owner_start`, `owner_leave`, `start_failed` (with `reason`),
-`endpoint_failed`, `endpoint_open`, `operator` (each request, its caller and whether it was allowed),
+`endpoint_failed`, `endpoint_open`, `drain_passed` (the drain limit of a store has passed),
+`operator` (each request, its caller and whether it was allowed),
 `operator_expired` (a request whose caller had stopped waiting, not carried out) and `operator_unlogged`
 (refused or unknown requests that were only counted). The node adds its own: `state`, the link's events
 and the store's. Lines wait in a bounded queue and are never waited for. When some are lost, because the
 queue was full or the file could not be written, the next line that is written carries `lost=<n>`. A log
 that cannot be written is reported in Apache's error log.
 
-States: `failed`, `joining`, `serving`, `frozen`. Only `serving` opens the gate.
+States: `failed`, `joining`, `serving`, `frozen`, `draining`. `serving` opens the gate and the health path;
+`draining` opens the gate until the drain limit and never the health path.
 
 Causes: `none`, `start`, `config`, `link_allowance`, `merged`, `quorum`, `alone`, `by_operator`,
 `peer_lost`, `no_majority`, `partial_link`, `relinked`, `stale_copy`, `unsynced`, `leave` for changes of
@@ -223,9 +285,9 @@ repcache-pair --store ENDPOINT report
 repcache-pair --store ENDPOINT serve-alone
 ```
 
-`report` prints one `owner` line (`pid`, `epoch`, `uptime_s`, `config_differs`, `log_failures` and the two
-`apart_` flags), then a `store` line for each store, a `class` line for each class, a `peer` line for each
-peer and `counter` lines for the events. `serve-alone` tells the stores of this node to serve without the
+`report` prints one `owner` line (`pid`, `epoch`, `uptime_s`, `config_differs`, `log_failures`, the two
+`apart_` flags and `drain_ms`), then a `store` line for each store (with `drain_left_ms` while it drains),
+a `class` line for each class, a `peer` line for each peer and `counter` lines for the events. `serve-alone` tells the stores of this node to serve without the
 peer.
 
 | Exit code | Meaning |

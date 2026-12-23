@@ -11,7 +11,8 @@ APLOG_USE_MODULE(repcache);
 extern module AP_MODULE_DECLARE_DATA repcache_module;
 
 typedef struct { const char *store; int client; } required;
-typedef struct { apr_array_header_t *names; ro_need *needs; } gate_config;
+/* health: the paths, as const char *, that answer 503 also while a store drains */
+typedef struct { apr_array_header_t *names; ro_need *needs; apr_array_header_t *health; } gate_config;
 
 static ro_builder *builder;       /* this configuration pass; NULL when no store directive was read */
 static const ro_page *page;       /* this worker's read-only view */
@@ -97,12 +98,16 @@ void *stores_create_gate(apr_pool_t *pool, char *dir) {
     (void)dir;
     return apr_pcalloc(pool, sizeof(gate_config));
 }
+static apr_array_header_t *both(apr_pool_t *pool, apr_array_header_t *a, apr_array_header_t *b) {
+    return !a ? b : !b ? a : apr_array_append(pool, a, b);
+}
 void *stores_merge_gate(apr_pool_t *pool, void *parent, void *child) {
     gate_config *a = parent, *b = child, *out;
-    if (!a->names) return b;
-    if (!b->names) return a;
+    if (!a->names && !a->health) return b;
+    if (!b->names && !b->health) return a;
     out = apr_pcalloc(pool, sizeof *out);
-    out->names = apr_array_append(pool, a->names, b->names);
+    out->names = both(pool, a->names, b->names);
+    out->health = both(pool, a->health, b->health);
     return out;
 }
 const char *stores_require(cmd_parms *cmd, void *config, const char *store, const char *client) {
@@ -115,6 +120,15 @@ const char *stores_require(cmd_parms *cmd, void *config, const char *store, cons
     r = apr_array_push(gate->names);
     r->store = store;
     r->client = client != NULL;
+    return NULL;
+}
+const char *stores_health(cmd_parms *cmd, void *config, const char *path) {
+    gate_config *gate = config;
+    const char *error = ap_check_cmd_context(cmd, NOT_IN_DIR_CONTEXT);
+    if (error) return error;
+    if ((error = ro_health_path(path))) return wrong(cmd, error);
+    if (!gate->health) gate->health = apr_array_make(cmd->pool, 1, sizeof(const char *));
+    APR_ARRAY_PUSH(gate->health, const char *) = path;
     return NULL;
 }
 static gate_config *gate_of(server_rec *s) { return ap_get_module_config(s->lookup_defaults, &repcache_module); }
@@ -130,6 +144,14 @@ static int check(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp, server_
     }
     for (s = main_server; s; s = s->next) {
         gate_config *gate = gate_of(s);
+        /* There no store would ever close it, and the load balancer would take
+         * the page of a node that does not serve for a sign that it does. */
+        if (gate && gate->health && !gate->names) {
+            ap_log_error(APLOG_MARK, APLOG_STARTUP | APLOG_ERR, 0, NULL,
+                         "repcache: RepCacheHealthPath %s is given for a host that requires no store; give RepCacheRequire there too",
+                         APR_ARRAY_IDX(gate->health, 0, const char *));
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
         for (i = 0; gate && gate->names && i < gate->names->nelts; ++i) {
             const char *name = APR_ARRAY_IDX(gate->names, i, required).store;
             if (ro_has_store(builder, name)) continue;
@@ -170,20 +192,33 @@ static void child_init(apr_pool_t *pchild, server_rec *main_server) {
         }
     }
 }
+static int health_path(const gate_config *gate, const request_rec *r) {
+    int i;
+    for (i = 0; gate->health && r->uri && i < gate->health->nelts; ++i)
+        if (!strcmp(r->uri, APR_ARRAY_IDX(gate->health, i, const char *))) return 1;
+    return 0;
+}
 /* Before every other module's hook, so nothing of the host runs. It reads the
  * page and nothing else: no lock, no file, no call to the owner.
  *
  * What an admitted request leads to goes on, whatever the stores do next. A
  * redirect whose first request never came here is judged itself: that one was
- * refused while it was read, and the redirect is to the host's error page. */
+ * refused while it was read, and the redirect is to the host's error page.
+ *
+ * A health path is the path of the request as it was received, before the
+ * core decodes it or takes out dot segments. It is admitted only while every
+ * store serves; one that drains closes it at once. */
 static int gate(request_rec *r) {
     static char admitted;
     gate_config *gate = gate_of(r->server);
     request_rec *first = r;
+    int open;
     if (!gate || !gate->names) return DECLINED;
     while (first->prev || first->main) first = first->prev ? first->prev : first->main;
     if (first != r && ap_get_module_config(first->request_config, &repcache_module) == &admitted) return DECLINED;
-    if (gate->needs && page && ro_admits(page, gate->needs, gate->names->nelts)) {
+    open = gate->needs && page &&
+           (health_path(gate, r) ? ro_healthy(page, gate->needs, gate->names->nelts) : ro_admits(page, gate->needs, gate->names->nelts));
+    if (open) {
         ap_set_module_config(first->request_config,&repcache_module, &admitted);
         return DECLINED;
     }

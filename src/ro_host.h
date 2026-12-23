@@ -48,6 +48,9 @@ uint32_t ro_page_log_failures(const ro_page *);
 int ro_page_wants_endpoint(const ro_page *);
 void ro_need_set(ro_need *, const ro_page *, const char *name, int client);         /* the page may be NULL */
 int ro_admits(const ro_page *, const ro_need *, int count);                         /* all of them; 0 for a NULL page */
+int ro_healthy(const ro_page *, const ro_need *, int count);                        /* the same for a health path: all serve, none drains */
+/* NULL, or why this cannot be a health path */
+const char *ro_health_path(const char *path);
 uint64_t ro_mono_ms(void);
 #ifndef _WIN32
 /* Runs in the forked child and ends the process. handover is the owner's end

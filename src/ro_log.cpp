@@ -46,6 +46,7 @@ const char* state_name(rl::State s) {
         case rl::State::joining: return "joining";
         case rl::State::serving: return "serving";
         case rl::State::frozen: return "frozen";
+        case rl::State::draining: return "draining";
     }
     return "unknown";
 }

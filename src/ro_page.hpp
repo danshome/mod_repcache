@@ -11,7 +11,9 @@
 // The owner writes it while it runs. The parent writes it only while no owner
 // runs, except for `differs`. Workers have a mapping they cannot write.
 namespace ro {
-constexpr uint32_t page_magic = 0x52435047, page_version = 1;
+// Version 2 added draining. A worker and an owner of different versions do not
+// read each other's page, and the gate stays closed.
+constexpr uint32_t page_magic = 0x52435047, page_version = 2;
 constexpr unsigned max_stores = 256, max_name = 64;
 constexpr uint64_t stale_ms = 2000;
 struct alignas(64) Slot {
@@ -19,6 +21,9 @@ struct alignas(64) Slot {
     std::atomic<uint8_t> state, cause;   // rl::State, rl::Cause
     std::atomic<uint32_t> attached;      // clients attached now; stays 0 until the client channel exists
     std::atomic<uint64_t> records;
+    // mono_ms() when the store last began to drain, written before the state
+    // and read only while the state is draining; 0 when it never did
+    std::atomic<uint64_t> drain_since;
 };
 struct Page {
     std::atomic<uint32_t> magic;         // 0 while the names are being written
@@ -29,6 +34,7 @@ struct Page {
     std::atomic<uint8_t> differs;        // the configuration now read is not the one the owner runs
     std::atomic<uint8_t> wants_endpoint; // the owner has none. On Unix its account cannot open one and the parent can; on
                                          // Windows it tries again by itself and the parent only says so
+    std::atomic<uint32_t> drain_ms;      // how long a draining store admits, from the settings the owner runs; 0: not at all
     Slot slot[max_stores];
 };
 static_assert(std::atomic<uint8_t>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free &&
@@ -44,5 +50,9 @@ uint64_t mono_ms();                      // the same clock in every process of t
 void lay_out(Page&, const std::vector<std::string>& names, uint32_t epoch);   // new settings: names and all
 void no_owner(Page&, uint32_t epoch);    // no life, no states; names, magic and differs stay
 Need need(const Page*, std::string_view name, bool client);
-bool admits(const Page*, const Need&, uint64_t now_ms);                       // false for a null page
+// Both false for a null page and without a live owner. admits is the gate's:
+// a store that serves, or one that drains and began less than drain_ms ago.
+// healthy is the health path's: a store that serves, and nothing else.
+bool admits(const Page*, const Need&, uint64_t now_ms);
+bool healthy(const Page*, const Need&, uint64_t now_ms);
 }  // namespace ro

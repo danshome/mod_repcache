@@ -8,6 +8,7 @@
 #include <sstream>
 #include <system_error>
 #include <utility>
+#include <vector>
 #ifdef _WIN32
 #include <process.h>
 #define getpid _getpid
@@ -104,11 +105,28 @@ public:
                 Slot& s = page_.slot[store];
                 s.cause.store(static_cast<uint8_t>(cause));
                 s.records.store(records);
-                s.state.store(static_cast<uint8_t>(node_ ? static_cast<uint64_t>(node_->state(store)) : to),
-                              std::memory_order_release);
+                publish(store, static_cast<uint8_t>(node_ ? static_cast<uint64_t>(node_->state(store)) : to));
             }
         }
         log_.line(out.str());
+    }
+    // Once for each drain whose limit has passed, so the log says when the
+    // gate of a draining store closed. From the owner's main loop.
+    void drains_passed(uint64_t now) {
+        std::vector<std::string> lines;
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            const uint64_t limit = page_.drain_ms.load();
+            for (unsigned i = 0; i < page_.stores && i < config_.node.spec.stores.size(); ++i) {
+                const uint64_t since = page_.slot[i].drain_since.load();
+                if (page_.slot[i].state.load() != static_cast<uint8_t>(rl::State::draining) || !since || passed_[i] == since ||
+                    now < since || now - since < limit)
+                    continue;
+                passed_[i] = since;
+                lines.push_back("event=drain_passed store=" + config_.node.spec.stores[i].name + " drain_ms=" + std::to_string(limit));
+            }
+        }
+        for (const auto& l : lines) log_.line(l);
     }
     // The node whose states are copied. Null while one is made and before one
     // is destroyed, when a line's own state is all there is.
@@ -123,13 +141,12 @@ public:
     void refresh() {
         std::lock_guard<std::mutex> guard(mutex_);
         if (!node_) return;
-        for (unsigned i = 0; i < page_.stores; ++i)
-            page_.slot[i].state.store(static_cast<uint8_t>(node_->state(i)), std::memory_order_release);
+        for (unsigned i = 0; i < page_.stores; ++i) publish(i, static_cast<uint8_t>(node_->state(i)));
     }
     void all_failed() {
         std::lock_guard<std::mutex> guard(mutex_);
         for (unsigned i = 0; i < page_.stores; ++i) {
-            page_.slot[i].state.store(static_cast<uint8_t>(rl::State::failed), std::memory_order_release);
+            publish(i, static_cast<uint8_t>(rl::State::failed));
             page_.slot[i].cause.store(static_cast<uint8_t>(rl::Cause::config));
             page_.slot[i].records.store(0);
         }
@@ -144,12 +161,26 @@ public:
     }
 
 private:
+    // With the lock held. A store that begins to drain gets its start before
+    // its state, so a worker that sees the state finds the start, and it
+    // keeps that start however often the state is copied again. The start is
+    // read only with that state, so it is left as it is when the store stops
+    // draining: cleared, a worker that had just read the old state would
+    // find no start and refuse a request in between.
+    void publish(unsigned i, uint8_t to) {
+        Slot& s = page_.slot[i];
+        const auto draining = static_cast<uint8_t>(rl::State::draining);
+        if (to == draining && (s.state.load() != draining || !s.drain_since.load()))
+            s.drain_since.store(mono_ms(), std::memory_order_release);
+        s.state.store(to, std::memory_order_release);
+    }
     const HostConfig& config_;
     Page& page_;
     Log& log_;
     std::mutex mutex_;
     rl::Node* node_ = nullptr;
     std::map<std::pair<std::string, uint64_t>, uint64_t> counters_;
+    uint64_t passed_[max_stores] = {};   // the start of the last drain whose end was logged
 };
 
 std::string describe(const rl::Report& r, const Page& page) {
@@ -157,8 +188,13 @@ std::string describe(const rl::Report& r, const Page& page) {
     for (size_t i = 0; i < r.stores.size(); ++i) {
         const auto& s = r.stores[i];
         out << "store name=" << s.name << " state=" << state_name(s.state) << " cause=" << cause_name(s.reason)
-            << " records=" << s.records << " attached=" << (i < page.stores ? page.slot[i].attached.load() : 0)
-            << " corrupt=" << s.corrupt << " merge_refused=" << s.merge_refused << " merge_invalid=" << s.merge_invalid
+            << " records=" << s.records << " attached=" << (i < page.stores ? page.slot[i].attached.load() : 0);
+        if (s.state == rl::State::draining) {   // how long its gate stays open; 0 once it has closed
+            const uint64_t since = i < page.stores ? page.slot[i].drain_since.load() : 0, now = mono_ms();
+            const uint64_t limit = page.drain_ms.load(), gone = now > since ? now - since : 0;
+            out << " drain_left_ms=" << (since && gone < limit ? limit - gone : 0);
+        }
+        out << " corrupt=" << s.corrupt << " merge_refused=" << s.merge_refused << " merge_invalid=" << s.merge_invalid
             << " commits=" << s.commits << " aborts=" << s.aborts << " in_doubt=" << s.in_doubt
             << " link_allowance=" << s.link.allowance << " link_fixed=" << s.link.fixed << " link_used=" << s.link.used
             << " link_peak=" << s.link.peak << " link_refused=" << s.link.refused << '\n';
@@ -216,9 +252,10 @@ void run(const HostConfig& config, Page& page, std::unique_ptr<Endpoint> opened,
     Log log(config.log, page.log_failures);
     Host host(config, page, log);
     page.pid.store(static_cast<uint32_t>(getpid()));
+    page.drain_ms.store(config.drain_ms, std::memory_order_release);   // before any state: the workers judge a drain by it
     log.line("event=owner_start epoch=" + std::to_string(life.epoch) + " stores=" + std::to_string(page.stores) +
              " apart_workers=" + std::to_string(config.apart_workers) +
-             " apart_operator=" + std::to_string(config.apart_operator));
+             " apart_operator=" + std::to_string(config.apart_operator) + " drain_ms=" + std::to_string(config.drain_ms));
 
     std::mutex node_mutex;                 // guards the pointer; held across the operator's calls
     std::unique_ptr<rl::Node> node;
@@ -234,7 +271,8 @@ void run(const HostConfig& config, Page& page, std::unique_ptr<Endpoint> opened,
             std::ostringstream out;
             out << "owner pid=" << getpid() << " epoch=" << life.epoch << " uptime_s=" << (mono_ms() - started) / 1000
                 << " config_differs=" << unsigned(page.differs.load()) << " log_failures=" << page.log_failures.load()
-                << " apart_workers=" << config.apart_workers << " apart_operator=" << config.apart_operator << '\n';
+                << " apart_workers=" << config.apart_workers << " apart_operator=" << config.apart_operator
+                << " drain_ms=" << page.drain_ms.load() << '\n';
             if (node) return out.str() + describe(node->report(), page) + host.counters();
             for (const auto& s : config.node.spec.stores)
                 out << "store name=" << s.name << " state=failed cause=config records=0\n";
@@ -341,6 +379,7 @@ void run(const HostConfig& config, Page& page, std::unique_ptr<Endpoint> opened,
             if (channel) channel->serve(*node, page);
         }
         host.refresh();
+        host.drains_passed(mono_ms());
         if (turn++ % 4 == 0) {
             // report takes the engine's lock. If something never gives it
             // back, this thread stops here, the beat goes stale and the gate

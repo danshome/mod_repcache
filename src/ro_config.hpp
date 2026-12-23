@@ -20,8 +20,15 @@ struct HostConfig {
     std::string user;               // the owner's account by name; empty when it has none
     std::vector<uint32_t> groups;   // every group of that account, looked up in the parent
     bool apart_workers = false, apart_operator = false;   // whether the accounts really differ
+    // How long gated requests are still admitted after a store began to drain.
+    // The owner keeps this time, not the link: RepCacheNodeTiming drain.
+    uint32_t drain_ms = 60000;
 };
 std::string encode(const HostConfig&);
+// "", or bad_health_path: a path that a request line can carry exactly as written.
+constexpr const char* bad_health_path =
+    "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with / and has no space, control character, ?, # or byte above 126";
+std::string health_path(const std::string& path);
 bool decode(std::string_view, HostConfig&);      // false, and the result unspecified, for anything encode did not make
 
 // Collects directives. Every call returns "" or what is wrong with it.

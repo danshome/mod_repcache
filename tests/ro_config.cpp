@@ -44,7 +44,7 @@ bool same(const rl::Timing& a, const rl::Timing& b) {
            resume_wait == b.resume_wait && exchange_stall == b.exchange_stall && busy_retry == b.busy_retry && sweep == b.sweep;
 }
 bool same(const ro::HostConfig& a, const ro::HostConfig& b) {
-    const auto& [node, log, endpoint, helper, uid, gid, operator_uid, user, groups, apart_workers, apart_operator] = a;
+    const auto& [node, log, endpoint, helper, uid, gid, operator_uid, user, groups, apart_workers, apart_operator, drain_ms] = a;
     const auto& [spec, peers, rotate, wall_offset] = node;
     const auto& [number, members, strict, stores, timing, chunk, generation] = spec;
     const rl::NodeSpec& other = b.node.spec;
@@ -58,6 +58,7 @@ bool same(const ro::HostConfig& a, const ro::HostConfig& b) {
     }
     return log == b.log && endpoint == b.endpoint && helper == b.helper && uid == b.uid && gid == b.gid && operator_uid == b.operator_uid &&
            user == b.user && groups == b.groups && apart_workers == b.apart_workers && apart_operator == b.apart_operator &&
+           drain_ms == b.drain_ms &&
            rotate == b.node.rotate_after_s && wall_offset == b.node.wall_offset_ms && number == other.node && members == other.members &&
            strict == other.strict && same(timing, other.timing) && chunk == other.chunk_bytes && generation == other.generation;
 }
@@ -159,6 +160,37 @@ int main() {
         d.begin_store("t"); d.store("RepCacheStoreDefault", {"none"}); d.end_store();
         CHECK(!d.finish().empty());
     }
+    {   // the drain limit: a node setting of its own, given once, 1 ms to an hour
+        ro::Builder b = sound();
+        CHECK(b.config.drain_ms == 60000 && ro::HostConfig{}.drain_ms == 60000);
+        for (const char* bad : {"0", "3600001", "", "1x", "-1", " 5", "99999999999999999999"}) {
+            const std::string wrong = ro::Builder().node("RepCacheNodeTiming", {"drain", bad});
+            CHECK(wrong == "RepCacheNodeTiming drain takes milliseconds from 1 to 3600000");
+        }
+        CHECK(!ro::Builder().node("RepCacheNodeTiming", {"drain"}).empty());
+        for (const char* good : {"1", "3600000"}) {
+            ro::Builder g = sound();
+            CHECK(g.node("RepCacheNodeTiming", {"drain", good}).empty() && g.config.drain_ms == std::stoul(good));
+        }
+        CHECK(b.node("RepCacheNodeTiming", {"drain", "2500"}).empty() && b.config.drain_ms == 2500);
+        CHECK(b.node("RepCacheNodeTiming", {"drain", "2600"}) == "RepCacheNodeTiming drain is given twice" && b.config.drain_ms == 2500);
+        CHECK(b.finish().empty() && b.config.node.spec.timing.peer_wait == 900);   // the link's own bounds are not touched
+        ro::Builder plain = sound();
+        CHECK(plain.finish().empty() && same(plain.config.node.spec.timing, b.config.node.spec.timing));
+        ro::HostConfig out;
+        const std::string bytes = ro::encode(b.config);
+        CHECK(bytes != ro::encode(plain.config) && ro::decode(bytes, out) && out.drain_ms == 2500 && same(out, b.config));
+    }
+    {   // a health path is a path as a request carries it
+        for (const char* good : {"/", "/health.html", "/a/b/c", "/%7Ehealth", "/Health", "//x", "/a;b=c"})
+            CHECK(ro::health_path(good).empty());
+        for (const std::string& bad : {std::string(), std::string("health"), std::string("*"), std::string("http://x/health"),
+                                       std::string("/a b"), std::string("/a?b"), std::string("/a#b"), std::string("/a\tb"),
+                                       std::string("/a\x7f"), std::string("/a\0b", 4), std::string("/\xc3\xa9"), "/" + std::string(1024, 'a')})
+            CHECK(ro::health_path(bad) == "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with / and has no space, "
+                                          "control character, ?, # or byte above 126");
+        CHECK(ro::health_path("/" + std::string(1023, 'a')).empty());
+    }
     {   // the server takes one peer at most, whatever the settings can hold
         for (int peers = 0; peers < 4; ++peers) {
             ro_builder* b = ro_builder_new();
@@ -188,6 +220,7 @@ int main() {
             [](ro::HostConfig& x) { x.groups = {7, 4000000000u}; },
             [](ro::HostConfig& x) { ++x.uid; }, [](ro::HostConfig& x) { ++x.gid; }, [](ro::HostConfig& x) { ++x.operator_uid; },
             [](ro::HostConfig& x) { x.apart_workers = true; }, [](ro::HostConfig& x) { x.apart_operator = true; },
+            [](ro::HostConfig& x) { ++x.drain_ms; },
             [](ro::HostConfig& x) { ++x.node.rotate_after_s; }, [](ro::HostConfig& x) { ++x.node.spec.timing.sweep; },
             [](ro::HostConfig& x) { ++x.node.spec.chunk_bytes; }, [](ro::HostConfig& x) { x.node.spec.strict = true; },
             [](ro::HostConfig& x) { ++x.node.spec.stores[0].link_allowance; },

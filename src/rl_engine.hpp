@@ -23,7 +23,9 @@ namespace rl {
 // stores are called with and is what the clock check compares. mono_ms never
 // goes back and is what every timer is measured on.
 struct Now { uint64_t wall_ms = 0, mono_ms = 0; };
-enum class State : uint8_t { failed = 0, joining = 1, serving = 2, frozen = 3 };
+// draining: a node that is not the writer goes on reading for a while; the
+// engine does not enter it yet.
+enum class State : uint8_t { failed = 0, joining = 1, serving = 2, frozen = 3, draining = 4 };
 enum class Result : uint8_t { ok, missing, exists, conflict, no_room, too_large, invalid, corrupt, unavailable };
 enum class Cause : uint8_t {
     none, start, config, link_allowance, merged, quorum, alone, by_operator, peer_lost, no_majority,

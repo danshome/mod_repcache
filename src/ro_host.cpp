@@ -142,5 +142,15 @@ int ro_admits(const ro_page* p, const ro_need* needs, int count) {
         if (!ro::admits(page(p), reinterpret_cast<const ro::Need&>(needs[i]), now)) return 0;
     return 1;
 }
+int ro_healthy(const ro_page* p, const ro_need* needs, int count) {
+    if (!p) return 0;
+    const uint64_t now = ro::mono_ms();
+    for (int i = 0; i < count; ++i)
+        if (!ro::healthy(page(p), reinterpret_cast<const ro::Need&>(needs[i]), now)) return 0;
+    return 1;
+}
+const char* ro_health_path(const char* path) {
+    try { return ro::health_path(path).empty() ? nullptr : ro::bad_health_path; } catch (...) { return "out of memory"; }
+}
 uint64_t ro_mono_ms(void) { return ro::mono_ms(); }
 }

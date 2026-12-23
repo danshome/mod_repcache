@@ -16,7 +16,7 @@ import threading
 import time
 import traceback
 
-JOINING, SERVING, FROZEN = 1, 2, 3                     # rl::State
+JOINING, SERVING, FROZEN, DRAINING = 1, 2, 3, 4       # rl::State
 MERGED, PEER_LOST, STALE_COPY = 4, 8, 12               # rl::Cause
 WINDOWS = os.name == "nt"
 KILL = getattr(signal, "SIGKILL", signal.SIGTERM)      # on Windows os.kill ends the process at once
@@ -105,8 +105,9 @@ class Site:
     """One Apache with the given node settings; plain, gated and client hosts."""
     all = []                                           # of the case that runs
 
-    def __init__(self, args, root, stores=("s",), node="", extra="", budget="1M", single=False, log=None, recycle=False):
+    def __init__(self, args, root, stores=("s",), node="", extra="", budget="1M", single=False, log=None, recycle=False, health=False):
         self.args, self.root, self.single, self.log = args, root, single, log
+        self.health = health                           # each gated host checks /health
         # On Windows a worker that ends makes the server read its settings
         # again, so there only the cases about that have it.
         self.recycle = (20 if recycle else 0) if WINDOWS else 0 if single else 5
@@ -121,7 +122,7 @@ class Site:
             self.tool = shutil.copy(self.tool, root / "repcache-pair")
         root.chmod(0o755)
         (root / "www").mkdir()
-        for page in ("page", "check", "err"):
+        for page in ("page", "check", "err", "health"):
             (root / "www" / page).write_text("CONTENT-" + page)
         self.own = root / "owner"
         self.own.mkdir()
@@ -148,7 +149,8 @@ class Site:
         for name in ("authz_core", "setenvif", "headers") + (() if WINDOWS else ("unixd",)):
             if f"mod_{name}.c" not in builtins:
                 load.append(f'LoadModule {name}_module "{modules}/mod_{name}.so"')
-        rules = [("plain", "")] + [("gate-" + s, "RepCacheRequire " + s) for s in stores]
+        check = "\n    RepCacheHealthPath /health" if self.health else ""
+        rules = [("plain", "")] + [("gate-" + s, "RepCacheRequire " + s + check) for s in stores]
         if stores:
             rules.append(("client", f"RepCacheRequire {stores[0]} client"))
         hosts = "\n".join(f"""<VirtualHost 127.0.0.1:{self.port}>
@@ -419,6 +421,14 @@ def config_test(args, root):
                          ({"stores": ("s",), "node": 'RepCacheNodePeer 2 ""'}, "takes two arguments"),
                          ({"stores": ("s",), "node": "RepCacheNodePeer 1 peer"}, "names this node"),
                          ({"stores": ("s",), "node": "RepCacheNodePeer 2 two\nRepCacheNodePeer 3 three"}, "supports exactly two servers"),
+                         ({"stores": ("s",), "extra": "RepCacheHealthPath /health"}, "for a host that requires no store"),
+                         ({"stores": ("s",), "extra": "RepCacheHealthPath health"}, "begins with /"),
+                         ({"stores": ("s",), "extra": "RepCacheHealthPath /a?b"}, "begins with /"),
+                         ({"stores": ("s",), "extra": "RepCacheHealthPath /a /b"}, "RepCacheHealthPath"),
+                         ({"stores": ("s",), "extra": "<Location />\nRepCacheHealthPath /h\n</Location>"}, "RepCacheHealthPath"),
+                         ({"stores": ("s",), "node": "RepCacheNodeTiming drain 0"}, "drain takes milliseconds from 1 to 3600000"),
+                         ({"stores": ("s",), "node": "RepCacheNodeTiming drain 5\nRepCacheNodeTiming drain 6"}, "drain is given twice"),
+                         ({"stores": (), "extra": "RepCacheHealthPath /health"}, "for a host that requires no store"),
                          ({"stores": (), "extra": "RepCacheRequire t"}, "names store t"),
                          ({"stores": (), "node": "RepCacheNode 1"}, "at least one <RepCacheStore>"),
                          ({"stores": (), "extra": STORE.format(name="t", budget="1M")}, "stores need RepCacheNode")]:
@@ -479,6 +489,10 @@ def config_test(args, root):
                "RepCacheStoreClass small 1M 4096\n</RepCacheStore>\nRepCacheRequire t\nRepCacheNodePeer 2 peer")
     code, out = site.test()
     ensure(code == 0, "sound settings refused: " + out)
+    # Health paths add up like requirements, and a host has the main server's.
+    site.write(("s",), node="RepCacheNodeTiming drain 1", extra="RepCacheRequire s\nRepCacheHealthPath /a\nRepCacheHealthPath /b")
+    code, out = site.test()
+    ensure(code == 0, "sound health paths refused: " + out)
 
 
 def closed_gate(args, root):
@@ -556,6 +570,81 @@ def gate(args, root):
             ensure(site.get("plain") == 200, "plain host while closed")
             site.serve()
         until(lambda: "event=state store=s state=frozen cause=peer_lost records=0" in site.events(), 2, "state line")
+    finally:
+        site.stop()
+
+
+def report_row(site, name="s"):
+    return next(row for row in site.report()["store"] if row["name"] == name)
+
+
+def draining(args, root):
+    """A store that drains: the health path answers 503 at once, other gated pages only after the drain limit."""
+    limit = 3.0
+    site = Site(args, root, node=f"RepCacheNodeTiming drain {int(limit * 1000)}", health=True)
+    site.start()
+    try:
+        ensure(site.get("gate-s", "/health") == 503 and site.get("gate-s") == 503, "a joining store opens nothing")
+        site.serve()
+        got = site.get("gate-s", "/health", body=True)
+        ensure(got == (200, "CONTENT-health"), f"the health path of a store that serves: {got}")
+        ensure(site.get("plain", "/health") == 200, "a host without a requirement has no health path")
+        began = time.monotonic()
+        ensure(site.command("drain s") == "ok", "stand-in drain")
+        got = site.get("gate-s", "/health", body=True)
+        ensure(got == (503, "store not ready\n"), f"the health path while draining: {got}")
+        ensure(site.get("gate-s", body=True) == (200, "CONTENT-page"), "an ordinary gated page while draining")
+        ensure(site.get("gate-s", "/health?probe=1") == 503, "a query is not part of the path")
+        # Matched as received, before decoding, and by case: another spelling is an ordinary gated page.
+        ensure(site.get("gate-s", "/Health") != 503 and site.get("gate-s", "/%68ealth") == 200, "the health path is matched exactly")
+        ensure(site.get("client") == 503, "a required client is still required")
+        row = report_row(site)
+        ensure(row["state"] == "draining" and row["cause"] == "peer_lost" and 0 < int(row["drain_left_ms"]) <= limit * 1000,
+               f"the report while draining: {row}")
+        ensure(site.report()["owner"][0]["drain_ms"] == str(int(limit * 1000)), "the drain limit is not reported")
+        ensure("event=state store=s state=draining cause=peer_lost" in site.events(), "the state line")
+        while (status := site.get("gate-s")) == 200:
+            ensure(time.monotonic() - began < limit + 3, "still open well after the drain limit")
+            time.sleep(0.05)
+        closed = time.monotonic() - began
+        ensure(status == 503 and closed >= limit - 0.05, f"closed after {closed:.2f} s with {status}")
+        ensure(site.get("gate-s", "/health") == 503 and site.get("plain") == 200, "after the drain limit")
+        until(lambda: "event=drain_passed store=s drain_ms=3000" in site.events(), 3, "the line about the drain limit")
+        ensure(report_row(site)["drain_left_ms"] == "0", "time left after the limit")
+        # Serving again opens both, and a new drain has its own limit.
+        site.serve()
+        ensure(site.get("gate-s", "/health") == 200 and "drain_left_ms" not in report_row(site), "serving again")
+        site.command("drain s")
+        ensure(site.get("gate-s") == 200 and site.get("gate-s", "/health") == 503, "a second drain")
+        # Joining and failed close every path at once, as before.
+        for state, cause in ((JOINING, STALE_COPY), (0, 2)):
+            site.serve()
+            site.command(f"state s {state} {cause}")
+            ensure(site.get("gate-s") == 503 and site.get("gate-s", "/health") == 503, f"state {state}")
+        ensure(site.events().count("event=drain_passed") == 1, "a drain that ended early was said to pass")
+    finally:
+        site.stop()
+
+
+def drain_reload(args, root):
+    """A graceful reload while a store drains: the new workers keep the start the owner wrote, not one of their own."""
+    limit = 25.0 if WINDOWS else 6.0
+    site = Site(args, root, node=f"RepCacheNodeTiming drain {int(limit * 1000)}", health=True)
+    site.start()
+    try:
+        site.serve()
+        pid = site.running()[0]
+        began = time.monotonic()
+        ensure(site.command("drain s") == "ok", "stand-in drain")
+        time.sleep(2)                                  # a start taken again at the reload would be this much later
+        graceful(site)
+        ensure(time.monotonic() - began < limit - 1, "the reload took too long for this test")
+        ensure(site.running()[0] == pid and site.report()["owner"][0]["config_differs"] == "0", "the owner after the reload")
+        ensure(answers(site, "gate-s") == 200 and site.get("gate-s", "/health") == 503, "after the reload")
+        closed = until(lambda: answers(site, "gate-s") == 503 and time.monotonic(), limit + 5, "the gate after the drain limit") - began
+        ensure(limit - 0.05 <= closed < limit + 1.5, f"closed {closed:.2f} s after the drain began")
+        ensure(site.get("gate-s", "/health") == 503, "the health path after the drain limit")
+        until(lambda: site.events().count("event=drain_passed store=s") == 1, 3, "the line about the drain limit")
     finally:
         site.stop()
 
@@ -1839,7 +1928,7 @@ def memory(args, root):
             site.stop()
 
 
-CASES = [config_test, without_stores, closed_gate, inherited_gate, gate, single_process, one_owner, confined, relative_paths,
+CASES = [config_test, without_stores, closed_gate, inherited_gate, gate, draining, drain_reload, single_process, one_owner, confined, relative_paths,
          writable_page, keeps_copy, crash, steady, endpoint_taken, early_end, no_fork, no_helper, module_gone, module_removed, lost_status,
          hang, stalled, parent_gone, graceful_stop, failed, bad_enrollment, operator, late_order, no_endpoint, shared_endpoint, slow_leave,
          command_alone, own_log, separate, group_zero, memory]

@@ -27,7 +27,8 @@ static_assert(same<decltype(rl::NodeConfig::spec), rl::NodeSpec> && same<decltyp
 static_assert(same<decltype(rl::StoreReport::classes), std::vector<rs::ClassUsage>> && same<decltype(rl::StoreReport::link), rl::LinkUsage> &&
               same<decltype(rl::StoreReport::records), uint64_t> && same<decltype(rl::PeerReport::last_down), rl::Cause>);
 static_assert(static_cast<int>(rl::State::failed) == 0 && static_cast<int>(rl::State::joining) == 1 &&
-              static_cast<int>(rl::State::serving) == 2 && static_cast<int>(rl::State::frozen) == 3, "the page holds these numbers");
+              static_cast<int>(rl::State::serving) == 2 && static_cast<int>(rl::State::frozen) == 3 &&
+              static_cast<int>(rl::State::draining) == 4, "the page holds these numbers");
 
 int main() {
     struct Lines : rl::Sink {

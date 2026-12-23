@@ -44,7 +44,7 @@ void Node::stop() {
     if (thread_.joinable()) thread_.join();
     std::lock_guard<std::mutex> guard(mutex_);
     for (unsigned i = 0; i < hosted_.size(); ++i)
-        if (state(i) == State::serving) set(i, State::frozen, Cause::leave);
+        if (state(i) == State::serving || state(i) == State::draining) set(i, State::frozen, Cause::leave);
 }
 size_t Node::stores() const { return hosted_.size(); }
 int Node::store_index(std::string_view name) const {
@@ -80,7 +80,8 @@ Result Node::touch(unsigned s, std::string_view context, int64_t expires) {
 void Node::serve_alone() {
     std::lock_guard<std::mutex> guard(mutex_);
     for (unsigned i = 0; i < hosted_.size(); ++i)
-        if (state(i) == State::joining || state(i) == State::frozen) set(i, State::serving, Cause::by_operator);
+        if (state(i) == State::joining || state(i) == State::frozen || state(i) == State::draining)
+            set(i, State::serving, Cause::by_operator);
 }
 Report Node::report() const {
     std::lock_guard<std::mutex> guard(mutex_);
@@ -128,6 +129,10 @@ std::string Node::command(const std::string& line) {
         unsigned to = 0, why = 0;
         in >> to >> why;
         force(static_cast<unsigned>(s), static_cast<State>(to), static_cast<Cause>(why));
+        return "ok";
+    }
+    if (verb == "drain") {   // as a node that lost its writer; its writes are refused
+        force(static_cast<unsigned>(s), State::draining, Cause::peer_lost);
         return "ok";
     }
     if (verb == "fill") {

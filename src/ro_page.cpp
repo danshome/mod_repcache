@@ -14,10 +14,12 @@ void clear(Page& p) {
         s.cause.store(0);
         s.attached.store(0);
         s.records.store(0);
+        s.drain_since.store(0);
     }
     p.pid.store(0);
     p.log_failures.store(0);
     p.wants_endpoint.store(0);
+    p.drain_ms.store(0);
 }
 int find(const Page& p, const char* name) {
     if (p.magic.load(std::memory_order_acquire) != page_magic) return -1;
@@ -61,7 +63,16 @@ Need need(const Page* p, std::string_view name, bool client) {
     if (p) n.slot = find(*p, n.name);
     return n;
 }
-bool admits(const Page* p, const Need& n, uint64_t now_ms) {
+namespace {
+// Whether a draining store still admits. The start is written before the
+// state, so a state of draining comes with its start. No start, no limit or a
+// start too far ahead to be of this clock: as if the limit had passed.
+bool still_drains(const Page& p, const Slot& s, uint64_t now_ms) {
+    const uint64_t since = s.drain_since.load(std::memory_order_acquire), limit = p.drain_ms.load(std::memory_order_acquire);
+    if (!since || !limit || since > now_ms + stale_ms) return false;
+    return now_ms <= since || now_ms - since < limit;
+}
+bool judge(const Page* p, const Need& n, uint64_t now_ms, bool health) {
     if (!p || !n.name[0] || p->magic.load(std::memory_order_acquire) != page_magic || p->version != page_version ||
         p->bytes != sizeof(Page) || p->stores > max_stores)
         return false;
@@ -77,9 +88,15 @@ bool admits(const Page* p, const Need& n, uint64_t now_ms) {
     const uint64_t beat = p->beat_ms.load(std::memory_order_acquire);
     if (!beat || (now_ms > beat && now_ms - beat > stale_ms)) return false;
     const Slot& s = p->slot[slot];
-    if (s.state.load(std::memory_order_acquire) != 2) return false;   // rl::State::serving
+    const uint8_t state = s.state.load(std::memory_order_acquire);
+    // rl::State::serving, or rl::State::draining for the gate only
+    if (state != 2 && (health || state != 4 || !still_drains(*p, s, now_ms))) return false;
     if (n.client && s.attached.load(std::memory_order_acquire) == 0) return false;
     std::atomic_thread_fence(std::memory_order_acquire);
     return p->epoch.load(std::memory_order_relaxed) == epoch;
 }
+}  // namespace
+
+bool admits(const Page* p, const Need& n, uint64_t now_ms) { return judge(p, n, now_ms, false); }
+bool healthy(const Page* p, const Need& n, uint64_t now_ms) { return judge(p, n, now_ms, true); }
 }  // namespace ro
