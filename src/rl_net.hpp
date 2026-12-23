@@ -34,6 +34,8 @@ struct Sink {
 // The labels Net writes, and the numbers each carries:
 //   dial               attempt: the back-off step the attempt was made at
 //   connected          listening: 1 when this side accepted the connection
+//   disconnected       lost: 1 when the link ended without the engine asking and
+//                      was reported to it as lost, 0 when the engine had dropped it
 //   handshake_failed   reason: one of the Net::fail_* codes
 //   address_refused    (none): a connection from another address than the pair's
 //   key_staged         (none): a new local key was created and saved

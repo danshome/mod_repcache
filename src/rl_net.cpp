@@ -198,7 +198,10 @@ struct Net::Impl {
         Conn& c = *p.conn;
         const bool was_up = c.up;
         const uint64_t up_at = c.up_at;
-        if (was_up && !c.dropping) {
+        // A link the engine dropped is down for it already, and is not reported again.
+        const bool lost = was_up && !c.dropping;
+        if (was_up) line("disconnected", p, "lost", lost ? 1 : 0);
+        if (lost) {
             std::lock_guard<std::mutex> lock(*engine_mutex);
             engine->link_down(p.spec.node, Cause::lost, now());
         } else if (!was_up) {

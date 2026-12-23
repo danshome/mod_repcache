@@ -159,6 +159,9 @@ struct Options {
     bool relay = false;
     std::map<unsigned, int64_t> wall_offset_ms;
     uint64_t rotate_after_s = 60ull * 86400;
+    // Nodes whose host passes every drop on with reconnect_now set, or with
+    // cause planned, as an engine may that asks for them.
+    std::set<unsigned> reconnect_now, planned;
 };
 
 struct Write {
@@ -172,21 +175,28 @@ class Cluster;
 // held; sink lines arrive on the transport thread and take their own lock.
 struct Recorder : rl::Host, rl::Sink {
     rl::Net* net = nullptr;
+    bool force_reconnect_now = false, force_planned = false;   // set before start
+    std::function<void()> on_drop;                              // set before start
     // Under the engine mutex.
     std::vector<rl::State> states;
     std::vector<std::shared_ptr<rs::Store>> stores;
     std::map<rl::Event, unsigned> events;
     std::vector<std::pair<rl::Event, uint64_t>> log;   // every event with its a
+    std::vector<uint64_t> down_times;                  // when each link_down was reported
     std::map<uint16_t, bool> up;
     bool served = false;
     unsigned changes_after_serving = 0;
     // Under lines_mutex.
     std::mutex lines_mutex;
     std::vector<uint64_t> dials;
+    std::vector<uint64_t> disconnects;   // the lost field of each disconnected line
     std::map<std::string, unsigned> labels;
 
     void ready(uint16_t peer) override { net->ready(peer); }
-    void drop(uint16_t peer, rl::Cause cause, bool reconnect_now) override { net->drop(peer, cause, reconnect_now); }
+    void drop(uint16_t peer, rl::Cause cause, bool reconnect_now) override {
+        if (on_drop) on_drop();
+        net->drop(peer, force_planned ? rl::Cause::planned : cause, reconnect_now || force_reconnect_now);
+    }
     void state(unsigned store, rl::State s, rl::Cause, uint64_t) override {
         if (states.size() <= store) states.resize(store + 1, rl::State::failed);
         if (served) ++changes_after_serving;
@@ -201,12 +211,16 @@ struct Recorder : rl::Host, rl::Sink {
         ++events[e];
         log.emplace_back(e, a);
         if (e == rl::Event::link_up) up[peer] = true;
-        if (e == rl::Event::link_down) up[peer] = false;
+        if (e == rl::Event::link_down) {
+            up[peer] = false;
+            down_times.push_back(steady_ms());
+        }
     }
-    void line(const char* label, uint16_t, unsigned, const rl::Counter*, size_t) override {
+    void line(const char* label, uint16_t, unsigned, const rl::Counter* fields, size_t count) override {
         std::lock_guard<std::mutex> lock(lines_mutex);
         ++labels[label];
         if (std::string(label) == "dial") dials.push_back(steady_ms());
+        if (std::string(label) == "disconnected" && count == 1) disconnects.push_back(fields[0].value);
     }
 };
 
@@ -251,6 +265,9 @@ public:
     // Called on a node's transport thread each time next_frame said false;
     // set before that node starts.
     std::function<void(unsigned node, uint16_t peer)> on_empty;
+    // Called with the node's engine mutex held each time its engine drops a
+    // link; set before that node starts.
+    std::function<void(unsigned node)> on_drop;
 
     std::string dir(unsigned a, unsigned b) const {
         return (std::filesystem::path(root_.path) / ("e" + std::to_string(a) + "-" + std::to_string(b))).string();
@@ -276,6 +293,11 @@ public:
         NullHost null;
         const size_t limit = rl::Engine(spec(node), null, rl::Now{1, 1}).frame_limit();
         n.recorder = std::make_unique<Recorder>();
+        n.recorder->force_reconnect_now = options_.reconnect_now.count(node) != 0;
+        n.recorder->force_planned = options_.planned.count(node) != 0;
+        n.recorder->on_drop = [this, node] {
+            if (on_drop) on_drop(node);
+        };
         auto offset = options_.wall_offset_ms.find(node);
         n.net = std::make_unique<rl::Net>(peers, options_.timing, limit, options_.rotate_after_s, *n.recorder,
                                           offset == options_.wall_offset_ms.end() ? 0 : offset->second);
@@ -399,6 +421,22 @@ public:
         }
         return gaps;
     }
+    // When the node first attempted a connection after `since`, or 0.
+    uint64_t first_dial(unsigned node, uint64_t since) {
+        Recorder& r = *nodes_.at(node).recorder;
+        std::lock_guard<std::mutex> lock(r.lines_mutex);
+        for (uint64_t t : r.dials)
+            if (t >= since) return t;
+        return 0;
+    }
+    std::vector<uint64_t> disconnects(unsigned node) {
+        Recorder& r = *nodes_.at(node).recorder;
+        std::lock_guard<std::mutex> lock(r.lines_mutex);
+        return r.disconnects;
+    }
+    uint64_t last_down(unsigned node) {
+        return with(node, [](Node& n) { return n.recorder->down_times.empty() ? 0 : n.recorder->down_times.back(); });
+    }
 
     // The transport may be replacing the record while the test reads it; on
     // some file systems the name is briefly missing then, so read again.
@@ -445,11 +483,23 @@ private:
 // reading and discarding what comes back.
 class RawPeer {
 public:
-    explicit RawPeer(const std::string& enrollment) : profile_(peer::Profile::load(enrollment)) {
+    // from: the address to connect from, when not the enrollment's own.
+    explicit RawPeer(const std::string& enrollment, const std::string& from = {})
+        : profile_(peer::Profile::load(enrollment)) {
         const peer::Identity id = peer::Identity::open(profile_.directory, peer::hex(profile_.key_name));
         stream_ = std::make_unique<peer::Stream>(id, false, profile_.remote_pin, profile_.remote_next, 65600);
-        socket_ = peer::Socket::connect_to(peer::Address(profile_.local), peer::Address(profile_.remote),
-                                           peer::Clock::now() + std::chrono::seconds(5));
+        socket_ = peer::Socket::connect_to(peer::Address(from.empty() ? profile_.local : from),
+                                           peer::Address(profile_.remote), peer::Clock::now() + std::chrono::seconds(5));
+    }
+    // Makes the TLS connection and waits until node `node` of the cluster has
+    // said link_up for it, its `nth` connection.
+    void establish(Cluster& c, unsigned node, unsigned nth = 1) {
+        for (int i = 0; i < 1000 && !established() && !ended(); ++i) pump(5);
+        CHECK(established());
+        CHECK(wait_for([&] {
+            pump(5);
+            return c.labels(node, "connected") == nth;
+        }, 5));
     }
     bool established() const { return stream_->established(); }
     bool ended() const { return ended_; }
@@ -601,6 +651,111 @@ int main() {
         CHECK(c.labels(1, "key_received") == 1);
         CHECK(c.labels(1, "rotation_conflict") == 1 && c.downs(1, rl::Cause::rotation_conflict) == 1);
         CHECK(c.profile(1, 2).remote_next == next);   // the first offer was taken
+    }
+    {   // a key offer of the receiver's own key, or of the key it knows the
+        // peer by now, is a conflict, and nothing is saved for it
+        Cluster c(2, {});
+        c.start(1);
+        const auto held = c.profile(1, 2);
+        const peer::Pin offers[] = {held.local_pin, held.remote_pin};
+        for (unsigned i = 0; i < 2; ++i) {
+            RawPeer r(c.dir(2, 1));
+            r.establish(c, 1, i + 1);
+            r.send(key_frame(rl::Type::key_offer, offers[i]));
+            for (int k = 0; k < 400 && !r.ended() && c.downs(1, rl::Cause::rotation_conflict) == i; ++k) r.pump(5);
+            CHECK(c.downs(1, rl::Cause::rotation_conflict) == i + 1);
+            for (int k = 0; k < 1000 && !r.ended(); ++k) r.pump(5);
+            CHECK(r.ended());
+        }
+        CHECK(c.labels(1, "key_received") == 0 && c.profile(1, 2).remote_next == peer::Pin{});
+    }
+    {   // the listener takes a connection only from the address of the pair's remote
+        Cluster c(2, {});
+        c.start(1);
+        std::unique_ptr<RawPeer> r;
+        try {
+            r = std::make_unique<RawPeer>(c.dir(2, 1), "127.0.0.2:1");   // the port is not used
+        } catch (const peer::Error& e) {
+            // Only where the system has no second loopback address.
+            CHECK(std::string(e.what()) == "cannot bind outgoing interface");
+        }
+        if (r) {
+            for (int i = 0; i < 1000 && !r->ended(); ++i) r->pump(5);
+            CHECK(r->ended() && !r->established());
+            CHECK(wait_for([&] { return c.labels(1, "address_refused") == 1; }, 5));
+            CHECK(c.labels(1, "connected") == 0 && c.count(1, rl::Event::link_up) == 0);
+        }
+    }
+    {   // a link the engine drops is closed without being reported down again
+        Cluster c(2, {});
+        c.start(1);
+        RawPeer r(c.dir(2, 1));
+        r.establish(c, 1);
+        r.send(std::string(1, '\xEE'));   // no frame of the link is this short
+        for (int i = 0; i < 1000 && !r.ended(); ++i) r.pump(5);
+        CHECK(r.ended());
+        CHECK(wait_for([&] { return c.disconnects(1).size() == 1; }, 5));
+        CHECK(c.disconnects(1)[0] == 0);
+        CHECK(c.count(1, rl::Event::link_down) == 1 && c.downs(1, rl::Cause::bad_frame) == 1);
+    }
+    {   // after a planned drop the engine is asked for no further frame, and the
+        // connection closes
+        Options o;
+        o.planned = {1};
+        Cluster c(2, o);
+        std::atomic<unsigned> empties{0}, at_drop{UINT32_MAX};
+        c.on_empty = [&](unsigned node, uint16_t) {
+            if (node == 1) ++empties;
+        };
+        c.on_drop = [&](unsigned node) {
+            if (node == 1) at_drop = empties.load();
+        };
+        c.start(1);
+        RawPeer r(c.dir(2, 1));
+        r.establish(c, 1);
+        r.send(std::string(1, '\xEE'));
+        for (int i = 0; i < 1000 && !r.ended(); ++i) r.pump(5);
+        CHECK(r.ended());
+        CHECK(wait_for([&] { return c.disconnects(1).size() == 1; }, 5));
+        CHECK(at_drop.load() != UINT32_MAX && empties.load() == at_drop.load());
+    }
+    {   // a drop with reconnect_now is followed by the next attempt as soon as the
+        // connection is closed, without back-off, and by no second link_down
+        Options o;
+        o.relay = true;
+        o.timing.keepalive = 500;
+        o.timing.backoff_min = 6000;
+        o.timing.backoff_max = 12000;
+        o.reconnect_now = {2};
+        Cluster c(2, o);
+        c.start_all();
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+        c.relay(1, 2).pause(true);
+        CHECK(wait_for([&] { return c.downs(2, rl::Cause::keepalive) == 1; }, 5));
+        const uint64_t down_at = c.last_down(2);
+        CHECK(wait_for([&] { return c.first_dial(2, down_at) != 0; }, 5));
+        CHECK(c.first_dial(2, down_at) - down_at < 2000);   // back-off waits at least 3000
+        CHECK(c.disconnects(2).size() == 1 && c.disconnects(2)[0] == 0);
+        CHECK(c.count(2, rl::Event::link_down) == 1);
+    }
+    {   // after a link that was up for backoff_max, back-off starts again from backoff_min
+        Options o;
+        o.timing.backoff_min = 50;
+        o.timing.backoff_max = 800;
+        o.relay = true;
+        Cluster c(2, o);
+        c.relay(1, 2).refuse(true);
+        c.start_all();
+        sleep_ms(3000);   // the attempts fail until the back-off is at backoff_max
+        CHECK(c.dial_gaps(2, 0).size() >= 5);
+        c.relay(1, 2).refuse(false);
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+        sleep_ms(1000);   // up for longer than backoff_max
+        c.relay(1, 2).refuse(true);
+        const uint64_t cut_at = steady_ms();
+        c.relay(1, 2).cut();
+        CHECK(wait_for([&] { return c.first_dial(2, cut_at) != 0; }, 5));
+        CHECK(c.first_dial(2, cut_at) - cut_at < 250);   // without the reset at least 400
     }
     {   // a lost connection is redialled with back-off, and the peer is not hammered
         Options o;
