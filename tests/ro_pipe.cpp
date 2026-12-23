@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // The operator's pipe without a server: who may use it, a name somebody else
 // has, and callers that try to hold it. Needs an elevated administrator or the
-// system account, as the endpoint does.
+// system account, as the endpoint does. A pipe that another account serves is
+// checked only with such an account in RO_PIPE_OTHER_USER and
+// RO_PIPE_OTHER_PASSWORD, which the CI run makes for it.
 #include <cstdio>
 #include <windows.h>
 #include <aclapi.h>
@@ -10,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -109,8 +112,52 @@ std::string own_sid(HANDLE token) {
     LocalFree(text);
     return out;
 }
+struct Held {
+    HANDLE h = nullptr;
+    ~Held() { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+};
+// Adds an entry to what an object's access list allows; with old, the list
+// before is kept there to be put back.
+DWORD allow(HANDLE h, SE_OBJECT_TYPE type, PSID who, DWORD rights, PSECURITY_DESCRIPTOR* old = nullptr) {
+    PACL list = nullptr, more = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    DWORD e = GetSecurityInfo(h, type, DACL_SECURITY_INFORMATION, nullptr, nullptr, &list, nullptr, &sd);
+    if (e) return e;
+    EXPLICIT_ACCESSW entry{};
+    entry.grfAccessPermissions = rights;
+    entry.grfAccessMode = GRANT_ACCESS;
+    entry.grfInheritance = NO_INHERITANCE;
+    entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    entry.Trustee.ptstrName = static_cast<LPWSTR>(who);
+    e = SetEntriesInAclW(1, &entry, list, &more);
+    if (!e) e = SetSecurityInfo(h, type, DACL_SECURITY_INFORMATION, nullptr, nullptr, more, nullptr);
+    LocalFree(more);
+    if (old && !e) *old = sd; else LocalFree(sd);
+    return e;
+}
+template <class F>
+F from(HMODULE module, const char* name) {
+    return reinterpret_cast<F>(reinterpret_cast<void (*)()>(GetProcAddress(module, name)));
+}
+// Puts back the access list that allow kept.
+void restore(HANDLE h, SE_OBJECT_TYPE type, PSECURITY_DESCRIPTOR old) {
+    PACL list = nullptr;
+    BOOL present = FALSE, by_default = FALSE;
+    if (old && GetSecurityDescriptorDacl(old, &present, &list, &by_default))
+        SetSecurityInfo(h, type, DACL_SECURITY_INFORMATION, nullptr, nullptr, present ? list : nullptr, nullptr);
+    LocalFree(old);
+}
 // A pipe that another process serves, made by the account given, until it is ended.
+// Anyone may see whose process it is, so that a refusal of it is for its account
+// and not for a look that failed.
 int serve_other(const char* name, const char* owner) {
+    alignas(SID) char everyone[SECURITY_MAX_SID_SIZE];
+    DWORD n = sizeof everyone;
+    if (!CreateWellKnownSid(WinWorldSid, nullptr, everyone, &n)) return 30000 + static_cast<int>(GetLastError());
+    if (const DWORD e = allow(GetCurrentProcess(), SE_KERNEL_OBJECT, everyone, PROCESS_QUERY_LIMITED_INFORMATION)) return 30000 + static_cast<int>(e);
+    Held mine;
+    if (!OpenProcessToken(GetCurrentProcess(), READ_CONTROL | WRITE_DAC, &mine.h)) return 40000 + static_cast<int>(GetLastError());
+    if (const DWORD e = allow(mine.h, SE_KERNEL_OBJECT, everyone, TOKEN_QUERY)) return 40000 + static_cast<int>(e);
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, FALSE};
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorA((std::string("O:") + owner + "D:(A;;GA;;;WD)").c_str(), SDDL_REVISION_1,
                                                               &sa.lpSecurityDescriptor, nullptr))
@@ -245,38 +292,122 @@ int main(int argc, char** argv) {
             CHECK(ro::served_by_trusted(look.h, mine) && ro::served_by_trusted(look.h, other));
         }
         end.reset();
-        // This account without its rights, in a process of its own.
-        alignas(SID) char admins[SECURITY_MAX_SID_SIZE], system[SECURITY_MAX_SID_SIZE];
-        DWORD a = sizeof admins, s = sizeof system;
-        CHECK(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &a) &&
-              CreateWellKnownSid(WinLocalSystemSid, nullptr, system, &s));
-        SID_AND_ATTRIBUTES without[2] = {{admins, 0}, {system, 0}};
-        Token plain;
-        CHECK(CreateRestrictedToken(token.h, DISABLE_MAX_PRIVILEGE, 2, without, 0, nullptr, 0, nullptr, &plain.h));
-        char self[MAX_PATH];
-        CHECK(GetModuleFileNameA(nullptr, self, sizeof self));
-        const std::string name = c.endpoint + "_other";
-        std::string command = "\"" + std::string(self) + "\" serve " + name + " " + me.substr(4);
-        STARTUPINFOA si{};
-        si.cb = sizeof si;
-        PROCESS_INFORMATION pi{};
-        CHECK(CreateProcessAsUserA(plain.h, self, &command[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
-        for (const uint64_t until = ro::mono_ms() + 10000; !WaitNamedPipeA(name.c_str(), 1); rest(10)) {
-            // A child that ended says why: 10000 + the error of its security descriptor, 20000 + that of its pipe.
-            DWORD code = 0;
-            if (WaitForSingleObject(pi.hProcess, 0) != WAIT_TIMEOUT && GetExitCodeProcess(pi.hProcess, &code))
-                std::fprintf(stderr, "the restricted child ended with %lu\n", static_cast<unsigned long>(code));
-            CHECK(ro::mono_ms() < until && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT);
+        CHECK(!ro::served_by_trusted(GetCurrentProcess(), mine));                 // nor is anything but a pipe believed
+        // A process of another account that is not an administrator. CI makes
+        // one for the run and gives it to this test alone; its password is
+        // taken out of this process's environment at once.
+        wchar_t account[257] = L"", secret[257] = L"";
+        const DWORD u = GetEnvironmentVariableW(L"RO_PIPE_OTHER_USER", account, 257);
+        const DWORD p = GetEnvironmentVariableW(L"RO_PIPE_OTHER_PASSWORD", secret, 257);
+        SetEnvironmentVariableW(L"RO_PIPE_OTHER_PASSWORD", nullptr);
+        if (!u || u >= 257 || !p || p >= 257) {
+            SecureZeroMemory(secret, sizeof secret);
+            std::printf("skipped: a pipe served by another account, as RO_PIPE_OTHER_USER and RO_PIPE_OTHER_PASSWORD "
+                        "do not name a local account without administrator rights\n");
+        } else {
+            alignas(SID) char theirs[SECURITY_MAX_SID_SIZE];
+            wchar_t domain[256];
+            DWORD t = sizeof theirs, d = 256;
+            SID_NAME_USE use{};
+            if (!LookupAccountNameW(nullptr, account, theirs, &t, domain, &d, &use))
+                std::fprintf(stderr, "the other account was not found: %lu\n", static_cast<unsigned long>(GetLastError()));
+            else if (use != SidTypeUser || EqualSid(theirs, mine))
+                std::fprintf(stderr, "the other account is not another user\n");
+            CHECK(use == SidTypeUser && IsValidSid(theirs) && !EqualSid(theirs, mine));
+            LPSTR text = nullptr;
+            CHECK(ConvertSidToStringSidA(theirs, &text));
+            const std::string their_sid = text;
+            LocalFree(text);
+            // That account may use the window station and desktop of this
+            // process, which its process gets, until the block ends.
+            using Name = BOOL(WINAPI*)(HANDLE, int, PVOID, DWORD, LPDWORD);
+            using Station = HWINSTA(WINAPI*)();
+            using Desk = HDESK(WINAPI*)(DWORD);
+            using OpenStation = HWINSTA(WINAPI*)(LPCWSTR, BOOL, ACCESS_MASK);
+            using OpenDesk = HDESK(WINAPI*)(LPCWSTR, DWORD, BOOL, ACCESS_MASK);
+            using Close = BOOL(WINAPI*)(HANDLE);
+            const HMODULE user32 = LoadLibraryW(L"user32.dll");                   // not imported: the child has no use for it
+            CHECK(user32);
+            const auto name_of = from<Name>(user32, "GetUserObjectInformationW");
+            const auto station_of = from<Station>(user32, "GetProcessWindowStation");
+            const auto desk_of = from<Desk>(user32, "GetThreadDesktop");
+            const auto open_station = from<OpenStation>(user32, "OpenWindowStationW");
+            const auto open_desk = from<OpenDesk>(user32, "OpenDesktopW");
+            const auto close_station = from<Close>(user32, "CloseWindowStation");
+            const auto close_desk = from<Close>(user32, "CloseDesktop");
+            CHECK(name_of && station_of && desk_of && open_station && open_desk && close_station && close_desk);
+            wchar_t station_name[256] = L"", desk_name[256] = L"";
+            DWORD n = 0;
+            CHECK(name_of(station_of(), UOI_NAME, station_name, sizeof station_name, &n) &&
+                  name_of(desk_of(GetCurrentThreadId()), UOI_NAME, desk_name, sizeof desk_name, &n));
+            const HWINSTA station = open_station(station_name, FALSE, READ_CONTROL | WRITE_DAC);
+            const HDESK desk = open_desk(desk_name, 0, FALSE, READ_CONTROL | WRITE_DAC);
+            if (!station || !desk) std::fprintf(stderr, "window station or desktop not opened: %lu\n", static_cast<unsigned long>(GetLastError()));
+            CHECK(station && desk);
+            PSECURITY_DESCRIPTOR station_was = nullptr, desk_was = nullptr;
+            DWORD e = allow(station, SE_WINDOW_OBJECT, theirs, GENERIC_ALL, &station_was);
+            if (!e) e = allow(desk, SE_WINDOW_OBJECT, theirs, GENERIC_ALL, &desk_was);
+            if (e) std::fprintf(stderr, "window station or desktop not shared: %lu\n", static_cast<unsigned long>(e));
+            CHECK(!e);
+            // The child ends with this process at the latest: it is in a job
+            // that ends its processes when its last handle is closed.
+            Held job;
+            job.h = CreateJobObjectW(nullptr, nullptr);
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            CHECK(job.h && SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits, sizeof limits));
+            wchar_t self[MAX_PATH], folder[MAX_PATH];
+            const DWORD length = GetModuleFileNameW(nullptr, self, MAX_PATH);
+            CHECK(length && length < MAX_PATH);
+            std::wcscpy(folder, self);
+            *std::wcsrchr(folder, L'\\') = 0;
+            const std::string name = c.endpoint + "_other";
+            std::wstring command = L"\"" + std::wstring(self) + L"\" serve " + std::wstring(name.begin(), name.end()) + L" " +
+                                   std::wstring(their_sid.begin(), their_sid.end());
+            std::wstring where = std::wstring(station_name) + L"\\" + desk_name;
+            STARTUPINFOW si{};
+            si.cb = sizeof si;
+            si.lpDesktop = &where[0];
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            const BOOL started = CreateProcessWithLogonW(account, L".", secret, 0, self, &command[0], CREATE_SUSPENDED, nullptr, folder, &si, &pi);
+            e = GetLastError();
+            SecureZeroMemory(secret, sizeof secret);
+            if (!started) std::fprintf(stderr, "the child of the other account was not started: %lu\n", static_cast<unsigned long>(e));
+            CHECK(started);
+            Held process, thread;
+            process.h = pi.hProcess;
+            thread.h = pi.hThread;
+            if (!AssignProcessToJobObject(job.h, process.h)) {
+                std::fprintf(stderr, "the child of the other account is in no job: %lu\n", static_cast<unsigned long>(GetLastError()));
+                TerminateProcess(process.h, 1);
+                CHECK(false);
+            }
+            CHECK(ResumeThread(thread.h) != static_cast<DWORD>(-1));
+            for (const uint64_t until = ro::mono_ms() + 30000; !WaitNamedPipeA(name.c_str(), 1); rest(10)) {
+                // A child that ends says why: 10000 + the error of its security descriptor,
+                // 20000 + that of its pipe, 30000 or 40000 + that of showing its process or token.
+                DWORD code = 0;
+                const bool ended = WaitForSingleObject(process.h, 0) != WAIT_TIMEOUT;
+                if (ended && GetExitCodeProcess(process.h, &code))
+                    std::fprintf(stderr, "the child of the other account ended with %lu\n", static_cast<unsigned long>(code));
+                else if (!ended && ro::mono_ms() >= until)
+                    std::fprintf(stderr, "the child of the other account did not serve its pipe within 30 s\n");
+                CHECK(!ended && ro::mono_ms() < until);
+            }
+            {
+                Caller there(name);
+                CHECK(!ro::served_by_trusted(there.h, mine));                      // a stranger's, also for this account
+                CHECK(!ro::served_by_trusted(there.h, other));
+                CHECK(ro::served_by_trusted(there.h, theirs));                     // and its account is what was seen
+            }
+            CHECK(TerminateJobObject(job.h, 0) && WaitForSingleObject(process.h, 10000) == WAIT_OBJECT_0);
+            restore(desk, SE_WINDOW_OBJECT, desk_was);
+            restore(station, SE_WINDOW_OBJECT, station_was);
+            close_desk(desk);
+            close_station(station);
         }
-        {
-            Caller there(name);
-            CHECK(!ro::served_by_trusted(there.h, other));                         // for another account it is a stranger's
-            CHECK(ro::served_by_trusted(there.h, mine));
-            CHECK(!ro::served_by_trusted(GetCurrentProcess(), mine));             // nor is anything but a pipe believed
-        }
-        CHECK(TerminateProcess(pi.hProcess, 0));
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
     }
     {   // callers that write nothing, a little at a time, or never read
         Owner owner;
