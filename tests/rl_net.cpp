@@ -57,6 +57,9 @@ public:
     void cut() { cut_ = true; wake_.signal(); }
     // Closes each new connection as soon as it is accepted.
     void refuse(bool on) { refusing_ = on; wake_.signal(); }
+    // Stops reading and writing every connection it carries, so that what
+    // either end sends stays in the sockets and their buffers fill.
+    void stall(bool on) { stalled_ = on; wake_.signal(); }
 
 private:
     struct Side { peer::Socket socket; std::vector<peer::Byte> out; bool open = true; };
@@ -99,6 +102,10 @@ private:
             const size_t listen_slot = waiter.add(listener_, true, false);
             std::vector<std::pair<size_t, size_t>> slots;
             for (auto& p : pipes) {
+                if (stalled_) {
+                    slots.emplace_back(SIZE_MAX, SIZE_MAX);
+                    continue;
+                }
                 const size_t a = p->a.open ? waiter.add(p->a.socket, true, !p->a.out.empty()) : SIZE_MAX;
                 const size_t b = p->b.open ? waiter.add(p->b.socket, true, !p->b.out.empty()) : SIZE_MAX;
                 slots.emplace_back(a, b);
@@ -150,7 +157,7 @@ private:
     peer::Socket listener_;
     peer::Address to_;
     peer::Wake wake_;
-    std::atomic<bool> stopping_{false}, paused_{false}, cut_{false}, refusing_{false};
+    std::atomic<bool> stopping_{false}, paused_{false}, cut_{false}, refusing_{false}, stalled_{false};
     std::thread thread_;
 };
 
@@ -190,6 +197,7 @@ struct Recorder : rl::Host, rl::Sink {
     std::mutex lines_mutex;
     std::vector<uint64_t> dials;
     std::vector<uint64_t> disconnects;   // the lost field of each disconnected line
+    std::vector<uint64_t> disconnect_times;
     std::map<std::string, unsigned> labels;
 
     void ready(uint16_t peer) override { net->ready(peer); }
@@ -220,7 +228,10 @@ struct Recorder : rl::Host, rl::Sink {
         std::lock_guard<std::mutex> lock(lines_mutex);
         ++labels[label];
         if (std::string(label) == "dial") dials.push_back(steady_ms());
-        if (std::string(label) == "disconnected" && count == 1) disconnects.push_back(fields[0].value);
+        if (std::string(label) == "disconnected" && count == 1) {
+            disconnects.push_back(fields[0].value);
+            disconnect_times.push_back(steady_ms());
+        }
     }
 };
 
@@ -380,13 +391,17 @@ public:
 
     std::shared_ptr<Write> create(unsigned node, const std::string& ctx, const std::string& key,
                                   const std::string& value) {
+        return put(node, rs::Op::create, ctx, key, value);
+    }
+    std::shared_ptr<Write> put(unsigned node, rs::Op::Kind kind, const std::string& ctx, const std::string& key,
+                               const std::string& value) {
         auto w = std::make_shared<Write>();
         Node& n = nodes_.at(node);
         {
             std::lock_guard<std::mutex> lock(n.mutex);
             const rl::Now now = n.net->now();
             rs::Op op;
-            op.kind = rs::Op::create;
+            op.kind = kind;
             op.context = ctx;
             op.key = key;
             op.value = value;
@@ -434,6 +449,12 @@ public:
         std::lock_guard<std::mutex> lock(r.lines_mutex);
         return r.disconnects;
     }
+    // When each disconnected line of the node was written.
+    std::vector<uint64_t> disconnect_times(unsigned node) {
+        Recorder& r = *nodes_.at(node).recorder;
+        std::lock_guard<std::mutex> lock(r.lines_mutex);
+        return r.disconnect_times;
+    }
     uint64_t last_down(unsigned node) {
         return with(node, [](Node& n) { return n.recorder->down_times.empty() ? 0 : n.recorder->down_times.back(); });
     }
@@ -480,7 +501,7 @@ private:
 
 // Speaks for one end of a pair from its enrollment, with no engine behind it:
 // it makes the TLS connection to the other end and sends what it is given,
-// reading and discarding what comes back.
+// keeping the type of each frame that comes back.
 class RawPeer {
 public:
     // from: the address to connect from, when not the enrollment's own.
@@ -503,6 +524,8 @@ public:
     }
     bool established() const { return stream_->established(); }
     bool ended() const { return ended_; }
+    // The first byte of each frame received so far, in order.
+    const std::vector<peer::Byte>& types() const { return types_; }
     void send(const std::string& frame) {
         stream_->send(reinterpret_cast<const peer::Byte*>(frame.data()), frame.size());
     }
@@ -531,8 +554,8 @@ public:
                     break;
                 }
                 if (n > 0) stream_->feed(buffer, static_cast<size_t>(n));
-                while (stream_->receive(frame)) {
-                }
+                while (stream_->receive(frame))
+                    if (!frame.empty()) types_.push_back(frame[0]);
                 if (n == 0) sleep_ms(2);
             } catch (const peer::Error&) {
                 ended_ = true;
@@ -545,6 +568,7 @@ private:
     peer::Socket socket_;
     std::unique_ptr<peer::Stream> stream_;
     std::vector<peer::Byte> out_;
+    std::vector<peer::Byte> types_;
     bool ended_ = false;
 };
 
@@ -698,6 +722,89 @@ int main() {
         CHECK(c.disconnects(1)[0] == 0);
         CHECK(c.count(1, rl::Event::link_down) == 1 && c.downs(1, rl::Cause::bad_frame) == 1);
     }
+    {   // a drop for a cause other than planned sends what the engine queued
+        // before it: a hello of another protocol version gets its refuse
+        Cluster c(2, {});
+        c.start(1);
+        RawPeer r(c.dir(2, 1));
+        r.establish(c, 1);
+        rl::Msg m;
+        m.type = rl::Type::hello;
+        m.proto = rl::protocol + 1;
+        m.node = 2;
+        m.generation = 1;
+        m.wall_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+        m.tolerance_s = 5;
+        m.chunk_bytes = rl::NodeSpec{}.chunk_bytes;
+        m.members = {1, 2};
+        m.stores = 1;
+        std::string hello;
+        rl::encode(m, hello);
+        r.send(hello);
+        for (int i = 0; i < 1000 && !r.ended(); ++i) r.pump(5);
+        CHECK(r.ended());
+        CHECK(c.downs(1, rl::Cause::version) >= 1);
+        const auto& types = r.types();
+        CHECK(std::find(types.begin(), types.end(), static_cast<peer::Byte>(rl::Type::refuse)) != types.end());
+    }
+    {   // a dropped link whose far end reads nothing more is closed once
+        // peer_wait has passed, not when its output drains
+        Options o;
+        o.relay = true;
+        o.timing.keepalive = 1500;
+        Cluster c(2, o);
+        c.start_all();
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+        c.relay(1, 2).stall(true);
+        sleep_ms(50);
+        // Writes until the link allowance is full, which it becomes only once
+        // the sockets between the nodes (several MB on loopback) hold all they
+        // can and node 1's output has stopped.
+        const std::string value(3900, 'v');
+        unsigned refused_in_a_row = 0;
+        const uint64_t until = steady_ms() + 2500;   // the keepalive bound drops the link at 3000
+        for (int i = 0; refused_in_a_row < 200 && steady_ms() < until; ++i) {
+            auto w = c.put(1, i < 160 ? rs::Op::create : rs::Op::update, "c", "k" + std::to_string(i % 160), value);
+            if (w->done && w->result == rl::Result::ok) refused_in_a_row = 0;
+            else ++refused_in_a_row;
+            if (i % 20 == 0) sleep_ms(1);
+        }
+        CHECK(refused_in_a_row == 200);
+        CHECK(wait_for([&] { return c.downs(1, rl::Cause::keepalive) == 1; }, 10));
+        const uint64_t down_at = c.last_down(1);
+        CHECK(wait_for([&] { return c.disconnects(1).size() == 1; }, 5));
+        const uint64_t closed_at = c.disconnect_times(1)[0];
+        CHECK(c.disconnects(1)[0] == 0);
+        // It waited for its output, which never drained, for peer_wait (800 ms).
+        CHECK(closed_at - down_at >= 600 && closed_at - down_at < 800 + 700);
+    }
+    {   // a second connection for a pair waits until the first has ended, and
+        // only then takes its place
+        Options o;
+        o.timing.peer_wait = 3000;   // the engine does not end the first for want of a hello meanwhile
+        Cluster c(2, o);
+        c.start(1);
+        auto first = std::make_unique<RawPeer>(c.dir(2, 1));
+        first->establish(c, 1);
+        RawPeer second(c.dir(2, 1));
+        const uint64_t until = steady_ms() + 200;
+        while (steady_ms() < until) {
+            first->pump(5);
+            second.pump(5);
+        }
+        CHECK(!second.established() && !second.ended());
+        CHECK(c.labels(1, "connected") == 1 && c.disconnects(1).empty());
+        first.reset();   // the first connection ends
+        for (int i = 0; i < 1000 && !second.established() && !second.ended(); ++i) second.pump(5);
+        CHECK(second.established());
+        CHECK(wait_for([&] {
+            second.pump(5);
+            return c.labels(1, "connected") == 2;
+        }, 5));
+        // The first was reported to the engine as lost before the second came up.
+        CHECK(c.disconnects(1).size() == 1 && c.disconnects(1)[0] == 1);
+    }
     {   // after a planned drop the engine is asked for no further frame, and the
         // connection closes
         Options o;
@@ -777,6 +884,9 @@ int main() {
         c.relay(1, 2).refuse(false);
         CHECK(wait_for([&] { return c.linked(1, 2); }, 5));
         CHECK(c.downs(1, rl::Cause::lost) == 1 && c.downs(2, rl::Cause::lost) == 1);
+        // Each refused attempt ended before link_up with no key fault, so it
+        // was only counted: none of them reaches the engine as a pin refusal.
+        CHECK(c.downs(2, rl::Cause::pin) == 0 && c.count(2, rl::Event::link_refused) == 0);
     }
     {   // a paused peer is dropped by the keepalive bound, not kept forever, and relinks after
         Options o;
