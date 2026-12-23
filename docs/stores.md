@@ -108,7 +108,9 @@ starts an empty one, and only a graceful reload keeps the copy. On Windows every
 | `-X` (one process) | The owner runs, not supervised | The owner runs and is replaced if it dies |
 
 The pause before a new owner grows with each owner that dies early. It starts again after an owner that
-ran 60 s. A replaced owner starts empty and takes its copy from the peer.
+ran 60 s. A replaced owner starts empty and takes its copy from the peer. On Windows the parent itself
+waits out the last pause before it starts an executable that cannot have waited: one of another version,
+one the system cannot run, or one that ended within 1 s of its start three times in a row.
 
 On Linux, a module file that was replaced on disk needs a full stop and start of Apache, not a reload or
 a restart.
@@ -170,6 +172,11 @@ program, the stores run without the operator command. The error log says
 owner's log has `event=endpoint_failed`, and `event=endpoint_open` once it has one. A socket file that
 nobody listens on any more is removed and replaced.
 
+On Windows that line reads `event=endpoint_failed operator_command=refuses_pipe_of_other_account`. Before
+it sends anything, the operator command looks at the process that serves the pipe. Unless that process
+runs as the system account, as the command's own account or as an elevated administrator, the command
+sends nothing, says that the pipe is served by another account, and ends with 3.
+
 An owner tries again every 5 s, except on Unix in a server that is started as root: there the owner has
 given up root and cannot open the endpoint itself, so the parent opens it for the owner at its next look,
 about every 10 s. With `-X` that server has no such look, and the endpoint waits for a restart.
@@ -225,7 +232,7 @@ peer.
 | --- | --- |
 | 0 | Done |
 | 2 | Wrong arguments |
-| 3 | The owner cannot be reached with this account, or its answer did not arrive whole |
+| 3 | The owner cannot be reached with this account, or its answer did not arrive whole. On Windows also: the pipe is served by another account, and nothing was sent |
 | 4 | Refused: this account may not use the command, or the request is unknown |
 | 5 | No node to instruct, because the owner could not start one |
 

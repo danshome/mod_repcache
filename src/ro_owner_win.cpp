@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <thread>
 
@@ -190,6 +192,36 @@ HANDLE given(uint64_t value) { return reinterpret_cast<HANDLE>(static_cast<uintp
 }
 }  // namespace
 std::unique_ptr<Endpoint> open_endpoint(const HostConfig& c) { return std::make_unique<PipeEndpoint>(c); }
+// The account of the process is what counts, not the owner it gives the
+// objects it makes, which that process may choose.
+bool served_by_trusted(void* pipe, const void* account) {
+    ULONG pid = 0;
+    if (!GetNamedPipeServerProcessId(pipe, &pid) || !pid) return false;
+    Handle process, token;
+    process.h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process.h || !OpenProcessToken(process.h, TOKEN_QUERY, &token.h)) return false;
+    alignas(TOKEN_USER) char user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD size = 0;
+    if (!GetTokenInformation(token.h, TokenUser, user, sizeof user, &size)) return false;
+    const PSID who = reinterpret_cast<TOKEN_USER*>(user)->User.Sid;
+    if (IsWellKnownSid(who, WinLocalSystemSid)) return true;
+    if (account && IsValidSid(const_cast<void*>(account)) && EqualSid(who, const_cast<void*>(account))) return true;
+    // An elevated administrator: the administrators group in force, not only
+    // there to deny, as the endpoint's access list asks of a caller. That is
+    // what elevation gives an administrator.
+    size = 0;
+    GetTokenInformation(token.h, TokenGroups, nullptr, 0, &size);
+    if (!size) return false;
+    std::unique_ptr<char[]> groups(new (std::nothrow) char[size]);
+    if (!groups || !GetTokenInformation(token.h, TokenGroups, groups.get(), size, &size)) return false;
+    const auto* list = reinterpret_cast<const TOKEN_GROUPS*>(groups.get());
+    for (DWORD i = 0; i < list->GroupCount; ++i) {
+        const SID_AND_ATTRIBUTES& g = list->Groups[i];
+        if (IsWellKnownSid(g.Sid, WinBuiltinAdministratorsSid))
+            return (g.Attributes & SE_GROUP_ENABLED) && !(g.Attributes & SE_GROUP_USE_FOR_DENY_ONLY);
+    }
+    return false;
+}
 }  // namespace ro
 
 // 0 left as told, 2 not started by this version's module, 3 settings, 4 stuck

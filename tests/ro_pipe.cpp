@@ -108,9 +108,23 @@ std::string own_sid(HANDLE token) {
     LocalFree(text);
     return out;
 }
+// A pipe that another process serves, made by the account given, until it is ended.
+int serve_other(const char* name, const char* owner) {
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, FALSE};
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA((std::string("O:") + owner + "D:(A;;GA;;;WD)").c_str(), SDDL_REVISION_1,
+                                                              &sa.lpSecurityDescriptor, nullptr))
+        return 3;
+    const HANDLE h = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, 0, 1, 256, 256, 0, &sa);
+    LocalFree(sa.lpSecurityDescriptor);
+    if (h == INVALID_HANDLE_VALUE) return 3;
+    ConnectNamedPipe(h, nullptr);
+    Sleep(INFINITE);
+    return 0;
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 4 && !std::strcmp(argv[1], "serve")) return serve_other(argv[2], argv[3]);
     ro::HostConfig c;
     c.endpoint = "\\\\.\\pipe\\ro_pipe_" + std::to_string(GetCurrentProcessId());
     Token token;
@@ -213,6 +227,50 @@ int main() {
             bad.endpoint = name;
             CHECK(refusal(bad) == "endpoint is not a pipe name");
         }
+    }
+    {   // the operator command believes a pipe that the system, its own account or an elevated administrator serves
+        alignas(TOKEN_USER) char user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+        DWORD size = 0;
+        CHECK(GetTokenInformation(token.h, TokenUser, user, sizeof user, &size));
+        const PSID mine = reinterpret_cast<TOKEN_USER*>(user)->User.Sid;
+        alignas(SID) char other[SECURITY_MAX_SID_SIZE];
+        DWORD o = sizeof other;
+        CHECK(CreateWellKnownSid(WinLocalServiceSid, nullptr, other, &o));
+        Owner owner;
+        auto end = ro::open_endpoint(c);
+        end->serve(owner.control());
+        {
+            Caller look(c.endpoint);                                               // this process, an elevated administrator
+            CHECK(ro::served_by_trusted(look.h, mine) && ro::served_by_trusted(look.h, other));
+        }
+        end.reset();
+        // This account without its rights, in a process of its own.
+        alignas(SID) char admins[SECURITY_MAX_SID_SIZE], system[SECURITY_MAX_SID_SIZE];
+        DWORD a = sizeof admins, s = sizeof system;
+        CHECK(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &a) &&
+              CreateWellKnownSid(WinLocalSystemSid, nullptr, system, &s));
+        SID_AND_ATTRIBUTES without[2] = {{admins, 0}, {system, 0}};
+        Token plain;
+        CHECK(CreateRestrictedToken(token.h, DISABLE_MAX_PRIVILEGE, 2, without, 0, nullptr, 0, nullptr, &plain.h));
+        char self[MAX_PATH];
+        CHECK(GetModuleFileNameA(nullptr, self, sizeof self));
+        const std::string name = c.endpoint + "_other";
+        std::string command = "\"" + std::string(self) + "\" serve " + name + " " + me.substr(4);
+        STARTUPINFOA si{};
+        si.cb = sizeof si;
+        PROCESS_INFORMATION pi{};
+        CHECK(CreateProcessAsUserA(plain.h, self, &command[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
+        for (const uint64_t until = ro::mono_ms() + 10000; !WaitNamedPipeA(name.c_str(), 1); rest(10))
+            CHECK(ro::mono_ms() < until && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT);
+        {
+            Caller there(name);
+            CHECK(!ro::served_by_trusted(there.h, other));                         // for another account it is a stranger's
+            CHECK(ro::served_by_trusted(there.h, mine));
+            CHECK(!ro::served_by_trusted(GetCurrentProcess(), mine));             // nor is anything but a pipe believed
+        }
+        CHECK(TerminateProcess(pi.hProcess, 0));
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
     }
     {   // callers that write nothing, a little at a time, or never read
         Owner owner;

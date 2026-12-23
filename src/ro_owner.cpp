@@ -282,7 +282,13 @@ void run(const HostConfig& config, Page& page, std::unique_ptr<Endpoint> opened,
         endpoint = std::move(offered);
         return true;
     };
+#ifdef _WIN32
+    // The operator command does not send anything to a pipe of that name that
+    // a process of another account serves.
+    if (!take(std::move(opened))) log.line("event=endpoint_failed operator_command=refuses_pipe_of_other_account");
+#else
     if (!take(std::move(opened))) log.line("event=endpoint_failed");
+#endif
     uint64_t asked = mono_ms();
     auto try_endpoint = [&] {
         if (endpoint || !life.reopen || mono_ms() - asked < 5000) return;

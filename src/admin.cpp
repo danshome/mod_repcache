@@ -21,6 +21,10 @@
 #include <cstring>
 #include <string>
 
+#ifdef _WIN32
+#include "ro_owner.hpp"
+#endif
+
 int admin_main(int argc, char** argv);
 
 namespace {
@@ -38,12 +42,15 @@ bool complete(const std::string& s) {
 std::string until(Clock::time_point end) {
     return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(end.time_since_epoch()).count() + 1);
 }
-// On each platform exchange and ask are false when the owner did not take the
-// whole request, and then nothing is carried out. The answer is whatever came
-// before the end of the time, so the caller asks whether it is complete.
+// On each platform exchange is false, and ask is not yes, when the owner did
+// not take the whole request, and then nothing is carried out. The answer is
+// whatever came before the end of the time, so the caller asks whether it is
+// complete. Foreign: a pipe that is not the owner's, which got nothing.
+enum class Asked { yes, unreachable, foreign };
 #ifdef _WIN32
 // A pipe of this name that somebody else made first must not get an
-// instruction or be believed.
+// instruction or be believed. Its owner, which its maker sets, and the
+// account of the process that serves it are both looked at.
 bool made_by_an_administrator(HANDLE pipe) {
     PSID owner = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -54,13 +61,21 @@ bool made_by_an_administrator(HANDLE pipe) {
     LocalFree(sd);
     return ok;
 }
+bool served_by_trusted(HANDLE pipe) {
+    HANDLE token = nullptr;
+    alignas(TOKEN_USER) char user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD size = 0;
+    const bool known = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
+                       GetTokenInformation(token, TokenUser, user, sizeof user, &size);
+    if (token) CloseHandle(token);
+    return ro::served_by_trusted(pipe, known ? reinterpret_cast<TOKEN_USER*>(user)->User.Sid : nullptr);
+}
 // The owner's pipe has room for a whole request, so to write one does not
 // wait. To read could, so nothing is read before it is there.
 bool exchange(HANDLE pipe, const std::string& request, Clock::time_point end, std::string& out) {
     const std::string line = request + " " + until(end) + "\n";
     DWORD n = 0;
-    if (!made_by_an_administrator(pipe) || !WriteFile(pipe, line.data(), static_cast<DWORD>(line.size()), &n, nullptr) || n != line.size())
-        return false;
+    if (!WriteFile(pipe, line.data(), static_cast<DWORD>(line.size()), &n, nullptr) || n != line.size()) return false;
     char buffer[4096];
     while (!complete(out) && out.size() < longest_answer && Clock::now() < end) {
         DWORD there = 0;
@@ -75,7 +90,7 @@ bool exchange(HANDLE pipe, const std::string& request, Clock::time_point end, st
     }
     return true;
 }
-bool ask(const char*, const std::string& request, std::string& out) {
+Asked ask(const char*, const std::string& request, std::string& out) {
     const auto end = Clock::now() + std::chrono::seconds(5);
     // Taken from the whole command line: the endpoint can hold characters that
     // main's arguments cannot.
@@ -83,18 +98,20 @@ bool ask(const char*, const std::string& request, std::string& out) {
     wchar_t** words = CommandLineToArgvW(GetCommandLineW(), &count);
     const std::wstring name = words && count == 4 ? words[2] : L"";
     LocalFree(words);
-    if (name.compare(0, 9, L"\\\\.\\pipe\\")) return false;     // never another machine and never a file
+    if (name.compare(0, 9, L"\\\\.\\pipe\\")) return Asked::unreachable;     // never another machine and never a file
     for (;;) {
         // The owner may see who calls and may not act as the caller.
         HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                                   SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (pipe != INVALID_HANDLE_VALUE) {
-            const bool asked = exchange(pipe, request, end, out);
+            const Asked asked = !made_by_an_administrator(pipe) || !served_by_trusted(pipe) ? Asked::foreign
+                                : exchange(pipe, request, end, out)                         ? Asked::yes
+                                                                                            : Asked::unreachable;
             CloseHandle(pipe);
             return asked;
         }
         // Another caller is served at the moment.
-        if (GetLastError() != ERROR_PIPE_BUSY || Clock::now() >= end) return false;
+        if (GetLastError() != ERROR_PIPE_BUSY || Clock::now() >= end) return Asked::unreachable;
         Sleep(20);
     }
 }
@@ -131,16 +148,16 @@ bool exchange(int fd, const sockaddr_un& to, const std::string& request, std::st
     }
     return true;
 }
-bool ask(const char* endpoint, const std::string& request, std::string& out) {
+Asked ask(const char* endpoint, const std::string& request, std::string& out) {
     signal(SIGPIPE, SIG_IGN);
     sockaddr_un to{};
     to.sun_family = AF_UNIX;
-    if (std::strlen(endpoint) >= sizeof to.sun_path) return false;
+    if (std::strlen(endpoint) >= sizeof to.sun_path) return Asked::unreachable;
     std::strcpy(to.sun_path, endpoint);
     const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     const bool asked = fd >= 0 && exchange(fd, to, request, out);
     if (fd >= 0) close(fd);
-    return asked;
+    return asked ? Asked::yes : Asked::unreachable;
 }
 #endif
 // The request was sent and its answer did not get to whoever asked.
@@ -161,8 +178,12 @@ int admin_main(int argc, char** argv) {
         return 2;
     }
     std::string out;
-    if (!ask(argv[2], argv[3], out)) {
-        std::fputs("the store owner cannot be reached with this account\n", stderr);
+    const Asked asked = ask(argv[2], argv[3], out);
+    if (asked != Asked::yes) {
+        std::fputs(asked == Asked::foreign ? "the store owner cannot be reached with this account: the pipe of that name is served by "
+                                             "another account, and nothing was sent to it\n"
+                                           : "the store owner cannot be reached with this account\n",
+                   stderr);
         return 3;
     }
     if (!complete(out)) return unanswered(argv[3], out.size() < longest_answer ? "the answer is not complete" : "the answer is too long");

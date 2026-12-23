@@ -130,6 +130,7 @@ int parent(const char* pair, const char* log, const char* endpoint, const char* 
 int main(int argc, char** argv) {
     if (argc == 6 && !std::strcmp(argv[1], "parent")) return parent(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 3 && !std::strcmp(argv[1], "--owner")) {                         // as an older version answers what it does not know
+        if (const char* life = std::getenv("RO_WINDOWS_OWNER_LIFE_MS")) Sleep(std::strtoul(life, nullptr, 10));
         const char* code = std::getenv("RO_WINDOWS_OWNER_EXIT");                 // or as the system ends a program it cannot run
         return code ? static_cast<int>(std::strtoul(code, nullptr, 10)) : 2;
     }
@@ -253,6 +254,7 @@ int main(int argc, char** argv) {
         const std::wstring there = L"--store " + ro::wide(plain);
         Ran r = run(pair, there + L" serve-alone");
         CHECK(r.code == 3 && has(r.text, "cannot be reached"));
+        CHECK(has(r.text, "served by another account"));
         ConnectNamedPipe(fake, nullptr);
         char got[256];
         DWORD n = 0;
@@ -337,10 +339,31 @@ int main(int argc, char** argv) {
     ro_win_unwatch(&none);
     CHECK(none.early == 4 && none.delay == 4000 && !none.owner);
     CHECK(!_putenv_s("RO_WINDOWS_OWNER_EXIT", ""));
+    // One that ends by itself at once, with a code that tells nothing, is
+    // started again at once twice. After the third such end in a row the
+    // parent waits for the last delay to be over.
+    CHECK(!_putenv_s("RO_WINDOWS_OWNER_EXIT", "3"));
+    none.early = none.quick = 0;
+    said.errors = 0;
+    const uint64_t quick = ro::mono_ms();
+    CHECK(ro_win_launch(&none, say, &said) && ro_win_watch(&none, say, &said));
+    CHECK(wait_for([&] { return said.errors >= 3; }) && ro::mono_ms() - quick < 1500);
+    CHECK(wait_for([&] { return said.errors >= 4; }) && ro::mono_ms() - quick >= 2000);
+    ro_win_unwatch(&none);
+    CHECK(said.errors == 4 && none.quick == 4 && none.early == 4 && none.delay == 4000 && !none.owner);
+    // One that lives past 1 s begins that count again, so the next one is started at once.
+    CHECK(!_putenv_s("RO_WINDOWS_OWNER_LIFE_MS", "1500"));
+    CHECK(ro_win_watch(&none, say, &said) && wait_for([&] { return said.errors >= 5; }));
+    const uint64_t lived = ro::mono_ms();
+    CHECK(wait_for([&] { return said.errors >= 6; }) && ro::mono_ms() - lived < 4000);
+    ro_win_unwatch(&none);
+    CHECK(none.quick == 0);
+    CHECK(!_putenv_s("RO_WINDOWS_OWNER_LIFE_MS", "") && !_putenv_s("RO_WINDOWS_OWNER_EXIT", ""));
     ro_win_close(&none);
 
     const std::string text = take_log(ro::wide(log));
     CHECK(has(text, "event=owner_start epoch=1 ") && has(text, "event=endpoint_failed") && has(text, "event=endpoint_open"));
+    CHECK(has(text, "event=endpoint_failed operator_command=refuses_pipe_of_other_account"));
     CHECK(has(text, ("event=operator request=serve-alone caller=sid:" + own_sid() + " allowed=1").c_str()));
     CHECK(has(text, "event=owner_leave epoch=6"));
     RemoveDirectoryW(dir.c_str());

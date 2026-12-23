@@ -51,7 +51,12 @@ struct Endpoint {
 // Opens the local endpoint for the operator account only. Throws
 // std::runtime_error with a fixed text when it cannot.
 std::unique_ptr<Endpoint> open_endpoint(const HostConfig&);
-#ifndef _WIN32
+#ifdef _WIN32
+// Whether the process at the server end of this pipe handle runs as the
+// system account, as the account whose SID is given, or as an elevated
+// administrator. Anything that cannot be found out counts as no.
+bool served_by_trusted(void* pipe, const void* account);
+#else
 // An owner that gave up root cannot open the endpoint any more. The server's
 // parent then opens it and sends it over a stream socket pair. Neither waits.
 // The descriptor to close once endpoint_taken says so; -1 when it was not

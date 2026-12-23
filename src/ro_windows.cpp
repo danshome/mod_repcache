@@ -17,7 +17,8 @@
 #include "ro_page.hpp"
 
 namespace {
-constexpr DWORD hung_ms = 30000, again_ms = 10000, check_ms = 5000, retry_ms = 30000;
+constexpr DWORD hung_ms = 30000, again_ms = 10000, check_ms = 5000, retry_ms = 30000, quick_ms = 1000;
+constexpr uint32_t quick_ends = 3;
 constexpr size_t helper_most = sizeof(ro_win::helper) / sizeof(wchar_t);
 
 // An owner that ran this long did not fail at its start.
@@ -101,20 +102,23 @@ HANDLE start(ro_win* w, uint32_t delay, DWORD& pid) {
     return ok ? pi.hProcess : nullptr;
 }
 
-// The owner's process has ended. True when it cannot have waited out its
-// delay: it was of another version, which ends with 2 before it reads its
-// delay, or the system could not run it and gave a status of its own.
+// The owner's process has ended. True when the next one has to wait in the
+// parent, because this one cannot have waited out its delay: it was of another
+// version, which ends with 2 before it reads its delay, or the system could
+// not run it and gave a status of its own. So does an executable that ends of
+// itself at once: after the third end in a row within 1 s of its start.
 bool bury(ro_win& w, ro_say say, void* arg) {
     char text[200];
     DWORD code = 0;
     GetExitCodeProcess(w.owner, &code);
+    w.quick = ro::mono_ms() < w.started + quick_ms ? w.quick + 1 : 0;
     std::snprintf(text, sizeof text, "store owner %lu ended with code %lu; its records are gone from this node%s", GetProcessId(w.owner),
                   code, code == 2 ? "; its executable is of another version than the module" : "");
     drop(w.owner);
     ro_page_no_owner(w.page, w.epoch);
     ++w.early;
     say(arg, 1, text);
-    return code == 2 || code >= 0xC0000000u;
+    return code == 2 || code >= 0xC0000000u || w.quick >= quick_ends;
 }
 
 struct Supervisor { ro_win* w; ro_say say; void* arg; };
@@ -126,7 +130,8 @@ unsigned __stdcall supervise(void* p) {
     // While there is no owner, when one is started again. An owner waits out
     // its delay itself, so after a death, also one during that wait, the next
     // starts at once and waits its own, longer one. An executable that could
-    // not have waited is started again only when the last delay is over.
+    // not have waited, or that keeps ending at once, is started again only
+    // when the last delay is over.
     uint64_t next = w.told ? ro::mono_ms() + retry_ms : w.started + w.delay;
     for (;;) {
         const uint64_t before = ro::mono_ms();
