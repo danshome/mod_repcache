@@ -630,6 +630,12 @@ struct Net::Impl {
             if (c.dropping) until = std::min(until, c.close_at);
             if (c.up && c.holding && !c.dropping && can_receive(p)) busy = true;
             if (c.eof && !c.dropping) busy = true;
+            // Work that no socket event announces: a ready raised inside tick,
+            // or frames left when the output stopped at the stream's mark and
+            // the socket then took everything.
+            if (c.up && !c.planned && c.stream->can_send() &&
+                (c.dropping ? !c.drained : (c.ask || !c.own.empty())))
+                busy = true;
         }
         const uint64_t at = steady_ms();
         int timeout = 0;

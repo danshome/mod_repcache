@@ -555,6 +555,35 @@ int main() {
         CHECK(wait_for([&] { return c.read(2, "c", "late").value == "v"; }, 10));
         CHECK(steady_ms() - submitted.load() < 1500);
     }
+    {   // an idle link stays up: the pings that tick queues go out at once, not
+        // when some unrelated socket event or the one-second cap on a wait comes
+        Options o;
+        o.timing.keepalive = 400;
+        Cluster c(2, o);
+        c.start_all();
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+        sleep_ms(6000);
+        CHECK(c.count(1, rl::Event::link_down) == 0 && c.count(2, rl::Event::link_down) == 0);
+        CHECK(c.labels(1, "connected") == 1 && c.labels(2, "connected") == 1);
+    }
+    {   // a node that starts empty takes a store near its 1 MiB budget from its
+        // peer quickly: output that stopped at the stream's mark goes on at once
+        Cluster c(2, {});
+        c.start_all();
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+        const std::string value(3900, 'v');
+        for (int i = 0; i < 160; ++i) {
+            auto w = c.create(1, "c", "k" + std::to_string(i), value);
+            CHECK(wait_for([&] { return w->done.load(); }, 5) && w->result == rl::Result::ok);
+        }
+        c.stop(2);
+        const uint64_t t0 = steady_ms();
+        c.start(2);
+        CHECK(wait_for([&] {
+            return c.all_serving() && c.read(2, "c", "k0").value == value && c.read(2, "c", "k159").value == value;
+        }, 20));
+        CHECK(steady_ms() - t0 < 1000);
+    }
     {   // a peer that offers its next key twice on one connection is dropped,
         // and what it sends cannot queue answers on this node
         Cluster c(2, {});
