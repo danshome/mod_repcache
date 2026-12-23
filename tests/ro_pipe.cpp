@@ -188,6 +188,93 @@ int admins_in(HANDLE token) {
     }
     return 0;
 }
+// What a token's process makes without an access list of its own gets: the
+// token's owner and default access list, as text.
+std::string defaults_of(HANDLE token) {
+    DWORD size = 0;
+    GetTokenInformation(token, TokenOwner, nullptr, 0, &size);
+    std::unique_ptr<char[]> owner(new char[size ? size : 1]);
+    if (!size || !GetTokenInformation(token, TokenOwner, owner.get(), size, &size)) return "owner not read: " + std::to_string(GetLastError());
+    size = 0;
+    GetTokenInformation(token, TokenDefaultDacl, nullptr, 0, &size);
+    std::unique_ptr<char[]> list(new char[size ? size : 1]);
+    if (!size || !GetTokenInformation(token, TokenDefaultDacl, list.get(), size, &size))
+        return "default access list not read: " + std::to_string(GetLastError());
+    SECURITY_DESCRIPTOR sd;
+    LPSTR text = nullptr;
+    if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorOwner(&sd, reinterpret_cast<TOKEN_OWNER*>(owner.get())->Owner, FALSE) ||
+        !SetSecurityDescriptorDacl(&sd, TRUE, reinterpret_cast<TOKEN_DEFAULT_DACL*>(list.get())->DefaultDacl, FALSE) ||
+        !ConvertSecurityDescriptorToStringSecurityDescriptorA(&sd, SDDL_REVISION_1, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                                              &text, nullptr))
+        return "defaults not shown: " + std::to_string(GetLastError());
+    std::string out = text;
+    LocalFree(text);
+    return out;
+}
+// Whether what a token's process makes without an access list of its own is
+// the account's, and open to it in full.
+bool defaults_serve(HANDLE token, PSID account) {
+    DWORD size = 0;
+    GetTokenInformation(token, TokenOwner, nullptr, 0, &size);
+    if (!size) return false;
+    std::unique_ptr<char[]> owner(new char[size]);
+    if (!GetTokenInformation(token, TokenOwner, owner.get(), size, &size) ||
+        !EqualSid(reinterpret_cast<TOKEN_OWNER*>(owner.get())->Owner, account))
+        return false;
+    size = 0;
+    GetTokenInformation(token, TokenDefaultDacl, nullptr, 0, &size);
+    if (!size) return false;
+    std::unique_ptr<char[]> buffer(new char[size]);
+    if (!GetTokenInformation(token, TokenDefaultDacl, buffer.get(), size, &size)) return false;
+    const PACL list = reinterpret_cast<TOKEN_DEFAULT_DACL*>(buffer.get())->DefaultDacl;
+    if (!list) return false;
+    for (DWORD i = 0; i < list->AceCount; ++i) {
+        void* ace = nullptr;
+        if (!GetAce(list, i, &ace)) return false;
+        const auto* header = static_cast<const ACE_HEADER*>(ace);
+        if (header->AceType == ACCESS_DENIED_ACE_TYPE) return false;
+        const auto* allowed = static_cast<const ACCESS_ALLOWED_ACE*>(ace);
+        if (header->AceType == ACCESS_ALLOWED_ACE_TYPE && (allowed->Mask & GENERIC_ALL) &&
+            EqualSid(const_cast<DWORD*>(&allowed->SidStart), account))
+            return true;
+    }
+    return false;
+}
+// Makes what a token's process makes without an access list of its own the
+// account's, open to it, its logon and the system. An administrator's logon
+// gives such things to the administrators group, open only to that group and
+// the system, which is no use to a copy that holds the group only to deny.
+DWORD own_defaults(HANDLE token, PSID account, PSID system) {
+    DWORD size = 0;
+    GetTokenInformation(token, TokenGroups, nullptr, 0, &size);
+    if (!size) return GetLastError();
+    std::unique_ptr<char[]> groups(new char[size]);
+    if (!GetTokenInformation(token, TokenGroups, groups.get(), size, &size)) return GetLastError();
+    const auto* in = reinterpret_cast<const TOKEN_GROUPS*>(groups.get());
+    EXPLICIT_ACCESSW entries[3]{};
+    PSID to[3] = {account, system, nullptr};
+    for (DWORD i = 0; i < in->GroupCount && !to[2]; ++i)
+        if ((in->Groups[i].Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID) to[2] = in->Groups[i].Sid;
+    const ULONG count = to[2] ? 3 : 2;
+    for (ULONG i = 0; i < count; ++i) {
+        entries[i].grfAccessPermissions = GENERIC_ALL;
+        entries[i].grfAccessMode = GRANT_ACCESS;
+        entries[i].grfInheritance = NO_INHERITANCE;
+        entries[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        entries[i].Trustee.ptstrName = static_cast<LPWSTR>(to[i]);
+    }
+    PACL list = nullptr;
+    DWORD e = SetEntriesInAclW(count, entries, nullptr, &list);
+    if (e) return e;
+    TOKEN_OWNER owner{account};
+    TOKEN_DEFAULT_DACL fresh{list};
+    if (!SetTokenInformation(token, TokenOwner, &owner, sizeof owner) ||
+        !SetTokenInformation(token, TokenDefaultDacl, &fresh, sizeof fresh))
+        e = GetLastError();
+    LocalFree(list);
+    return e;
+}
 // The same for the process that serves a pipe.
 int server_admins(HANDLE pipe) {
     ULONG pid = 0;
@@ -290,6 +377,7 @@ void foreign(const std::string& name, PSID mine, PSID other, bool admin) {
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
     BOOL started = FALSE;
+    Held plain;
     if (!admin) {
         started = CreateProcessWithLogonW(account, L".", secret, 0, self, &command[0], CREATE_SUSPENDED, nullptr, folder, &si, &pi);
         e = GetLastError();
@@ -298,7 +386,7 @@ void foreign(const std::string& name, PSID mine, PSID other, bool admin) {
         // Its own logon, then a copy of that token whose administrators group
         // is only there to deny, whatever user account control gives an
         // administrator that logs on.
-        Held logon, plain;
+        Held logon;
         const BOOL on = LogonUserW(account, L".", secret, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &logon.h);
         e = GetLastError();
         SecureZeroMemory(secret, sizeof secret);
@@ -313,6 +401,12 @@ void foreign(const std::string& name, PSID mine, PSID other, bool admin) {
         const int held = admins_in(plain.h);
         if (held != 2) std::fprintf(stderr, "the administrator's token holds the administrators group as %d\n", held);
         CHECK(held == 2);
+        e = own_defaults(plain.h, theirs, system);
+        if (e) std::fprintf(stderr, "the administrator's token was not given its own defaults: %lu\n", static_cast<unsigned long>(e));
+        CHECK(!e);
+        if (!defaults_serve(plain.h, theirs))
+            std::fprintf(stderr, "what the child of the administrator makes is not its own: %s\n", defaults_of(plain.h).c_str());
+        CHECK(defaults_serve(plain.h, theirs));
         started = CreateProcessWithTokenW(plain.h, 0, self, &command[0], CREATE_SUSPENDED, nullptr, folder, &si, &pi);
         e = GetLastError();
     }
@@ -341,6 +435,13 @@ void foreign(const std::string& name, PSID mine, PSID other, bool admin) {
             const auto ms = [](const FILETIME& f) { return ((static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime) / 10000; };
             std::fprintf(stderr, "the child of %s did not serve its pipe within 30 s, after %llu ms in the kernel and %llu ms of its own\n",
                          who, static_cast<unsigned long long>(timed ? ms(kernel) : 0), static_cast<unsigned long long>(timed ? ms(user) : 0));
+            // And whether what it makes is open to it.
+            Held seen;
+            if (OpenProcessToken(process.h, TOKEN_QUERY, &seen.h))
+                std::fprintf(stderr, "the child's token makes things as %s\n", defaults_of(seen.h).c_str());
+            else
+                std::fprintf(stderr, "the child's token was not read: %lu\n", static_cast<unsigned long>(GetLastError()));
+            if (plain.h) std::fprintf(stderr, "the token it was started with makes things as %s\n", defaults_of(plain.h).c_str());
         }
         CHECK(!ended && ro::mono_ms() < until);
     }
