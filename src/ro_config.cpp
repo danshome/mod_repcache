@@ -342,14 +342,14 @@ std::string Builder::finish() {
 }
 
 const char* health_path(std::string_view path) noexcept {
-    // A path that no request matches would answer as any other page, 200 also
-    // while a store drains. So only the characters that RFC 3986 allows in a
-    // path are taken, without %: a client, a proxy or Apache may change any
-    // other, an escape, an empty segment or a . or .. one on the way.
+    // A path that no request matches is judged as any other page, which
+    // answers 200 also while a store drains. So only what nothing on the way
+    // changes is taken: the characters that RFC 3986 allows in a path, without
+    // % escapes, and no empty, . or .. segment.
     constexpr std::string_view allowed = "/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@";
     constexpr const char* wrong =
         "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with /, has no . or .. segment and no empty one except "
-        "at the end, and has only letters, digits and /-._~!$&'()*+,;=:@";
+        "at the end, and has only ASCII letters, digits and /-._~!$&'()*+,;=:@";
     if (path.empty() || path.size() > 1024 || path[0] != '/' || path.find_first_not_of(allowed) != path.npos) return wrong;
     for (size_t at = 0, end; at < path.size(); at = end) {
         end = std::min(path.find('/', at + 1), path.size());

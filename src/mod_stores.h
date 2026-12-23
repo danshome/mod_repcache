@@ -41,9 +41,9 @@ void stores_hooks(apr_pool_t *);
     STORES_STORE("RepCacheStoreTolerance", "How far clocks may differ, in seconds") \
     STORES_STORE("RepCacheStoreGrace", "How long an expired record is held, in seconds") \
     STORES_STORE("RepCacheStoreLinkAllowance", "Memory for the links, in bytes") \
-    AP_INIT_TAKE12("RepCacheRequire", stores_require, NULL, RSRC_CONF, "Answer 503 unless this store serves"), \
+    AP_INIT_TAKE12("RepCacheRequire", stores_require, NULL, RSRC_CONF, "Answer 503 unless this store serves or still drains"), \
     AP_INIT_TAKE1("RepCacheHealthPath", stores_health, NULL, RSRC_CONF, \
-                  "A path the load balancer checks: 503 unless every required store serves and none drains"),
+                  "A path the load balancer checks: 503 unless every required store serves"),
 
 /* one implementation for each platform: ro_unix.c and ro_win.c */
 int hosting_parent(void);                                           /* false in a Windows worker, which reads the settings again */

@@ -25,10 +25,10 @@ struct HostConfig {
     uint32_t drain_ms = 60000;
 };
 std::string encode(const HostConfig&);
+bool decode(std::string_view, HostConfig&);      // false, and the result unspecified, for anything encode did not make
 // Null when a request can carry the path exactly as written and nothing on the
 // way to the gate changes it; otherwise what is wrong, a text that stays.
 const char* health_path(std::string_view path) noexcept;
-bool decode(std::string_view, HostConfig&);      // false, and the result unspecified, for anything encode did not make
 
 // Collects directives. Every call returns "" or what is wrong with it.
 class Builder {

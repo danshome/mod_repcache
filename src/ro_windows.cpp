@@ -112,8 +112,11 @@ bool bury(ro_win& w, ro_say say, void* arg) {
     DWORD code = 0;
     GetExitCodeProcess(w.owner, &code);
     w.quick = ro::mono_ms() < w.started + quick_ms ? w.quick + 1 : 0;
+    const char* why = code == 2 ? "; its executable is of another version than the module"
+                    : code == 3 ? "; it could not read what the module handed it: check that its executable is of the module's version"
+                                : "";
     std::snprintf(text, sizeof text, "store owner %lu ended with code %lu; its records are gone from this node%s", GetProcessId(w.owner),
-                  code, code == 2 ? "; its executable is of another version than the module" : "");
+                  code, why);
     drop(w.owner);
     ro_page_no_owner(w.page, w.epoch);
     ++w.early;

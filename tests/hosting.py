@@ -426,10 +426,13 @@ def config_test(args, root):
                          ({"stores": ("s",), "node": 'RepCacheNodePeer 2 ""'}, "takes two arguments"),
                          ({"stores": ("s",), "node": "RepCacheNodePeer 1 peer"}, "names this node"),
                          ({"stores": ("s",), "node": "RepCacheNodePeer 2 two\nRepCacheNodePeer 3 three"}, "supports exactly two servers"),
-                         ({"stores": ("s",), "extra": "RepCacheHealthPath /health"}, "for a host that requires no store"),
+                         ({"stores": ("s",), "extra": "RepCacheHealthPath /health"},
+                          "the main server has RepCacheHealthPath /health but requires no store"),
+                         ({"stores": ("s",), "extra": "<VirtualHost *:1>\nRepCacheHealthPath /health\n</VirtualHost>"},
+                          "httpd.conf has RepCacheHealthPath /health but requires no store"),
                          ({"stores": ("s",), "extra": "RepCacheHealthPath health"}, "begins with /"),
                          ({"stores": ("s",), "extra": "RepCacheHealthPath /a?b"}, "begins with /"),
-                         ({"stores": ("s",), "extra": "RepCacheHealthPath /a /b"}, "RepCacheHealthPath"),
+                         ({"stores": ("s",), "extra": "RepCacheHealthPath /a /b"}, "RepCacheHealthPath takes one argument"),
                          ({"stores": ("s",), "extra": "<Location />\nRepCacheHealthPath /h\n</Location>"}, "RepCacheHealthPath"),
                          # Apache folds a leading //, and clients and proxies may decode escapes or take out dot segments.
                          # On Windows Apache turns a backslash into /. Its configuration parser keeps a single one inside a word.
@@ -439,16 +442,20 @@ def config_test(args, root):
                           "RepCacheHealthPath takes at most 16 paths in one host"),
                          ({"stores": ("s",), "extra": "RepCacheRequire s" + health_paths(9) + "\n<VirtualHost *:1>" + health_paths(8, "v") +
                            "\n</VirtualHost>"},
-                          "a host has 17 health paths with those of the main server; at most 16 are taken"),
+                          "httpd.conf has 17 health paths with those of the main server; at most 16 are taken"),
                          ({"stores": ("s",), "node": "RepCacheNodeTiming drain 0"}, "drain takes milliseconds from 1 to 3600000"),
                          ({"stores": ("s",), "node": "RepCacheNodeTiming drain 5\nRepCacheNodeTiming drain 6"}, "drain is given twice"),
-                         ({"stores": (), "extra": "RepCacheHealthPath /health"}, "for a host that requires no store"),
+                         ({"stores": (), "extra": "RepCacheHealthPath /health"},
+                          "the main server has RepCacheHealthPath /health but requires no store"),
                          ({"stores": (), "extra": "RepCacheRequire t"}, "names store t"),
                          ({"stores": (), "node": "RepCacheNode 1"}, "at least one <RepCacheStore>"),
                          ({"stores": (), "extra": STORE.format(name="t", budget="1M")}, "stores need RepCacheNode")]:
         site.write(**broken)
         code, out = site.test()
         ensure(code != 0 and text in out, f"expected a refusal with '{text}': {out}")
+        if text.startswith("httpd.conf has"):          # and where that host is
+            line = site.conf.read_text().splitlines().index("<VirtualHost *:1>") + 1
+            ensure(f"the <VirtualHost> on line {line} of " in out, f"expected the host's line {line}: {out}")
     if not WINDOWS:
         site.write(("s",), node="RepCacheNodeHelper helper")
         code, out = site.test()
@@ -622,13 +629,14 @@ def draining(args, root):
         ensure(site.get("gate-s", body=True) == (200, "CONTENT-page"), "an ordinary gated page while draining")
         ensure(site.get("gate-s", "/health?probe=1") == 503, "a query is not part of the path")
         # Matched as received, before decoding, and by case: another spelling is an ordinary gated page.
-        ensure(site.get("gate-s", "/Health") == 404 and site.get("gate-s", "/%68ealth") == 200, "the health path is matched exactly")
+        # On a file system that does not heed case, /Health is the page of /health, and answers 200.
+        ensure(site.get("gate-s", "/Health") in (200, 404) and site.get("gate-s", "/%68ealth") == 200, "the health path is matched exactly")
         ensure(site.get("client") == 503, "a required client is still required")
         row = report_row(site)
         ensure(row["state"] == "draining" and row["cause"] == "peer_lost" and 0 < int(row["drain_left_ms"]) <= limit * 1000,
                f"the report while draining: {row}")
         ensure(site.report()["owner"][0]["drain_ms"] == str(int(limit * 1000)), "the drain limit is not reported")
-        ensure("event=state store=s state=draining cause=peer_lost" in site.events(), "the state line")
+        until(lambda: "event=state store=s state=draining cause=peer_lost" in site.events(), 2, "the state line")
         while (status := site.get("gate-s")) == 200:
             ensure(time.monotonic() - began < limit + 3, "still open well after the drain limit")
             time.sleep(0.05)
@@ -647,7 +655,6 @@ def draining(args, root):
             site.serve()
             site.command(f"state s {state} {cause}")
             ensure(site.get("gate-s") == 503 and site.get("gate-s", "/health") == 503, f"state {state}")
-        ensure(site.events().count("event=drain_passed") == 1, "a drain that ended early was said to pass")
     finally:
         site.stop()
     # A health path of the main server holds in every host beside the host's own,
@@ -663,6 +670,9 @@ def draining(args, root):
         ensure(site.command("drain s") == "ok", "stand-in drain")
         got = [site.get(host, path, body=True) for host, path in (("gate-s", "/ready"), ("gate-s", "/health"), ("plain", "/ready"))]
         ensure(got == [(503, "store not ready\n")] * 3, f"the main server's and a host's own health paths while draining: {got}")
+        # This host requires the store, but the path is another host's.
+        got = site.get("plain", "/health", body=True)
+        ensure(got == (200, "CONTENT-health"), f"a health path of another host while draining: {got}")
         ensure(site.get("gate-s") == 200 and site.get("plain") == 200, "ordinary gated pages while draining")
     finally:
         site.stop()

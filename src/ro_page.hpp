@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -11,8 +12,8 @@
 // The owner writes it while it runs. The parent writes it only while no owner
 // runs, except for `differs`. Workers have a mapping they cannot write.
 namespace ro {
-// Version 2 added draining. A worker and an owner of different versions do not
-// read each other's page, and the gate stays closed.
+// Version 2 added draining. A worker does not trust a page of another version:
+// its gate stays closed.
 constexpr uint32_t page_magic = 0x52435047, page_version = 2;
 constexpr unsigned max_stores = 256, max_name = 64;
 constexpr uint64_t stale_ms = 2000;
@@ -39,6 +40,11 @@ struct Page {
 };
 static_assert(std::atomic<uint8_t>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free &&
               std::atomic<uint64_t>::is_always_lock_free, "the gate reads without a lock");
+// The offsets, too: the fields of version 2 took what was padding, so the
+// sizes are those of version 1.
+static_assert(offsetof(Slot, drain_since) == 80 && sizeof(Slot) == 128 && offsetof(Page, drain_ms) == 40 &&
+              offsetof(Page, slot) == 64 && sizeof(Page) == 64 + max_stores * 128,
+              "the shared page changed: raise page_version, THIS_LAYOUT in ro_unix.c and RO_WIN_LAYOUT in ro_windows.h");
 struct Need {                            // one store a host requires, as a worker keeps it
     char name[max_name];                 // padded like Slot::name; what decides
     int slot;                            // where it was when the worker started, or -1; only a hint

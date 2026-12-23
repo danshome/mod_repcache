@@ -112,10 +112,11 @@ public:
     }
     // Once for each drain whose limit has passed, so the log says when the
     // gate of a draining store closed. From the owner's main loop.
-    void drains_passed(uint64_t now) {
+    void drains_passed() {
         std::vector<std::string> lines;
         {
             std::lock_guard<std::mutex> guard(mutex_);
+            const uint64_t now = mono_ms();   // with the lock held, so no drain began after it
             for (unsigned i = 0; i < page_.stores && i < config_.node.spec.stores.size(); ++i) {
                 const Slot& s = page_.slot[i];
                 const uint64_t since = s.drain_since.load();
@@ -378,7 +379,7 @@ void run(const HostConfig& config, Page& page, std::unique_ptr<Endpoint> opened,
             if (channel) channel->serve(*node, page);
         }
         host.refresh();
-        host.drains_passed(mono_ms());
+        host.drains_passed();
         if (turn++ % 4 == 0) {
             // report takes the engine's lock. If something never gives it
             // back, this thread stops here, the beat goes stale and the gate

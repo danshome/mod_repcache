@@ -30,7 +30,9 @@
 APLOG_USE_MODULE(repcache);
 #define ENDPOINT_MAX 100           /* a socket address holds little more on some systems */
 #define RETAINED "repcache_owner"
-#define THIS_LAYOUT 0x52434f06u    /* raise it when this struct or ro::Page changes */
+/* Raise it when the struct retained, ro::Page or the format of the encoded
+ * settings changes: a graceful reload keeps all three. */
+#define THIS_LAYOUT 0x52434f06u
 #define LEAVE_MS 3400              /* the longest leave of any version's owner: 2 * 1200 + 1000 */
 #define HUNG_MS 30000
 #define AGAIN_MS 10000             /* two looks at an old heartbeat must be this far apart */

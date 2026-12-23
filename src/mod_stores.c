@@ -12,7 +12,7 @@ extern module AP_MODULE_DECLARE_DATA repcache_module;
 
 typedef struct { const char *store; int client; } required;
 #define HEALTH_PATHS 16           /* of one host, with the main server's; each request may be compared with all */
-/* health: the paths, as const char *, that answer 503 also while a store drains */
+/* health: the paths, as const char *, that are admitted only while every required store serves */
 typedef struct { apr_array_header_t *names; ro_need *needs; apr_array_header_t *health; } gate_config;
 
 static ro_builder *builder;       /* this configuration pass; NULL when no store directive was read */
@@ -94,7 +94,7 @@ const char *stores_setting(cmd_parms *cmd, void *unused, int argc, char *const a
 
 /* The gate's setting is a per-directory one, read only from a server's
  * defaults, so create_config, merge_config and what they share stay as they
- * are. A host has its own names and the main server's. */
+ * are. A host has its own names and health paths, and the main server's. */
 void *stores_create_gate(apr_pool_t *pool, char *dir) {
     (void)dir;
     return apr_pcalloc(pool, sizeof(gate_config));
@@ -136,6 +136,11 @@ const char *stores_health(cmd_parms *cmd, void *config, const char *path) {
 }
 static gate_config *gate_of(server_rec *s) { return ap_get_module_config(s->lookup_defaults, &repcache_module); }
 
+/* where a host is in the settings, for a message */
+static const char *place(apr_pool_t *pool, const server_rec *s) {
+    if (!s->is_virtual) return "the main server";
+    return apr_psprintf(pool, "the <VirtualHost> on line %u of %s", s->defn_line_number, s->defn_name ? s->defn_name : "the settings");
+}
 static int check(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp, server_rec *main_server) {
     const char *error;
     server_rec *s;
@@ -151,15 +156,14 @@ static int check(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp, server_
          * the page of a node that does not serve for a sign that it does. */
         if (gate && gate->health && !gate->names) {
             ap_log_error(APLOG_MARK, APLOG_STARTUP | APLOG_ERR, 0, NULL,
-                         "repcache: RepCacheHealthPath %s is given for a host that requires no store; give RepCacheRequire there too",
-                         APR_ARRAY_IDX(gate->health, 0, const char *));
+                         "repcache: %s has RepCacheHealthPath %s but requires no store; give RepCacheRequire there too",
+                         place(ptemp, s), APR_ARRAY_IDX(gate->health, 0, const char *));
             return HTTP_INTERNAL_SERVER_ERROR;
         }
         if (gate && gate->health && gate->health->nelts > HEALTH_PATHS) {
             ap_log_error(APLOG_MARK, APLOG_STARTUP | APLOG_ERR, 0, NULL,
-                         "repcache: a host has %d health paths with those of the main server; at most " APR_STRINGIFY(HEALTH_PATHS)
-                         " are taken: the <VirtualHost> on line %u of %s", gate->health->nelts, s->defn_line_number,
-                         s->defn_name ? s->defn_name : "the settings");
+                         "repcache: %s has %d health paths with those of the main server; at most " APR_STRINGIFY(HEALTH_PATHS)
+                         " are taken", place(ptemp, s), gate->health->nelts);
             return HTTP_INTERNAL_SERVER_ERROR;
         }
         for (i = 0; gate && gate->names && i < gate->names->nelts; ++i) {
@@ -215,9 +219,10 @@ static int health_path(const gate_config *gate, const request_rec *r) {
  * redirect whose first request never came here is judged itself: that one was
  * refused while it was read, and the redirect is to the host's error page.
  *
- * A health path is the path of the request as it was received, before the
- * core decodes it or takes out dot segments. It is admitted only while every
- * store serves; one that drains closes it at once. */
+ * A health path is compared with the path of the request before the core
+ * decodes it or takes out dot segments. Apache has by then made leading
+ * slashes one and, on Windows, turned a backslash into /. It is admitted only
+ * while every store serves; one that drains closes it at once. */
 static int gate(request_rec *r) {
     static char admitted;
     gate_config *gate = gate_of(r->server);

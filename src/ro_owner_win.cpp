@@ -224,7 +224,8 @@ bool served_by_trusted(void* pipe, const void* account) {
 }
 }  // namespace ro
 
-// 0 left as told, 2 not started by this version's module, 3 settings, 4 stuck
+// 0 left as told, 2 not started by this version's module, 3 the settings or
+// the page could not be read, as when the module is of another version, 4 stuck
 // in a caller's account, 5 start, 6 the leave took too long.
 int owner_main(int argc, char** argv) {
     using namespace ro;

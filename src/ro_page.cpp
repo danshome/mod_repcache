@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstring>
 
+#include "rl_engine.hpp"
+
 namespace ro {
 namespace {
 void clear(Page& p) {
@@ -89,9 +91,8 @@ bool judge(const Page* p, const Need& n, uint64_t now_ms, bool health) {
     const uint64_t beat = p->beat_ms.load(std::memory_order_acquire);
     if (!beat || (now_ms > beat && now_ms - beat > stale_ms)) return false;
     const Slot& s = p->slot[slot];
-    const uint8_t state = s.state.load(std::memory_order_acquire);
-    // rl::State::serving, or rl::State::draining for the gate only
-    if (state != 2 && (health || state != 4 || !drain_left(*p, s, now_ms))) return false;
+    const auto state = static_cast<rl::State>(s.state.load(std::memory_order_acquire));
+    if (state != rl::State::serving && (health || state != rl::State::draining || !drain_left(*p, s, now_ms))) return false;
     if (n.client && s.attached.load(std::memory_order_acquire) == 0) return false;
     std::atomic_thread_fence(std::memory_order_acquire);
     return p->epoch.load(std::memory_order_relaxed) == epoch;

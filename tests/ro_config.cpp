@@ -198,7 +198,7 @@ int main() {
                                        std::string("/a^b"), std::string("/a`b")}) {
             const char* wrong = ro::health_path(bad);
             CHECK(wrong && std::string(wrong) == "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with /, has no . or .. "
-                                                 "segment and no empty one except at the end, and has only letters, digits and "
+                                                 "segment and no empty one except at the end, and has only ASCII letters, digits and "
                                                  "/-._~!$&'()*+,;=:@");
         }
         CHECK(!ro::health_path("/" + std::string(1023, 'a')));

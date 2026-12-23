@@ -21,13 +21,14 @@
 #include "rs_check.hpp"
 
 namespace {
-struct Said { std::atomic<int> errors{0}, all{0}, versions{0}; };
+struct Said { std::atomic<int> errors{0}, all{0}, versions{0}, unread{0}; };
 void say(void* arg, int error, const char* text) {
     std::printf("%s%s\n", error ? "error: " : "", text);
     std::fflush(stdout);
     auto& said = *static_cast<Said*>(arg);
     said.errors += error;
     said.versions += std::strstr(text, "another version") != nullptr;
+    said.unread += std::strstr(text, "ended with code 3;") && std::strstr(text, "check that its executable is of the module's version");
     ++said.all;
 }
 template <class F> bool wait_for(F f, uint64_t ms = 15000) {
@@ -339,9 +340,9 @@ int main(int argc, char** argv) {
     ro_win_unwatch(&none);
     CHECK(none.early == 4 && none.delay == 4000 && !none.owner);
     CHECK(!_putenv_s("RO_WINDOWS_OWNER_EXIT", ""));
-    // One that ends by itself at once, with a code that tells nothing, is
-    // started again at once twice. After the third such end in a row the
-    // parent waits for the last delay to be over.
+    // One that ends by itself at once, here with the code of one that could not
+    // read what it was handed, is started again at once twice. After the third
+    // such end in a row the parent waits for the last delay to be over.
     CHECK(!_putenv_s("RO_WINDOWS_OWNER_EXIT", "3"));
     none.early = none.quick = 0;
     said.errors = 0;
@@ -350,7 +351,7 @@ int main(int argc, char** argv) {
     CHECK(wait_for([&] { return said.errors >= 3; }) && ro::mono_ms() - quick < 1500);
     CHECK(wait_for([&] { return said.errors >= 4; }) && ro::mono_ms() - quick >= 2000);
     ro_win_unwatch(&none);
-    CHECK(said.errors == 4 && none.quick == 4 && none.early == 4 && none.delay == 4000 && !none.owner);
+    CHECK(said.errors == 4 && said.unread == 4 && none.quick == 4 && none.early == 4 && none.delay == 4000 && !none.owner);
     // One that lives past 1 s begins that count again, so the next one is started at once.
     CHECK(!_putenv_s("RO_WINDOWS_OWNER_LIFE_MS", "1500"));
     CHECK(ro_win_watch(&none, say, &said) && wait_for([&] { return said.errors >= 5; }));
