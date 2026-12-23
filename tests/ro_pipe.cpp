@@ -2,6 +2,7 @@
 // The operator's pipe without a server: who may use it, a name somebody else
 // has, and callers that try to hold it. Needs an elevated administrator or the
 // system account, as the endpoint does.
+#include <cstdio>
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
@@ -113,10 +114,10 @@ int serve_other(const char* name, const char* owner) {
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, FALSE};
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorA((std::string("O:") + owner + "D:(A;;GA;;;WD)").c_str(), SDDL_REVISION_1,
                                                               &sa.lpSecurityDescriptor, nullptr))
-        return 3;
+        return 10000 + static_cast<int>(GetLastError());
     const HANDLE h = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, 0, 1, 256, 256, 0, &sa);
     LocalFree(sa.lpSecurityDescriptor);
-    if (h == INVALID_HANDLE_VALUE) return 3;
+    if (h == INVALID_HANDLE_VALUE) return 20000 + static_cast<int>(GetLastError());
     ConnectNamedPipe(h, nullptr);
     Sleep(INFINITE);
     return 0;
@@ -260,8 +261,13 @@ int main(int argc, char** argv) {
         si.cb = sizeof si;
         PROCESS_INFORMATION pi{};
         CHECK(CreateProcessAsUserA(plain.h, self, &command[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
-        for (const uint64_t until = ro::mono_ms() + 10000; !WaitNamedPipeA(name.c_str(), 1); rest(10))
+        for (const uint64_t until = ro::mono_ms() + 10000; !WaitNamedPipeA(name.c_str(), 1); rest(10)) {
+            // A child that ended says why: 10000 + the error of its security descriptor, 20000 + that of its pipe.
+            DWORD code = 0;
+            if (WaitForSingleObject(pi.hProcess, 0) != WAIT_TIMEOUT && GetExitCodeProcess(pi.hProcess, &code))
+                std::fprintf(stderr, "the restricted child ended with %lu\n", static_cast<unsigned long>(code));
             CHECK(ro::mono_ms() < until && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT);
+        }
         {
             Caller there(name);
             CHECK(!ro::served_by_trusted(there.h, other));                         // for another account it is a stranger's
