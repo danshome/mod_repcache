@@ -70,6 +70,9 @@ struct Net::Impl {
         peer::Bytes held;          // a received frame the engine cannot take yet
         bool holding = false;
         std::deque<std::string> own;   // key_offer and key_ack, sent ahead of the engine's frames
+        // A peer sends at most one key_offer and one key_ack on a connection,
+        // so own never holds more than one of each.
+        bool offer_seen = false, ack_seen = false;
     };
     // What Host::ready and Host::drop leave for the transport thread.
     struct Control {
@@ -110,6 +113,7 @@ struct Net::Impl {
     std::atomic<std::thread::id> loop_id{};
     std::atomic<bool> stopping{false};
     bool started = false;
+    std::function<void(uint16_t)> empty_hook;
 
     Impl(const Timing& t, size_t limit, uint64_t rotate, Sink& s, int64_t offset)
         : timing(t), frame_limit(limit), rotate_after_s(rotate), sink(s), wall_offset_ms(offset) {}
@@ -363,7 +367,10 @@ struct Net::Impl {
         peer::Pin pin{};
         std::memcpy(pin.data(), frame.data() + 1, pin.size());
         peer::Profile& pr = p.profile;
+        Conn& c = *p.conn;
         if (frame[0] == static_cast<peer::Byte>(Type::key_offer)) {
+            if (c.offer_seen) return conflict(p);
+            c.offer_seen = true;
             if (pin == peer::Pin{} || pin == pr.local_pin || pin == pr.remote_pin || pin == pr.staged_pin ||
                 (pr.remote_next != peer::Pin{} && pr.remote_next != pin))
                 return conflict(p);
@@ -376,10 +383,12 @@ struct Net::Impl {
                     throw;
                 }
             }
-            p.conn->own.push_back(key_message(Type::key_ack, pin));
+            c.own.push_back(key_message(Type::key_ack, pin));
             line("key_received", p);
             return;
         }
+        if (c.ack_seen) return conflict(p);
+        c.ack_seen = true;
         if (pr.staged_pin == peer::Pin{} || pin != pr.staged_pin) return conflict(p);
         try {
             const peer::Identity check = peer::Identity::open(pr.directory, peer::hex(pr.staged_name));
@@ -494,13 +503,16 @@ struct Net::Impl {
                 std::lock_guard<std::mutex> lock(*engine_mutex);
                 got = engine->next_frame(p.spec.node, frame, now());
             }
-            const bool was_dropping = c.dropping;
-            apply_control(p);
             if (!got) {
-                if (was_dropping) c.drained = true;
-                else if (!c.dropping) c.ask = false;
+                if (empty_hook) empty_hook(p.spec.node);
+                // Cleared before what Host::ready left is applied: a ready
+                // that came after next_frame said false asks again.
+                if (c.dropping) c.drained = true;
+                else c.ask = false;
+                apply_control(p);
                 continue;
             }
+            apply_control(p);
             if (c.planned) return;
             if (!frame.empty()) c.stream->send(reinterpret_cast<const peer::Byte*>(frame.data()), frame.size());
         }
@@ -732,5 +744,10 @@ void Net::drop(uint16_t peer, Cause cause, bool reconnect_now) {
 void Net::wake() { impl_->wake.signal(); }
 
 Now Net::now() const { return impl_->now(); }
+
+void Net::set_empty_hook(std::function<void(uint16_t)> hook) {
+    peer::require(!impl_->started, "transport already started");
+    impl_->empty_hook = std::move(hook);
+}
 
 }  // namespace rl

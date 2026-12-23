@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -41,7 +42,8 @@ struct Sink {
 //   key_current        (none): the staged key became this side's key
 //   key_retired        (none): the key before it was removed
 //   peer_key_current   (none): the peer was seen to use its next key
-//   rotation_conflict  (none): an offer or answer that does not fit; the link is dropped
+//   rotation_conflict  (none): an offer or answer that does not fit, or a second
+//                      one on a connection; the link is dropped
 //   net_error          (none): an error of this process, such as a listener that failed
 class Net {
 public:
@@ -65,6 +67,10 @@ public:
     void drop(uint16_t peer, Cause, bool reconnect_now);    // from Host::drop, any thread
     void wake();                                            // the engine has a new deadline, or work
     Now now() const;                                        // system_clock in ms plus the offset, and steady_clock in ms
+
+    // For tests only; set before start. Called on the transport thread,
+    // without the engine mutex, each time next_frame(peer) has said false.
+    void set_empty_hook(std::function<void(uint16_t peer)>);
 
 private:
     struct Impl;

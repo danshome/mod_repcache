@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -17,8 +18,10 @@
 
 #include "peer_enroll.hpp"
 #include "rl_engine.hpp"
+#include "rl_msg.hpp"
 #include "rl_net.hpp"
 #include "rl_sim.hpp"
+#include "stream.hpp"
 
 namespace {
 
@@ -245,6 +248,10 @@ public:
     Cluster(const Cluster&) = delete;
     Cluster& operator=(const Cluster&) = delete;
 
+    // Called on a node's transport thread each time next_frame said false;
+    // set before that node starts.
+    std::function<void(unsigned node, uint16_t peer)> on_empty;
+
     std::string dir(unsigned a, unsigned b) const {
         return (std::filesystem::path(root_.path) / ("e" + std::to_string(a) + "-" + std::to_string(b))).string();
     }
@@ -273,6 +280,9 @@ public:
         n.net = std::make_unique<rl::Net>(peers, options_.timing, limit, options_.rotate_after_s, *n.recorder,
                                           offset == options_.wall_offset_ms.end() ? 0 : offset->second);
         n.recorder->net = n.net.get();
+        n.net->set_empty_hook([this, node](uint16_t peer) {
+            if (on_empty) on_empty(node, peer);
+        });
         {
             std::lock_guard<std::mutex> lock(n.mutex);
             n.engine = std::make_unique<rl::Engine>(spec(node), *n.recorder, n.net->now());
@@ -430,6 +440,70 @@ private:
     std::map<std::pair<unsigned, unsigned>, peer::Pin> original_;
 };
 
+// Speaks for one end of a pair from its enrollment, with no engine behind it:
+// it makes the TLS connection to the other end and sends what it is given,
+// reading and discarding what comes back.
+class RawPeer {
+public:
+    explicit RawPeer(const std::string& enrollment) : profile_(peer::Profile::load(enrollment)) {
+        const peer::Identity id = peer::Identity::open(profile_.directory, peer::hex(profile_.key_name));
+        stream_ = std::make_unique<peer::Stream>(id, false, profile_.remote_pin, profile_.remote_next, 65600);
+        socket_ = peer::Socket::connect_to(peer::Address(profile_.local), peer::Address(profile_.remote),
+                                           peer::Clock::now() + std::chrono::seconds(5));
+    }
+    bool established() const { return stream_->established(); }
+    bool ended() const { return ended_; }
+    void send(const std::string& frame) {
+        stream_->send(reinterpret_cast<const peer::Byte*>(frame.data()), frame.size());
+    }
+    // Moves bytes both ways for about ms milliseconds, or until the connection ends.
+    void pump(unsigned ms) {
+        const uint64_t until = steady_ms() + ms;
+        peer::Byte buffer[16384];
+        peer::Bytes frame;
+        while (!ended_ && steady_ms() < until) {
+            try {
+                if (out_.empty()) {
+                    out_.resize(65536);
+                    out_.resize(stream_->take_out(out_.data(), out_.size()));
+                }
+                if (!out_.empty()) {
+                    const long n = peer::send_now(socket_, out_.data(), out_.size());
+                    if (n < 0) {
+                        ended_ = true;
+                        break;
+                    }
+                    out_.erase(out_.begin(), out_.begin() + n);
+                }
+                const long n = stream_->closed() ? -1 : peer::recv_now(socket_, buffer, sizeof(buffer));
+                if (n < 0) {
+                    ended_ = true;
+                    break;
+                }
+                if (n > 0) stream_->feed(buffer, static_cast<size_t>(n));
+                while (stream_->receive(frame)) {
+                }
+                if (n == 0) sleep_ms(2);
+            } catch (const peer::Error&) {
+                ended_ = true;
+            }
+        }
+    }
+
+private:
+    peer::Profile profile_;
+    peer::Socket socket_;
+    std::unique_ptr<peer::Stream> stream_;
+    std::vector<peer::Byte> out_;
+    bool ended_ = false;
+};
+
+std::string key_frame(rl::Type type, const peer::Pin& pin) {
+    std::string out(1, static_cast<char>(type));
+    out.append(reinterpret_cast<const char*>(pin.data()), pin.size());
+    return out;
+}
+
 bool opens(const peer::Profile& p, const peer::Pin& name) {
     try {
         peer::Identity::open(p.directory, peer::hex(name));
@@ -457,6 +531,47 @@ int main() {
         CHECK(c.labels(1, "key_staged") == 0 && c.labels(2, "key_staged") == 0);
         CHECK(c.labels(1, "connected") == 1 && c.labels(2, "connected") == 1 && c.labels(2, "dial") == 1);
         CHECK(c.labels(1, "dial") == 0);   // the listening side never dials
+    }
+    {   // a write submitted just after next_frame said false is sent at once,
+        // not when some later frame happens to be queued
+        Options o;
+        o.timing.sweep = 30000;   // no timer of the engine queues a frame within the bound below
+        Cluster c(2, o);
+        std::atomic<bool> armed{false};
+        std::atomic<uint64_t> submitted{0};
+        c.on_empty = [&](unsigned node, uint16_t peer) {
+            if (node != 1 || peer != 2 || !armed.exchange(false)) return;
+            c.create(1, "c", "late", "v");
+            submitted = steady_ms();
+        };
+        c.start_all();
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+        sleep_ms(200);
+        // The first write is sent; the next next_frame says false, and the
+        // second write is submitted in that moment.
+        armed = true;
+        c.create(1, "c", "first", "v");
+        CHECK(wait_for([&] { return submitted.load() != 0; }, 5));
+        CHECK(wait_for([&] { return c.read(2, "c", "late").value == "v"; }, 10));
+        CHECK(steady_ms() - submitted.load() < 1500);
+    }
+    {   // a peer that offers its next key twice on one connection is dropped,
+        // and what it sends cannot queue answers on this node
+        Cluster c(2, {});
+        c.start(1);
+        RawPeer r(c.dir(2, 1));
+        for (int i = 0; i < 1000 && !r.established() && !r.ended(); ++i) r.pump(5);
+        CHECK(r.established());
+        CHECK(wait_for([&] {
+            r.pump(5);
+            return c.labels(1, "connected") == 1;
+        }, 5));
+        const peer::Pin next = peer::random_nonce();
+        for (int i = 0; i < 200; ++i) r.send(key_frame(rl::Type::key_offer, next));
+        for (int i = 0; i < 400 && !r.ended() && c.downs(1, rl::Cause::rotation_conflict) == 0; ++i) r.pump(5);
+        CHECK(c.labels(1, "key_received") == 1);
+        CHECK(c.labels(1, "rotation_conflict") == 1 && c.downs(1, rl::Cause::rotation_conflict) == 1);
+        CHECK(c.profile(1, 2).remote_next == next);   // the first offer was taken
     }
     {   // a lost connection is redialled with back-off, and the peer is not hammered
         Options o;
