@@ -426,9 +426,10 @@ def config_test(args, root):
                          ({"stores": ("s",), "extra": "RepCacheHealthPath /a?b"}, "begins with /"),
                          ({"stores": ("s",), "extra": "RepCacheHealthPath /a /b"}, "RepCacheHealthPath"),
                          ({"stores": ("s",), "extra": "<Location />\nRepCacheHealthPath /h\n</Location>"}, "RepCacheHealthPath"),
-                         # Apache folds a leading //, and takes out dot segments and escapes before most modules see the path.
+                         # Apache folds a leading //, and clients and proxies may decode escapes or take out dot segments.
+                         # On Windows Apache turns a backslash into /. Its configuration parser keeps a single one inside a word.
                          *(({"stores": ("s",), "extra": "RepCacheRequire s\nRepCacheHealthPath " + path}, "begins with / but not //")
-                           for path in ("//health", "/./health", "/a/../health", "/health/.", "/%68ealth")),
+                           for path in ("//health", "/./health", "/a/../health", "/health/.", "/%68ealth", "/a\\health")),
                          ({"stores": ("s",), "extra": "RepCacheRequire s" + "".join(f"\nRepCacheHealthPath /{n}" for n in range(17))},
                           "RepCacheHealthPath takes at most 16 paths in one host"),
                          ({"stores": ("s",), "extra": "RepCacheRequire s" + "".join(f"\nRepCacheHealthPath /{n}" for n in range(9)) +

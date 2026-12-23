@@ -346,8 +346,11 @@ std::string health_path(const std::string& path) {
     // while a store drains. A request's path never holds a space, a query or a
     // fragment. Apache folds a leading //, and clients and proxies may decode
     // escapes or take out . and .. segments, so none of those is taken either.
+    // Apache on Windows turns every \ into / before the gate, so no platform
+    // takes a \.
     const bool fits = !path.empty() && path.size() <= 1024 && path[0] == '/' && path.compare(0, 2, "//") &&
-                      std::all_of(path.begin(), path.end(), [](char c) { return c > 32 && c < 127 && c != '?' && c != '#' && c != '%'; });
+                      std::all_of(path.begin(), path.end(),
+                                  [](char c) { return c > 32 && c < 127 && c != '?' && c != '#' && c != '%' && c != '\\'; });
     if (!fits) return bad_health_path;
     for (size_t at = 0; at != std::string::npos; at = path.find('/', at + 1)) {
         const size_t end = std::min(path.find('/', at + 1), path.size());

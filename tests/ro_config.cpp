@@ -191,9 +191,10 @@ int main() {
                                        std::string("//x"), std::string("//"), std::string("///x"), std::string("/."), std::string("/.."),
                                        std::string("/./x"), std::string("/../x"), std::string("/a/./b"), std::string("/a/../b"),
                                        std::string("/a/."), std::string("/a/.."), std::string("/a/./"), std::string("/%7Ehealth"),
-                                       std::string("/%"), std::string("/a%2Fb"), std::string("/?"), std::string("/#")})
+                                       std::string("/%"), std::string("/a%2Fb"), std::string("/?"), std::string("/#"),
+                                       std::string("/a\\b"), std::string("/a\\..\\b")})
             CHECK(ro::health_path(bad) == "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with / but not //, has no . "
-                                          "or .. segment and has no %, space, control character, ?, # or byte above 126");
+                                          "or .. segment and has no %, \\, space, control character, ?, # or byte above 126");
         CHECK(ro::health_path("/" + std::string(1023, 'a')).empty());
     }
     {   // the server takes one peer at most, whatever the settings can hold

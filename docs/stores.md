@@ -165,16 +165,18 @@ sending new connections to the node as soon as a store there drains.
 - It must be a path on a host that requires a store. The configuration test refuses `RepCacheHealthPath`
   in a host, or in the main server, without `RepCacheRequire`, because nothing would ever close it there.
 - The load balancer's check must send the name of that host, in the `Host` header and, over TLS, as the
-  server name. Apache gives a request without a `Host` header, or with a name that no host has, to the
-  first virtual host of the address, and there the path is an ordinary page that may answer 200.
+  server name. Apache gives an HTTP/1.0 request without a `Host` header, or a request with a name that no
+  host has, to the first virtual host of the address, and there the path is an ordinary page that may
+  answer 200. It answers an HTTP/1.1 request without a `Host` header with 400.
 - It is matched against the path of the request as it was received: exactly, by case, and before Apache
   decodes it or takes out `.` and `..` segments. A query is not part of the path. `/Health.html`,
   `/%68ealth.html` or `/x/../health.html` is another path, and an ordinary gated page. Give the load
   balancer the path exactly as it is written here.
 - A path is 1 to 1024 bytes and begins with `/` but not `//`. It has no `.` or `..` segment, and no `%`,
-  space, control character, `?`, `#` or byte above 126. Apache folds a leading `//` before the check, and
-  clients and proxies may decode escapes or take out dot segments, so a request might never carry such a
-  path as it is written; the configuration test refuses it.
+  `\`, space, control character, `?`, `#` or byte above 126. Apache folds a leading `//` before the check,
+  clients and proxies may decode escapes or take out dot segments, and Apache on Windows turns `\` into
+  `/`, so a request might never match such a path as it is written; the configuration test refuses it, on
+  every platform.
 - A host may have up to 16, counting those of the main server.
 
 **Draining.** The store node puts a store into draining; neither Apache nor the owner does. The node of
