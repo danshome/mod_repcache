@@ -57,7 +57,7 @@ server's health paths and its own.
 | `RepCacheNodeHelper <path>` | Windows only. The program that runs the owner | `repcache-pair.exe` beside `httpd.exe` |
 | `<RepCacheStore name>` | One store. A name is 1 to 64 of `A-Za-z0-9_.-`; a node holds at most 256 stores | |
 | `RepCacheRequire <store> [client]` | 503 unless the store serves and, with `client`, a client is attached. Repeatable | none |
-| `RepCacheHealthPath <path>` | A path that the load balancer checks: 503 unless every store the host requires serves fully. Only in a host that requires a store. Repeatable. See [Health path and draining](#health-path-and-draining) | none |
+| `RepCacheHealthPath <path>` | A path that the load balancer checks: 503 unless every store the host requires serves fully. Only in a host that requires a store. Repeatable, at most 16 in a host with the main server's. See [Health path and draining](#health-path-and-draining) | none |
 
 Inside `<RepCacheStore>`:
 
@@ -164,14 +164,23 @@ sending new connections to the node as soon as a store there drains.
 
 - It must be a path on a host that requires a store. The configuration test refuses `RepCacheHealthPath`
   in a host, or in the main server, without `RepCacheRequire`, because nothing would ever close it there.
+- The load balancer's check must send the name of that host, in the `Host` header and, over TLS, as the
+  server name. Apache gives a request without a `Host` header, or with a name that no host has, to the
+  first virtual host of the address, and there the path is an ordinary page that may answer 200.
 - It is matched against the path of the request as it was received: exactly, by case, and before Apache
   decodes it or takes out `.` and `..` segments. A query is not part of the path. `/Health.html`,
   `/%68ealth.html` or `/x/../health.html` is another path, and an ordinary gated page. Give the load
   balancer the path exactly as it is written here.
-- A path is 1 to 1024 bytes, begins with `/` and has no space, control character, `?`, `#` or byte above
-  126. A host may have more than one.
+- A path is 1 to 1024 bytes and begins with `/` but not `//`. It has no `.` or `..` segment, and no `%`,
+  space, control character, `?`, `#` or byte above 126. Apache folds a leading `//` before the check, and
+  clients and proxies may decode escapes or take out dot segments, so a request might never carry such a
+  path as it is written; the configuration test refuses it.
+- A host may have up to 16, counting those of the main server.
 
-**Draining.** While a store drains, the other gated requests of the hosts that require it keep working
+**Draining.** The store node puts a store into draining; neither Apache nor the owner does. The node of
+this release never does: it does so from the release that adds replication.
+
+While a store drains, the other gated requests of the hosts that require it keep working
 until the drain limit, `RepCacheNodeTiming drain`, has passed since the store began to drain. After that
 they answer 503 too. The owner writes the moment the store began to drain into the shared page, so every
 worker closes at the same moment, also the workers that a graceful reload starts. The limit is the one the
@@ -287,8 +296,8 @@ repcache-pair --store ENDPOINT serve-alone
 
 `report` prints one `owner` line (`pid`, `epoch`, `uptime_s`, `config_differs`, `log_failures`, the two
 `apart_` flags and `drain_ms`), then a `store` line for each store (with `drain_left_ms` while it drains),
-a `class` line for each class, a `peer` line for each peer and `counter` lines for the events. `serve-alone` tells the stores of this node to serve without the
-peer.
+a `class` line for each class, a `peer` line for each peer and `counter` lines for the events.
+`serve-alone` tells the stores of this node to serve without the peer.
 
 | Exit code | Meaning |
 | --- | --- |

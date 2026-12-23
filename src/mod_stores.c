@@ -11,6 +11,7 @@ APLOG_USE_MODULE(repcache);
 extern module AP_MODULE_DECLARE_DATA repcache_module;
 
 typedef struct { const char *store; int client; } required;
+#define HEALTH_PATHS 16           /* of one host, with the main server's; each request may be compared with all */
 /* health: the paths, as const char *, that answer 503 also while a store drains */
 typedef struct { apr_array_header_t *names; ro_need *needs; apr_array_header_t *health; } gate_config;
 
@@ -127,6 +128,8 @@ const char *stores_health(cmd_parms *cmd, void *config, const char *path) {
     const char *error = ap_check_cmd_context(cmd, NOT_IN_DIR_CONTEXT);
     if (error) return error;
     if ((error = ro_health_path(path))) return wrong(cmd, error);
+    if (gate->health && gate->health->nelts >= HEALTH_PATHS)
+        return "RepCacheHealthPath takes at most " APR_STRINGIFY(HEALTH_PATHS) " paths in one host";
     if (!gate->health) gate->health = apr_array_make(cmd->pool, 1, sizeof(const char *));
     APR_ARRAY_PUSH(gate->health, const char *) = path;
     return NULL;
@@ -150,6 +153,13 @@ static int check(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp, server_
             ap_log_error(APLOG_MARK, APLOG_STARTUP | APLOG_ERR, 0, NULL,
                          "repcache: RepCacheHealthPath %s is given for a host that requires no store; give RepCacheRequire there too",
                          APR_ARRAY_IDX(gate->health, 0, const char *));
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+        if (gate && gate->health && gate->health->nelts > HEALTH_PATHS) {
+            ap_log_error(APLOG_MARK, APLOG_STARTUP | APLOG_ERR, 0, NULL,
+                         "repcache: a host has %d health paths with those of the main server; at most " APR_STRINGIFY(HEALTH_PATHS)
+                         " are taken: the <VirtualHost> on line %u of %s", gate->health->nelts, s->defn_line_number,
+                         s->defn_name ? s->defn_name : "the settings");
             return HTTP_INTERNAL_SERVER_ERROR;
         }
         for (i = 0; gate && gate->names && i < gate->names->nelts; ++i) {

@@ -181,14 +181,19 @@ int main() {
         const std::string bytes = ro::encode(b.config);
         CHECK(bytes != ro::encode(plain.config) && ro::decode(bytes, out) && out.drain_ms == 2500 && same(out, b.config));
     }
-    {   // a health path is a path as a request carries it
-        for (const char* good : {"/", "/health.html", "/a/b/c", "/%7Ehealth", "/Health", "//x", "/a;b=c"})
+    {   // a health path is a path as a request carries it, and that Apache keeps as it is until the gate
+        for (const char* good : {"/", "/health.html", "/a/b/c", "/Health", "/a;b=c", "/a//b", "/a/", "/.well-known/health", "/a.",
+                                 "/..a", "/a../b", "/...", "/a/.b/c"})
             CHECK(ro::health_path(good).empty());
         for (const std::string& bad : {std::string(), std::string("health"), std::string("*"), std::string("http://x/health"),
                                        std::string("/a b"), std::string("/a?b"), std::string("/a#b"), std::string("/a\tb"),
-                                       std::string("/a\x7f"), std::string("/a\0b", 4), std::string("/\xc3\xa9"), "/" + std::string(1024, 'a')})
-            CHECK(ro::health_path(bad) == "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with / and has no space, "
-                                          "control character, ?, # or byte above 126");
+                                       std::string("/a\x7f"), std::string("/a\0b", 4), std::string("/\xc3\xa9"), "/" + std::string(1024, 'a'),
+                                       std::string("//x"), std::string("//"), std::string("///x"), std::string("/."), std::string("/.."),
+                                       std::string("/./x"), std::string("/../x"), std::string("/a/./b"), std::string("/a/../b"),
+                                       std::string("/a/."), std::string("/a/.."), std::string("/a/./"), std::string("/%7Ehealth"),
+                                       std::string("/%"), std::string("/a%2Fb"), std::string("/?"), std::string("/#")})
+            CHECK(ro::health_path(bad) == "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with / but not //, has no . "
+                                          "or .. segment and has no %, space, control character, ?, # or byte above 126");
         CHECK(ro::health_path("/" + std::string(1023, 'a')).empty());
     }
     {   // the server takes one peer at most, whatever the settings can hold

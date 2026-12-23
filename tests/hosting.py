@@ -105,9 +105,9 @@ class Site:
     """One Apache with the given node settings; plain, gated and client hosts."""
     all = []                                           # of the case that runs
 
-    def __init__(self, args, root, stores=("s",), node="", extra="", budget="1M", single=False, log=None, recycle=False, health=False):
+    def __init__(self, args, root, stores=("s",), node="", extra="", budget="1M", single=False, log=None, recycle=False, health=()):
         self.args, self.root, self.single, self.log = args, root, single, log
-        self.health = health                           # each gated host checks /health
+        self.health = health                           # the paths that each gated host checks
         # On Windows a worker that ends makes the server read its settings
         # again, so there only the cases about that have it.
         self.recycle = (20 if recycle else 0) if WINDOWS else 0 if single else 5
@@ -122,7 +122,7 @@ class Site:
             self.tool = shutil.copy(self.tool, root / "repcache-pair")
         root.chmod(0o755)
         (root / "www").mkdir()
-        for page in ("page", "check", "err", "health"):
+        for page in ("page", "check", "err", "health", "live", "ready"):
             (root / "www" / page).write_text("CONTENT-" + page)
         self.own = root / "owner"
         self.own.mkdir()
@@ -149,7 +149,7 @@ class Site:
         for name in ("authz_core", "setenvif", "headers") + (() if WINDOWS else ("unixd",)):
             if f"mod_{name}.c" not in builtins:
                 load.append(f'LoadModule {name}_module "{modules}/mod_{name}.so"')
-        check = "\n    RepCacheHealthPath /health" if self.health else ""
+        check = "".join("\n    RepCacheHealthPath " + path for path in self.health)
         rules = [("plain", "")] + [("gate-" + s, "RepCacheRequire " + s + check) for s in stores]
         if stores:
             rules.append(("client", f"RepCacheRequire {stores[0]} client"))
@@ -426,6 +426,14 @@ def config_test(args, root):
                          ({"stores": ("s",), "extra": "RepCacheHealthPath /a?b"}, "begins with /"),
                          ({"stores": ("s",), "extra": "RepCacheHealthPath /a /b"}, "RepCacheHealthPath"),
                          ({"stores": ("s",), "extra": "<Location />\nRepCacheHealthPath /h\n</Location>"}, "RepCacheHealthPath"),
+                         # Apache folds a leading //, and takes out dot segments and escapes before most modules see the path.
+                         *(({"stores": ("s",), "extra": "RepCacheRequire s\nRepCacheHealthPath " + path}, "begins with / but not //")
+                           for path in ("//health", "/./health", "/a/../health", "/health/.", "/%68ealth")),
+                         ({"stores": ("s",), "extra": "RepCacheRequire s" + "".join(f"\nRepCacheHealthPath /{n}" for n in range(17))},
+                          "RepCacheHealthPath takes at most 16 paths in one host"),
+                         ({"stores": ("s",), "extra": "RepCacheRequire s" + "".join(f"\nRepCacheHealthPath /{n}" for n in range(9)) +
+                           "\n<VirtualHost *:1>" + "".join(f"\nRepCacheHealthPath /v{n}" for n in range(8)) + "\n</VirtualHost>"},
+                          "a host has 17 health paths with those of the main server; at most 16 are taken"),
                          ({"stores": ("s",), "node": "RepCacheNodeTiming drain 0"}, "drain takes milliseconds from 1 to 3600000"),
                          ({"stores": ("s",), "node": "RepCacheNodeTiming drain 5\nRepCacheNodeTiming drain 6"}, "drain is given twice"),
                          ({"stores": (), "extra": "RepCacheHealthPath /health"}, "for a host that requires no store"),
@@ -493,6 +501,16 @@ def config_test(args, root):
     site.write(("s",), node="RepCacheNodeTiming drain 1", extra="RepCacheRequire s\nRepCacheHealthPath /a\nRepCacheHealthPath /b")
     code, out = site.test()
     ensure(code == 0, "sound health paths refused: " + out)
+    # Sixteen in one host, and sixteen with the main server's.
+    site.write(("s",), extra="RepCacheRequire s" + "".join(f"\nRepCacheHealthPath /{n}" for n in range(8)) + "\n<VirtualHost *:1>" +
+               "".join(f"\nRepCacheHealthPath /v{n}" for n in range(8)) + "\n</VirtualHost>\n<VirtualHost *:2>\nRepCacheRequire s" +
+               "".join(f"\nRepCacheHealthPath /w{n}" for n in range(8)) + "\n</VirtualHost>")
+    code, out = site.test()
+    ensure(code == 0, "sixteen health paths refused: " + out)
+    site.write(("s",), extra="<VirtualHost *:1>\nRepCacheRequire s" + "".join(f"\nRepCacheHealthPath /{n}" for n in range(16)) +
+               "\n</VirtualHost>")
+    code, out = site.test()
+    ensure(code == 0, "sixteen health paths of one host refused: " + out)
 
 
 def closed_gate(args, root):
@@ -581,22 +599,26 @@ def report_row(site, name="s"):
 def draining(args, root):
     """A store that drains: the health path answers 503 at once, other gated pages only after the drain limit."""
     limit = 3.0
-    site = Site(args, root, node=f"RepCacheNodeTiming drain {int(limit * 1000)}", health=True)
+    site = Site(args, root, node=f"RepCacheNodeTiming drain {int(limit * 1000)}", health=("/health", "/live"))
     site.start()
     try:
         ensure(site.get("gate-s", "/health") == 503 and site.get("gate-s") == 503, "a joining store opens nothing")
         site.serve()
         got = site.get("gate-s", "/health", body=True)
         ensure(got == (200, "CONTENT-health"), f"the health path of a store that serves: {got}")
+        got = site.get("gate-s", "/live", body=True)
+        ensure(got == (200, "CONTENT-live"), f"the second health path of a store that serves: {got}")
         ensure(site.get("plain", "/health") == 200, "a host without a requirement has no health path")
         began = time.monotonic()
         ensure(site.command("drain s") == "ok", "stand-in drain")
         got = site.get("gate-s", "/health", body=True)
         ensure(got == (503, "store not ready\n"), f"the health path while draining: {got}")
+        got = site.get("gate-s", "/live", body=True)
+        ensure(got == (503, "store not ready\n"), f"the second health path while draining: {got}")
         ensure(site.get("gate-s", body=True) == (200, "CONTENT-page"), "an ordinary gated page while draining")
         ensure(site.get("gate-s", "/health?probe=1") == 503, "a query is not part of the path")
         # Matched as received, before decoding, and by case: another spelling is an ordinary gated page.
-        ensure(site.get("gate-s", "/Health") != 503 and site.get("gate-s", "/%68ealth") == 200, "the health path is matched exactly")
+        ensure(site.get("gate-s", "/Health") == 404 and site.get("gate-s", "/%68ealth") == 200, "the health path is matched exactly")
         ensure(site.get("client") == 503, "a required client is still required")
         row = report_row(site)
         ensure(row["state"] == "draining" and row["cause"] == "peer_lost" and 0 < int(row["drain_left_ms"]) <= limit * 1000,
@@ -624,12 +646,28 @@ def draining(args, root):
         ensure(site.events().count("event=drain_passed") == 1, "a drain that ended early was said to pass")
     finally:
         site.stop()
+    # A health path of the main server holds in every host beside the host's own,
+    # so with it every host requires the store.
+    (root / "inherited").mkdir()
+    site = Site(args, root / "inherited", extra="RepCacheRequire s\nRepCacheHealthPath /ready", health=("/health",))
+    site.launch()
+    try:
+        ensure(until(lambda: answers(site, "plain"), 30 if WINDOWS else 15, "Apache start") == 503, "the main server's requirement")
+        site.serve()
+        ensure([site.get(host, path) for host, path in (("gate-s", "/ready"), ("gate-s", "/health"), ("plain", "/ready"))] == [200] * 3,
+               "the health paths of a store that serves")
+        ensure(site.command("drain s") == "ok", "stand-in drain")
+        got = [site.get(host, path, body=True) for host, path in (("gate-s", "/ready"), ("gate-s", "/health"), ("plain", "/ready"))]
+        ensure(got == [(503, "store not ready\n")] * 3, f"the main server's and a host's own health paths while draining: {got}")
+        ensure(site.get("gate-s") == 200 and site.get("plain") == 200, "ordinary gated pages while draining")
+    finally:
+        site.stop()
 
 
 def drain_reload(args, root):
     """A graceful reload while a store drains: the new workers keep the start the owner wrote, not one of their own."""
     limit = 25.0 if WINDOWS else 6.0
-    site = Site(args, root, node=f"RepCacheNodeTiming drain {int(limit * 1000)}", health=True)
+    site = Site(args, root, node=f"RepCacheNodeTiming drain {int(limit * 1000)}", health=("/health",))
     site.start()
     try:
         site.serve()
@@ -1185,6 +1223,36 @@ def keeps_copy(args, root):
     finally:
         site.stop()
     ensure(not alive(second), "owner left behind")
+
+
+def other_layout(args, root):
+    """A graceful reload onto a module of another layout leaves that module's owner alone, says why and keeps the gate shut."""
+    layout = root / "layout"
+    layout.write_text("1\n")                           # until it is gone the test build takes this for its layout number
+    site = Site(args, root)
+    site.env["REPCACHE_STAND_IN_LAYOUT"] = str(layout)
+    site.start()
+    try:
+        site.serve()
+        first, _ = site.running()
+        layout.unlink()
+        graceful(site)
+        ensure(site.errors().count("the store owner was started by another version of the module") == 1, "another version: " +
+               site.errors())
+        ensure("the store settings changed" not in site.errors(), "another version was taken for changed settings")
+        until(lambda: answers(site, "gate-s") == 503, 5, "the gate after a reload onto another version")
+        ensure(site.get("plain") == 200 and alive(first) and site.running()[0] == first, "the owner of the other version")
+        if not WINDOWS:                                # a restart ends it, and the next owner is this version's
+            site.proc.send_signal(signal.SIGHUP)
+            until(lambda: not alive(first), 10, "the owner of the other version leaves")
+            second, _ = site.running(but=first)
+            site.serve()
+            ensure(site.errors().count("started by another version") == 1, "a restart was taken for another version")
+            ensure(site.report()["owner"][0]["config_differs"] == "0", "the owner after the restart")
+            first = second
+    finally:
+        site.stop()
+    until(lambda: not alive(first), 10, "the owner leaves with the server")
 
 
 def answers(site, host):
@@ -1929,7 +1997,7 @@ def memory(args, root):
 
 
 CASES = [config_test, without_stores, closed_gate, inherited_gate, gate, draining, drain_reload, single_process, one_owner, confined, relative_paths,
-         writable_page, keeps_copy, crash, steady, endpoint_taken, early_end, no_fork, no_helper, module_gone, module_removed, lost_status,
+         writable_page, keeps_copy, other_layout, crash, steady, endpoint_taken, early_end, no_fork, no_helper, module_gone, module_removed, lost_status,
          hang, stalled, parent_gone, graceful_stop, failed, bad_enrollment, operator, late_order, no_endpoint, shared_endpoint, slow_leave,
          command_alone, own_log, separate, group_zero, memory]
 

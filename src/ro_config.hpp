@@ -25,9 +25,11 @@ struct HostConfig {
     uint32_t drain_ms = 60000;
 };
 std::string encode(const HostConfig&);
-// "", or bad_health_path: a path that a request line can carry exactly as written.
+// "", or bad_health_path: a path that a request line can carry exactly as
+// written, and that Apache does not change before the gate compares it.
 constexpr const char* bad_health_path =
-    "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with / and has no space, control character, ?, # or byte above 126";
+    "RepCacheHealthPath takes a path of 1 to 1024 bytes that begins with / but not //, has no . or .. segment and has no %, "
+    "space, control character, ?, # or byte above 126";
 std::string health_path(const std::string& path);
 bool decode(std::string_view, HostConfig&);      // false, and the result unspecified, for anything encode did not make
 

@@ -342,11 +342,19 @@ std::string Builder::finish() {
 }
 
 std::string health_path(const std::string& path) {
-    // A request's path never holds a space, a query or a fragment, so a path
-    // with one would never be met, and the page would answer as any other.
-    const bool fits = !path.empty() && path.size() <= 1024 && path[0] == '/' &&
-                      std::all_of(path.begin(), path.end(), [](char c) { return c > 32 && c < 127 && c != '?' && c != '#'; });
-    return fits ? std::string() : bad_health_path;
+    // A path that no request matches would answer as any other page, 200 also
+    // while a store drains. A request's path never holds a space, a query or a
+    // fragment. Apache folds a leading //, and clients and proxies may decode
+    // escapes or take out . and .. segments, so none of those is taken either.
+    const bool fits = !path.empty() && path.size() <= 1024 && path[0] == '/' && path.compare(0, 2, "//") &&
+                      std::all_of(path.begin(), path.end(), [](char c) { return c > 32 && c < 127 && c != '?' && c != '#' && c != '%'; });
+    if (!fits) return bad_health_path;
+    for (size_t at = 0; at != std::string::npos; at = path.find('/', at + 1)) {
+        const size_t end = std::min(path.find('/', at + 1), path.size());
+        const std::string_view segment = std::string_view(path).substr(at + 1, end - at - 1);
+        if (segment == "." || segment == "..") return bad_health_path;
+    }
+    return {};
 }
 
 std::string explain(const rl::StoreSpec& s, const rl::Timing& t, size_t members) {

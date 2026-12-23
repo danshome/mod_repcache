@@ -16,6 +16,7 @@
 #include <grp.h>
 #include <pwd.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -30,7 +31,7 @@
 APLOG_USE_MODULE(repcache);
 #define ENDPOINT_MAX 100           /* a socket address holds little more on some systems */
 #define RETAINED "repcache_owner"
-#define LAYOUT 0x52434f05u       /* raise it when this struct or ro::Page changes */
+#define THIS_LAYOUT 0x52434f06u    /* raise it when this struct or ro::Page changes */
 #define LEAVE_MS 3400              /* the longest leave of any version's owner: 2 * 1200 + 1000 */
 #define HUNG_MS 30000
 #define AGAIN_MS 10000             /* two looks at an old heartbeat must be this far apart */
@@ -40,8 +41,25 @@ static uint64_t steady_ms(void) {
     return given ? strtoull(given, NULL, 10) : 60000;
 }
 #define STEADY_MS steady_ms()
+/* A test runs this build as another version of the module: while the file that
+ * REPCACHE_STAND_IN_LAYOUT names holds a number, a configuration takes that
+ * one for its layout. */
+static unsigned test_layout;
+static void take_layout(void) {
+    const char *name = getenv("REPCACHE_STAND_IN_LAYOUT");
+    FILE *file = name ? fopen(name, "r") : NULL;
+    unsigned given = 0;
+    if (file) {
+        if (fscanf(file, "%x", &given) != 1) given = 0;
+        fclose(file);
+    }
+    test_layout = given ? given : THIS_LAYOUT;
+}
+#define LAYOUT test_layout
 #else
 #define STEADY_MS 60000            /* an owner that ran this long did not fail at its start */
+#define LAYOUT THIS_LAYOUT
+#define take_layout() ((void)0)
 #endif
 typedef struct {
     unsigned layout;               /* these three keep their place in every version, so */
@@ -298,6 +316,7 @@ int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
     conf = pconf;
     server = s;
     parent = getpid();
+    take_layout();
     R = ap_retained_data_get(RETAINED);
     if (!R && !b) return OK;
     apr_pool_cleanup_register(pconf, NULL, configuration_goes, apr_pool_cleanup_null);

@@ -7,7 +7,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define RO_WIN_LAYOUT 0x52435703u    /* raise it when ro_win or ro::Page changes */
+#define RO_WIN_LAYOUT 0x52435704u    /* raise it when ro_win or ro::Page changes */
 /* Plain data, all zero at first. It outlives one load of the module; nothing
  * in it points at the module's code or at memory of the module's own C
  * runtime. While a supervisor runs only its thread may change it. */

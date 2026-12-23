@@ -12,6 +12,7 @@
 #include "http_log.h"
 #include "apr_strings.h"
 #include <windows.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,6 +22,26 @@ APLOG_USE_MODULE(repcache);
 #define PIPE "\\\\.\\pipe\\"
 #define PIPE_LENGTH 9
 #define ENDPOINT_MAX 200           /* a pipe's name can be a little longer */
+#ifdef REPCACHE_STAND_IN
+/* A test runs this build as another version of the module: while the file that
+ * REPCACHE_STAND_IN_LAYOUT names holds a number, a configuration takes that
+ * one for its layout. */
+static unsigned test_layout;
+static void take_layout(void) {
+    const char *name = getenv("REPCACHE_STAND_IN_LAYOUT");
+    FILE *file = name ? fopen(name, "r") : NULL;
+    unsigned given = 0;
+    if (file) {
+        if (fscanf(file, "%x", &given) != 1) given = 0;
+        fclose(file);
+    }
+    test_layout = given ? given : RO_WIN_LAYOUT;
+}
+#define LAYOUT test_layout
+#else
+#define LAYOUT RO_WIN_LAYOUT
+#define take_layout() ((void)0)
+#endif
 
 /* A worker reads the settings, too, and must start nothing. */
 int hosting_parent(void) { return !getenv("AP_PARENT_PID"); }
@@ -47,8 +68,9 @@ int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
     ro_win *w = ap_retained_data_get(RETAINED);
     const char *encoded;
     size_t length = 0;
+    take_layout();
     if (!w && !b) return OK;
-    if (w && w->layout != RO_WIN_LAYOUT) {     /* that owner leaves with this process */
+    if (w && w->layout != LAYOUT) {            /* that owner leaves with this process */
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "repcache: the store owner was started by another version of the module; hosts "
                      "that need a store answer 503 until the server is stopped and started");
         ro_win_setenv(PAGE_NAME, "");
@@ -56,7 +78,7 @@ int hosting_start(apr_pool_t *pconf, server_rec *s, ro_builder *b) {
     }
     if (!w) {
         w = ap_retained_data_create(RETAINED, sizeof *w);
-        w->layout = RO_WIN_LAYOUT;
+        w->layout = LAYOUT;
     }
     if (!w->page) {
         if (!b) return OK;
@@ -109,7 +131,7 @@ const ro_page *hosting_attach(apr_pool_t *pchild, server_rec *s) {
     (void)pchild;
     if (hosting_parent()) {                    /* the single process mode */
         const ro_win *w = ap_retained_data_get(RETAINED);
-        return w && w->layout == RO_WIN_LAYOUT ? w->page : NULL;
+        return w && w->layout == LAYOUT ? w->page : NULL;
     }
     name = getenv(PAGE_NAME);
     if (!name || !*name) return NULL;          /* no store, or the parent said why */
