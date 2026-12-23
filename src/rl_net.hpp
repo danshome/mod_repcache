@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "rl_engine.hpp"
+
+// The real transport under the link engine: one TLS connection per peer, made
+// from the enrollment the pairing tool wrote for that pair, with back-off,
+// the clean ends the engine asks for, and the rotation of the pair's keys.
+// It knows the engine only through the calls of rl::Engine and the contract
+// of rl::Host; it reads no frame but the two of its own (key_offer, key_ack).
+namespace rl {
+
+// node: the peer's node number. enrollment: a directory written by
+// repcache-pair for the pair of this node and that peer.
+struct PeerSpec { uint16_t node = 0; std::string enrollment; };
+
+struct Counter { const char* name; uint64_t value; };
+
+// Where the transport writes what it does: a fixed label, the peer, store 0,
+// and numbers only. Called on the transport thread, never with the engine
+// mutex held by the transport.
+struct Sink {
+    virtual ~Sink() = default;
+    virtual void line(const char* label, uint16_t peer, unsigned store, const Counter* fields, size_t count) = 0;
+};
+
+// The labels Net writes, and the numbers each carries:
+//   dial               attempt: the back-off step the attempt was made at
+//   connected          listening: 1 when this side accepted the connection
+//   handshake_failed   reason: one of the Net::fail_* codes
+//   address_refused    (none): a connection from another address than the pair's
+//   key_staged         (none): a new local key was created and saved
+//   key_offered        (none): key_offer sent with the staged key
+//   key_received       (none): the peer's next key was saved and acknowledged
+//   key_current        (none): the staged key became this side's key
+//   key_retired        (none): the key before it was removed
+//   peer_key_current   (none): the peer was seen to use its next key
+//   rotation_conflict  (none): an offer or answer that does not fit; the link is dropped
+//   net_error          (none): an error of this process, such as a listener that failed
+class Net {
+public:
+    // Reasons a connection ended before it was up, for handshake_failed.
+    enum : uint64_t { fail_pin = 1, fail_certificate = 2, fail_closed = 3, fail_timeout = 4, fail_other = 5,
+                      fail_connect = 6 };
+
+    // Loads each enrollment and takes its instance lock. Throws peer::Error
+    // when two entries name one node or one directory, or when an enrollment
+    // cannot be loaded or a listener cannot be opened.
+    Net(std::vector<PeerSpec>, const Timing&, size_t frame_limit, uint64_t rotate_after_s, Sink&,
+        int64_t wall_offset_ms = 0);   // added to the wall clock; for tests of the clock check only
+    ~Net();                            // stops if still running
+    Net(const Net&) = delete;
+    Net& operator=(const Net&) = delete;
+
+    // Calls into the engine are made with engine_mutex held. Call start once.
+    void start(Engine&, std::mutex& engine_mutex);
+    void stop();                                            // joins the thread; returns within 2 * peer_wait
+    void ready(uint16_t peer);                              // from Host::ready, any thread
+    void drop(uint16_t peer, Cause, bool reconnect_now);    // from Host::drop, any thread
+    void wake();                                            // the engine has a new deadline, or work
+    Now now() const;                                        // system_clock in ms plus the offset, and steady_clock in ms
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace rl

@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: Apache-2.0
+// The store link over real TLS on loopback: engines joined by rl::Net, each
+// pair enrolled as the pairing tool leaves it, the lower node listening.
+// These are the only tests of the link that read a real clock, so their
+// bounds on time are wide.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "peer_enroll.hpp"
+#include "rl_engine.hpp"
+#include "rl_net.hpp"
+#include "rl_sim.hpp"
+
+namespace {
+
+uint64_t steady_ms() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+void sleep_ms(unsigned ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+template<class F> bool wait_for(F predicate, unsigned seconds) {
+    const uint64_t until = steady_ms() + 1000ull * seconds;
+    for (;;) {
+        if (predicate()) return true;
+        if (steady_ms() >= until) return false;
+        sleep_ms(5);
+    }
+}
+
+// Forwards TCP both ways between whoever connects to listen_port and
+// to_port, for any number of connections.
+class Relay {
+public:
+    Relay(uint16_t listen_port, uint16_t to_port)
+        : listener_(peer::Socket::listen_on(peer::Address("127.0.0.1:" + std::to_string(listen_port)))),
+          to_("127.0.0.1:" + std::to_string(to_port)), thread_([this] { run(); }) {}
+    ~Relay() {
+        stopping_ = true;
+        wake_.signal();
+        thread_.join();
+    }
+    // Stops forwarding in both directions without closing anything; what
+    // arrives meanwhile is thrown away.
+    void pause(bool on) { paused_ = on; wake_.signal(); }
+    void cut() { cut_ = true; wake_.signal(); }
+    // Closes each new connection as soon as it is accepted.
+    void refuse(bool on) { refusing_ = on; wake_.signal(); }
+
+private:
+    struct Side { peer::Socket socket; std::vector<peer::Byte> out; bool open = true; };
+    struct Pipe { Side a, b; };
+
+    // Moves what one side can read to the other. False when the side ended.
+    bool carry(Side& from, Side& to) {
+        peer::Byte buffer[16384];
+        for (;;) {
+            if (to.out.size() > (1u << 20)) return true;
+            const long n = peer::recv_now(from.socket, buffer, sizeof(buffer));
+            if (n < 0) return false;
+            if (n == 0) return true;
+            if (!paused_ && to.open) to.out.insert(to.out.end(), buffer, buffer + n);
+        }
+    }
+    static bool flush(Side& s) {
+        while (!s.out.empty()) {
+            const long n = peer::send_now(s.socket, s.out.data(), s.out.size());
+            if (n < 0) return false;
+            if (n == 0) return true;
+            s.out.erase(s.out.begin(), s.out.begin() + n);
+        }
+        return true;
+    }
+
+    void run() {
+        std::vector<std::unique_ptr<Pipe>> pipes;
+        peer::Waiter waiter;
+        while (!stopping_) {
+            if (cut_.exchange(false)) pipes.clear();
+            if (!paused_) {
+                // A side that ended while paused takes its partner with it now.
+                pipes.erase(std::remove_if(pipes.begin(), pipes.end(),
+                                           [](const std::unique_ptr<Pipe>& p) { return !p->a.open || !p->b.open; }),
+                            pipes.end());
+            }
+            waiter.clear();
+            const size_t wake_slot = waiter.add(wake_.socket(), true, false);
+            const size_t listen_slot = waiter.add(listener_, true, false);
+            std::vector<std::pair<size_t, size_t>> slots;
+            for (auto& p : pipes) {
+                const size_t a = p->a.open ? waiter.add(p->a.socket, true, !p->a.out.empty()) : SIZE_MAX;
+                const size_t b = p->b.open ? waiter.add(p->b.socket, true, !p->b.out.empty()) : SIZE_MAX;
+                slots.emplace_back(a, b);
+            }
+            waiter.wait(100);
+            if (waiter.readable(wake_slot)) wake_.drain();
+            if (waiter.readable(listen_slot)) {
+                peer::Socket in;
+                while (peer::accept_now(listener_, in, nullptr)) {
+                    if (refusing_) {
+                        in = peer::Socket();
+                        continue;
+                    }
+                    try {
+                        auto pipe = std::make_unique<Pipe>();
+                        pipe->b.socket = peer::Socket::connect_to(peer::Address("127.0.0.1:1"), to_,
+                                                                  peer::Clock::now() + std::chrono::seconds(5));
+                        pipe->a.socket = std::move(in);
+                        pipes.push_back(std::move(pipe));
+                    } catch (const peer::Error&) {
+                        in = peer::Socket();
+                    }
+                }
+            }
+            for (size_t i = 0; i < slots.size(); ++i) {
+                Pipe& p = *pipes[i];
+                auto serve = [&](Side& from, Side& to, size_t slot) {
+                    if (slot == SIZE_MAX) return;
+                    if (waiter.readable(slot) || waiter.failed(slot)) {
+                        if (!carry(from, to)) from.open = false;
+                    }
+                    if (from.open && !flush(from)) from.open = false;
+                };
+                serve(p.a, p.b, slots[i].first);
+                serve(p.b, p.a, slots[i].second);
+                if (p.a.open && p.b.open) continue;
+                // Paused, a side that ended is not passed on.
+                if (!p.a.open) p.a.socket = peer::Socket();
+                if (!p.b.open) p.b.socket = peer::Socket();
+            }
+            if (!paused_) {
+                pipes.erase(std::remove_if(pipes.begin(), pipes.end(),
+                                           [](const std::unique_ptr<Pipe>& p) { return !p->a.open || !p->b.open; }),
+                            pipes.end());
+            }
+        }
+    }
+
+    peer::Socket listener_;
+    peer::Address to_;
+    peer::Wake wake_;
+    std::atomic<bool> stopping_{false}, paused_{false}, cut_{false}, refusing_{false};
+    std::thread thread_;
+};
+
+struct Options {
+    rl::Timing timing;
+    bool relay = false;
+    std::map<unsigned, int64_t> wall_offset_ms;
+    uint64_t rotate_after_s = 60ull * 86400;
+};
+
+struct Write {
+    std::atomic<bool> done{false};
+    rl::Result result = rl::Result::unavailable;
+};
+
+class Cluster;
+
+// One node's host and sink. Host calls arrive with the node's engine mutex
+// held; sink lines arrive on the transport thread and take their own lock.
+struct Recorder : rl::Host, rl::Sink {
+    rl::Net* net = nullptr;
+    // Under the engine mutex.
+    std::vector<rl::State> states;
+    std::vector<std::shared_ptr<rs::Store>> stores;
+    std::map<rl::Event, unsigned> events;
+    std::vector<std::pair<rl::Event, uint64_t>> log;   // every event with its a
+    std::map<uint16_t, bool> up;
+    bool served = false;
+    unsigned changes_after_serving = 0;
+    // Under lines_mutex.
+    std::mutex lines_mutex;
+    std::vector<uint64_t> dials;
+    std::map<std::string, unsigned> labels;
+
+    void ready(uint16_t peer) override { net->ready(peer); }
+    void drop(uint16_t peer, rl::Cause cause, bool reconnect_now) override { net->drop(peer, cause, reconnect_now); }
+    void state(unsigned store, rl::State s, rl::Cause, uint64_t) override {
+        if (states.size() <= store) states.resize(store + 1, rl::State::failed);
+        if (served) ++changes_after_serving;
+        states[store] = s;
+        if (s == rl::State::serving) served = true;
+    }
+    void store(unsigned store, std::shared_ptr<rs::Store> s) override {
+        if (stores.size() <= store) stores.resize(store + 1);
+        stores[store] = std::move(s);
+    }
+    void event(rl::Event e, unsigned, uint16_t peer, uint64_t a, uint64_t) override {
+        ++events[e];
+        log.emplace_back(e, a);
+        if (e == rl::Event::link_up) up[peer] = true;
+        if (e == rl::Event::link_down) up[peer] = false;
+    }
+    void line(const char* label, uint16_t, unsigned, const rl::Counter*, size_t) override {
+        std::lock_guard<std::mutex> lock(lines_mutex);
+        ++labels[label];
+        if (std::string(label) == "dial") dials.push_back(steady_ms());
+    }
+};
+
+// Reports nothing; used to learn the frame limit a node specification gives.
+struct NullHost : rl::Host {
+    void ready(uint16_t) override {}
+    void drop(uint16_t, rl::Cause, bool) override {}
+    void state(unsigned, rl::State, rl::Cause, uint64_t) override {}
+    void store(unsigned, std::shared_ptr<rs::Store>) override {}
+    void event(rl::Event, unsigned, uint16_t, uint64_t, uint64_t) override {}
+};
+
+class Cluster {
+public:
+    Cluster(unsigned n, Options options) : options_(std::move(options)), nodes_(n + 1) {
+        const std::string host = "127.0.0.1:";
+        for (unsigned a = 1; a <= n; ++a) {
+            for (unsigned b = a + 1; b <= n; ++b) {
+                const uint16_t listen = free_port();
+                uint16_t other = free_port();
+                while (other == listen) other = free_port();
+                std::string dial;
+                if (options_.relay) {
+                    uint16_t through = free_port();
+                    while (through == listen || through == other) through = free_port();
+                    relays_[{a, b}] = std::make_unique<Relay>(through, listen);
+                    dial = host + std::to_string(through);
+                }
+                make_pair(dir(a, b), host + std::to_string(listen), dir(b, a), host + std::to_string(other), dial);
+                original_[{a, b}] = peer::Profile::load(dir(a, b)).local_pin;
+                original_[{b, a}] = peer::Profile::load(dir(b, a)).local_pin;
+            }
+        }
+    }
+    ~Cluster() {
+        for (unsigned i = 1; i < nodes_.size(); ++i) stop(i);
+        relays_.clear();
+    }
+    Cluster(const Cluster&) = delete;
+    Cluster& operator=(const Cluster&) = delete;
+
+    std::string dir(unsigned a, unsigned b) const {
+        return (std::filesystem::path(root_.path) / ("e" + std::to_string(a) + "-" + std::to_string(b))).string();
+    }
+    unsigned size() const { return static_cast<unsigned>(nodes_.size() - 1); }
+
+    rl::NodeSpec spec(unsigned node) const {
+        rl::NodeSpec s;
+        s.node = static_cast<uint16_t>(node);
+        for (unsigned i = 1; i <= size(); ++i) s.members.push_back(static_cast<uint16_t>(i));
+        s.stores = {plain("c")};
+        s.timing = options_.timing;
+        s.generation = peer::random_id()[0] * 65536ull + steady_ms() * 2 + 1;
+        return s;
+    }
+
+    void start(unsigned node) {
+        Node& n = nodes_.at(node);
+        CHECK(!n.engine);
+        std::vector<rl::PeerSpec> peers;
+        for (unsigned other = 1; other <= size(); ++other)
+            if (other != node) peers.push_back({static_cast<uint16_t>(other), dir(node, other)});
+        NullHost null;
+        const size_t limit = rl::Engine(spec(node), null, rl::Now{1, 1}).frame_limit();
+        n.recorder = std::make_unique<Recorder>();
+        auto offset = options_.wall_offset_ms.find(node);
+        n.net = std::make_unique<rl::Net>(peers, options_.timing, limit, options_.rotate_after_s, *n.recorder,
+                                          offset == options_.wall_offset_ms.end() ? 0 : offset->second);
+        n.recorder->net = n.net.get();
+        {
+            std::lock_guard<std::mutex> lock(n.mutex);
+            n.engine = std::make_unique<rl::Engine>(spec(node), *n.recorder, n.net->now());
+        }
+        n.net->start(*n.engine, n.mutex);
+    }
+    void start_all() {
+        for (unsigned i = 1; i <= size(); ++i) start(i);
+    }
+    void stop(unsigned node) {
+        Node& n = nodes_.at(node);
+        if (!n.net) return;
+        n.net->stop();
+        std::lock_guard<std::mutex> lock(n.mutex);
+        n.engine.reset();
+        n.net.reset();
+    }
+
+    template<class F> auto with(unsigned node, F f) {
+        Node& n = nodes_.at(node);
+        std::lock_guard<std::mutex> lock(n.mutex);
+        return f(n);
+    }
+    bool all_serving() {
+        for (unsigned i = 1; i <= size(); ++i)
+            if (!nodes_[i].engine || state(i, 0) != rl::State::serving) return false;
+        return true;
+    }
+    rl::State state(unsigned node, unsigned store) {
+        return with(node, [&](Node& n) { return n.engine->state(store); });
+    }
+    rl::Cause engine_reason(unsigned node, unsigned store) {
+        return with(node, [&](Node& n) { return n.engine->reason(store); });
+    }
+    unsigned count(unsigned node, rl::Event e) {
+        return with(node, [&](Node& n) {
+            auto it = n.recorder->events.find(e);
+            return it == n.recorder->events.end() ? 0u : it->second;
+        });
+    }
+    unsigned downs(unsigned node, rl::Cause cause) {
+        return with(node, [&](Node& n) {
+            unsigned k = 0;
+            for (auto& [e, a] : n.recorder->log)
+                if ((e == rl::Event::link_down || e == rl::Event::link_refused) && a == static_cast<uint64_t>(cause)) ++k;
+            return k;
+        });
+    }
+    unsigned labels(unsigned node, const std::string& label) {
+        Recorder& r = *nodes_.at(node).recorder;
+        std::lock_guard<std::mutex> lock(r.lines_mutex);
+        auto it = r.labels.find(label);
+        return it == r.labels.end() ? 0u : it->second;
+    }
+    bool linked(unsigned a, unsigned b) {
+        auto up = [&](unsigned x, unsigned y) {
+            return with(x, [&](Node& n) { return n.recorder->up[static_cast<uint16_t>(y)]; });
+        };
+        return up(a, b) && up(b, a);
+    }
+    unsigned exchanges() {
+        unsigned total = 0;
+        for (unsigned i = 1; i <= size(); ++i)
+            if (nodes_[i].engine) total += count(i, rl::Event::exchange_end);
+        return total;
+    }
+    unsigned state_changes_after_serving() {
+        unsigned total = 0;
+        for (unsigned i = 1; i <= size(); ++i)
+            if (nodes_[i].engine) total += with(i, [](Node& n) { return n.recorder->changes_after_serving; });
+        return total;
+    }
+
+    std::shared_ptr<Write> create(unsigned node, const std::string& ctx, const std::string& key,
+                                  const std::string& value) {
+        auto w = std::make_shared<Write>();
+        Node& n = nodes_.at(node);
+        {
+            std::lock_guard<std::mutex> lock(n.mutex);
+            const rl::Now now = n.net->now();
+            rs::Op op;
+            op.kind = rs::Op::create;
+            op.context = ctx;
+            op.key = key;
+            op.value = value;
+            op.expires = static_cast<int64_t>(now.wall_ms / 1000) + 900;
+            n.engine->submit(0, std::move(op), [w](rl::Result r, int32_t) {
+                w->result = r;
+                w->done = true;
+            }, now);
+        }
+        n.net->wake();
+        return w;
+    }
+    rl::Read read(unsigned node, const std::string& ctx, const std::string& key) {
+        return with(node, [&](Node& n) {
+            const rl::Now now = n.net->now();
+            const rs::Store* s = n.recorder->stores.empty() ? nullptr : n.recorder->stores[0].get();
+            return rl::read_gated(n.engine->state(0), s, ctx, key, static_cast<int64_t>(now.wall_ms / 1000));
+        });
+    }
+
+    Relay& relay(unsigned a, unsigned b) { return *relays_.at({std::min(a, b), std::max(a, b)}); }
+    // Milliseconds between the node's successive connection attempts made after `since`.
+    std::vector<uint64_t> dial_gaps(unsigned node, uint64_t since) {
+        Recorder& r = *nodes_.at(node).recorder;
+        std::lock_guard<std::mutex> lock(r.lines_mutex);
+        std::vector<uint64_t> gaps;
+        uint64_t last = 0;
+        for (uint64_t t : r.dials) {
+            if (t < since) continue;
+            if (last) gaps.push_back(t - last);
+            last = t;
+        }
+        return gaps;
+    }
+
+    // The transport may be replacing the record while the test reads it; on
+    // some file systems the name is briefly missing then, so read again.
+    peer::Profile profile(unsigned a, unsigned b) const {
+        for (int tries = 0;; ++tries) {
+            try {
+                return peer::Profile::load(dir(a, b));
+            } catch (const peer::Error&) {
+                if (tries == 100) throw;
+                sleep_ms(2);
+            }
+        }
+    }
+    peer::Pin original_pin(unsigned a, unsigned b) const { return original_.at({a, b}); }
+    void age_enrollment(unsigned a, unsigned b, uint64_t seconds) {
+        auto p = profile(a, b);
+        p.created -= seconds;
+        p.save();
+    }
+    // Node a uses, for its pair with b, a key that b has never seen.
+    void replace_enrollment_with_stranger(unsigned a, unsigned b) {
+        auto p = profile(a, b);
+        p.key_name = peer::random_nonce();
+        p.local_pin = peer::Identity::create(p.directory, peer::hex(p.key_name)).pin;
+        p.save();
+    }
+
+private:
+    struct Node {
+        std::mutex mutex;
+        std::unique_ptr<Recorder> recorder;
+        std::unique_ptr<rl::Net> net;
+        std::unique_ptr<rl::Engine> engine;
+    };
+    TempDir root_;
+    Options options_;
+    std::vector<Node> nodes_;
+    std::map<std::pair<unsigned, unsigned>, std::unique_ptr<Relay>> relays_;
+    std::map<std::pair<unsigned, unsigned>, peer::Pin> original_;
+};
+
+bool opens(const peer::Profile& p, const peer::Pin& name) {
+    try {
+        peer::Identity::open(p.directory, peer::hex(name));
+        return true;
+    } catch (const peer::Error&) {
+        return false;
+    }
+}
+
+}  // namespace
+
+int main() {
+    {   // two nodes link, join and replicate over real TLS, both ways
+        Cluster c(2, {});
+        c.start_all();
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+        auto w = c.create(1, "c", "k", "v");
+        CHECK(wait_for([&] { return w->done.load(); }, 5) && w->result == rl::Result::ok);
+        CHECK(wait_for([&] { return c.read(2, "c", "k").value == "v"; }, 5));
+        auto back = c.create(2, "c", "j", "w");
+        CHECK(wait_for([&] { return back->done.load(); }, 5) && back->result == rl::Result::ok);
+        CHECK(wait_for([&] { return c.read(1, "c", "j").value == "w"; }, 5));
+        // A pair that is not due for rotation keeps its keys, and says so in no line.
+        CHECK(c.profile(1, 2).local_pin == c.original_pin(1, 2) && c.profile(2, 1).local_pin == c.original_pin(2, 1));
+        CHECK(c.labels(1, "key_staged") == 0 && c.labels(2, "key_staged") == 0);
+        CHECK(c.labels(1, "connected") == 1 && c.labels(2, "connected") == 1 && c.labels(2, "dial") == 1);
+        CHECK(c.labels(1, "dial") == 0);   // the listening side never dials
+    }
+    {   // a lost connection is redialled with back-off, and the peer is not hammered
+        Options o;
+        o.timing.backoff_min = 50;
+        o.timing.backoff_max = 400;
+        o.relay = true;
+        Cluster c(2, o);
+        c.start_all();
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+        sleep_ms(500);   // up for longer than backoff_max, so the attempts count from 0 again
+        const uint64_t cut_at = steady_ms();
+        c.relay(1, 2).refuse(true);
+        c.relay(1, 2).cut();
+        sleep_ms(2000);
+        auto gaps = c.dial_gaps(2, cut_at);   // times between node 2's connection attempts
+        CHECK(gaps.size() >= 4 && gaps.size() <= 30);
+        CHECK(gaps.back() >= 200 && *std::max_element(gaps.begin(), gaps.end()) <= 400 + 50);
+        CHECK(c.labels(2, "handshake_failed") >= gaps.size());
+        c.relay(1, 2).refuse(false);
+        CHECK(wait_for([&] { return c.linked(1, 2); }, 5));
+        CHECK(c.downs(1, rl::Cause::lost) == 1 && c.downs(2, rl::Cause::lost) == 1);
+    }
+    {   // a paused peer is dropped by the keepalive bound, not kept forever, and relinks after
+        Options o;
+        o.relay = true;
+        o.timing.keepalive = 500;
+        Cluster c(2, o);
+        c.start_all();
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+        c.relay(1, 2).pause(true);
+        auto w = c.create(1, "c", "k", "v");
+        CHECK(wait_for([&] { return w->done.load(); }, 3) && w->result == rl::Result::ok);
+        CHECK(wait_for([&] { return c.downs(1, rl::Cause::keepalive) == 1; }, 3));
+        c.relay(1, 2).pause(false);
+        CHECK(wait_for([&] { return c.linked(1, 2) && c.read(2, "c", "k").value == "v"; }, 10));
+    }
+    {   // key rotation, forced by an old creation time at both ends of the pair
+        Options o;
+        o.rotate_after_s = 3600;
+        o.relay = true;
+        Cluster c(2, o);
+        c.age_enrollment(1, 2, 7200);
+        c.age_enrollment(2, 1, 7200);   // both ends of the pair are due, as in real use
+        const auto before1 = c.profile(1, 2), before2 = c.profile(2, 1);
+        c.start_all();
+        // Each side offers, each acknowledges, and each makes its new key its own.
+        auto promoted = [&](unsigned a, unsigned b, const peer::Profile& old) {
+            auto mine = c.profile(a, b);
+            auto theirs = c.profile(b, a);
+            return mine.local_pin != old.local_pin && mine.retired == old.key_name &&
+                   mine.staged_pin == peer::Pin{} && theirs.remote_next == mine.local_pin;
+        };
+        CHECK(wait_for([&] { return promoted(1, 2, before1) && promoted(2, 1, before2); }, 20));
+        CHECK(c.count(1, rl::Event::link_down) == 0 && c.count(2, rl::Event::link_down) == 0);
+        CHECK(c.labels(1, "key_offered") == 1 && c.labels(2, "key_received") == 1);
+        // The new keys are used from the next connection on. Until the engine's
+        // planned re-handshake exists the test makes that connection itself.
+        c.relay(1, 2).cut();
+        auto rotated = [&](unsigned a, unsigned b, const peer::Profile& old) {
+            auto mine = c.profile(a, b);
+            auto theirs = c.profile(b, a);
+            return mine.local_pin != old.local_pin && mine.retired == peer::Pin{} &&
+                   theirs.remote_pin == mine.local_pin && theirs.remote_next == peer::Pin{};
+        };
+        CHECK(wait_for([&] { return rotated(1, 2, before1) && rotated(2, 1, before2) && c.linked(1, 2); }, 20));
+        CHECK(!opens(before1, before1.key_name) && !opens(before2, before2.key_name));
+        CHECK(c.downs(1, rl::Cause::pin) == 0 && c.downs(2, rl::Cause::pin) == 0);
+        CHECK(c.downs(1, rl::Cause::rotation_conflict) == 0 && c.downs(2, rl::Cause::rotation_conflict) == 0);
+        CHECK(c.count(1, rl::Event::link_refused) == 0 && c.count(2, rl::Event::link_refused) == 0);
+        CHECK(c.labels(1, "key_staged") == 1 && c.labels(2, "key_staged") == 1);   // the new keys are not due
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+    }
+    {   // a key offer that does not fit what the receiver holds drops the link
+        Options o;
+        o.rotate_after_s = 3600;
+        Cluster c(2, o);
+        c.age_enrollment(2, 1, 7200);
+        // Node 1 already holds a different next key for node 2.
+        auto p = c.profile(1, 2);
+        p.remote_next = peer::random_nonce();
+        p.save();
+        c.start_all();
+        CHECK(wait_for([&] { return c.labels(1, "rotation_conflict") >= 1; }, 10));
+        CHECK(wait_for([&] { return c.downs(1, rl::Cause::rotation_conflict) >= 1; }, 5));
+        CHECK(c.profile(1, 2).remote_next == p.remote_next);   // nothing was saved for it
+    }
+    {   // a wall clock that is off is refused as such
+        Options o;
+        o.wall_offset_ms[2] = 9000;
+        Cluster c(2, o);
+        c.start_all();
+        sleep_ms(1500);
+        CHECK(c.engine_reason(1, 0) == rl::Cause::clock && c.state(1, 0) == rl::State::joining);
+    }
+    {   // an unknown key is refused and reported as such
+        Cluster c(2, {});
+        c.replace_enrollment_with_stranger(2, 1);
+        c.start_all();
+        sleep_ms(1500);
+        CHECK(c.engine_reason(1, 0) == rl::Cause::pin && c.state(1, 0) == rl::State::joining);
+        CHECK(c.labels(1, "handshake_failed") >= 1 && c.count(1, rl::Event::link_up) == 0);
+    }
+    {   // stop returns promptly while a peer is silent
+        Options o;
+        o.relay = true;
+        Cluster c(2, o);
+        c.start_all();
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+        c.relay(1, 2).pause(true);
+        const uint64_t t0 = steady_ms();
+        c.stop(1);
+        CHECK(steady_ms() - t0 < 2 * 800);
+    }
+    {   // two entries for one node, or for one directory, are refused
+        Cluster c(3, {});
+        struct Quiet : rl::Sink {
+            void line(const char*, uint16_t, unsigned, const rl::Counter*, size_t) override {}
+        } sink;
+        rl::Timing t;
+        CHECK(throws_with("two peers name one node", [&] {
+            rl::Net({{2, c.dir(1, 2)}, {2, c.dir(1, 3)}}, t, 65600, 3600, sink);
+        }));
+        CHECK(throws_with("two peers name one enrollment", [&] {
+            rl::Net({{2, c.dir(1, 2)}, {3, c.dir(1, 2)}}, t, 65600, 3600, sink);
+        }));
+        // The enrollment is locked while a Net holds it.
+        rl::Net held({{2, c.dir(1, 2)}}, t, 65600, 3600, sink);
+        CHECK(throws_with("instance already active", [&] {
+            rl::Net({{2, c.dir(1, 2)}}, t, 65600, 3600, sink);
+        }));
+    }
+    return 0;
+}
