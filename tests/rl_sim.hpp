@@ -579,7 +579,12 @@ private:
         reconnect_now = reconnect_now && dials(node, peer);
         if (!p.up) {
             // The connection is closed already: only the hurry is passed on.
-            if (reconnect_now && p.relink_at != never) p.relink_at = std::min(p.relink_at, now_ + 1);
+            // A drop made from link_down inside shut() is kept for
+            // finish_drops, which reads it after shut() as the carrier's
+            // finish() does after link_down (src/rl_net.cpp).
+            if (!reconnect_now) return;
+            p.reconnect_now = true;
+            if (p.relink_at != never) p.relink_at = std::min(p.relink_at, now_ + 1);
             return;
         }
         const unsigned s = side(node, peer);
@@ -754,8 +759,10 @@ private:
             const Dir& d = p.dir[s];
             if ((d.flying || d.want) && now_ < p.drop_limit[s]) return false;
         }
-        const bool at_once = p.reconnect_now;
         shut(a, b, rl::Cause::closed, 0);
+        // Read after shut(): an end told of the close there may still ask to
+        // reconnect at once, as a dialer in a planned gap does.
+        const bool at_once = p.reconnect_now;
         if (can_link(a, b)) {
             if (now_ - p.up_at >= options_.timing.backoff_max) p.attempt = 0;
             p.relink_at =

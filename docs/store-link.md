@@ -156,8 +156,9 @@ peer after this server is lost or restarted.
   both servers reports `peer_lost` once. In the strict setting those stores
   are Frozen until the relink and its merge finish. When the failing server
   is the one that dials, it redials at once, without the back-off. When it
-  listens, its peer redials after its first back-off step (`backoff_min`), as
-  after any closed link. A failure during a planned re-handshake whose
+  listens, its peer redials after its back-off, as after any closed link:
+  `backoff_min` when the link had lasted `backoff_max` or longer, a later
+  step up to `backoff_max` otherwise. A failure during a planned re-handshake whose
   connection is still open waits for the back-off. The delete that tripped
   the failure is answered `no_room`, and every later read, write and touch of
   the failed store answers `unavailable`.

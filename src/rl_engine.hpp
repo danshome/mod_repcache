@@ -231,8 +231,9 @@ public:
     // without a bye, so the peer handles it as any loss in its setting. It
     // is dropped with reconnect_now: on the node that dials, the next link is
     // made at once, without the back-off; on the node that listens the
-    // carrier drops that, and the peer redials after its first back-off step
-    // (backoff_min), as after any closed link. A link in a planned gap whose
+    // carrier drops that, and the peer redials after its back-off, as after
+    // any closed link: backoff_min when the link had lasted backoff_max or
+    // longer, a later step up to backoff_max otherwise. A link in a planned gap whose
     // connection is still open waits for the back-off. The loss is the whole
     // link's: every other Serving store on both nodes reports peer_lost, and
     // in the strict setting is Frozen until the relink's merge. The links

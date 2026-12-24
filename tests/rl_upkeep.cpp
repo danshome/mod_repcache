@@ -95,6 +95,18 @@ void directed() {
         CHECK(s.create(2, "c", "d", "v").result == rl::Result::ok && s.settle());   // the seq after the gap
         CHECK(link_downs(s) == before && downs(s, 1, Cause::bad_frame) == 0 && same(s, 1, 2));
     }
+    if (wanted("either_end_starts")) {   // the dialer redials at once whichever end starts: a back-off would outlast the resume
+        for (unsigned starter : {1u, 2u}) {
+            SimOptions o; o.listener = 1;
+            o.timing.backoff_min = 4000; o.timing.backoff_max = 20000; o.timing.resume_wait = 1500;
+            Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+            const unsigned other = 3 - starter;
+            s.engine(starter).request_rehandshake(static_cast<uint16_t>(other), 1, now_of(s, starter));
+            CHECK(s.settle());
+            for (unsigned n : {1u, 2u}) CHECK(s.count(n, Event::rehandshake_end) == 1);
+            CHECK(link_downs(s) == 0 && downs(s, 1, Cause::resume_failed) + downs(s, 2, Cause::resume_failed) == 0);
+        }
+    }
     if (wanted("waits_for_round")) {   // a due start waits while a round with the peer is open
         Sim s(1, {}); s.start(1); s.start(2); s.hold_type(1, 2, rl::Type::xend, true); s.run(200);
         s.engine(2).request_rehandshake(1, 2, now_of(s, 2)); s.run(200);
