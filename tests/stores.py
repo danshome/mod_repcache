@@ -865,7 +865,12 @@ def downgrade(exe, base):
                                "-days", "1", "-out", str(cert)], stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, timeout=20)
         if made.returncode != 0:
-            raise Skipped("the dialer's key cannot be read by openssl here")
+            version = subprocess.run([openssl, "version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                     timeout=20).stdout.strip()
+            found = re.match(r"OpenSSL (\d+)\.(\d+)", version)
+            if found and (int(found.group(1)), int(found.group(2))) < (3, 5):
+                raise Skipped("%s has no ML-DSA, which needs OpenSSL 3.5" % version)
+            raise Skipped("the dialer's key cannot be read by %s here" % (version or "openssl"))
         p.start(1)   # the listener alone, so the handshake is not held behind a link
         time.sleep(0.3)
         # The group and signature the transport allows (src/tls.cpp), so that

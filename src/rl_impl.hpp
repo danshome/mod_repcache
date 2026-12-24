@@ -212,6 +212,11 @@ struct Hosted {
     uint64_t reset_at = 0;              // mono_ms the rs::Store was made
     uint64_t thawed_at = 0;             // mono_ms the store last left Frozen
     uint64_t wait_until = never;        // mono_ms the startup wait ends, while that is still ahead
+    bool served_once = false;           // it has been Serving
+    // mono_ms of a plain loss of the peer before this store, never served,
+    // finished a begun merge; the startup wait counts again from it. never
+    // when there was none since the last answer (spec 4.6).
+    uint64_t lost_at = never;
     // For each peer: while the link's `synced` is set, the two stores are in
     // step (the link is up, neither is Frozen and the current round has both
     // xend through); otherwise the mono_ms that last held, or the engine's
@@ -239,9 +244,12 @@ struct Impl {
     uint32_t tolerance_s = default_tolerance_s;
     rs::Clock clock;                    // stamps every local write and follows every merged item
     Now at;                             // the time of the engine call being served
-    uint64_t started = 0;               // mono_ms the engine was made
+    // mono_ms the engine was made: the startup wait for first contact counts
+    // from it. A store's wait after a lost begun merge counts from its own
+    // lost_at instead.
+    uint64_t started = 0;
     bool linked_once = false;           // a peer has answered: its hello accepted, or a refusal
-    bool served_once = false;           // a store of this node has been Serving
+    void answered();                    // sets linked_once, and ends every store's wait after a loss
     std::string packed;                 // items of the chunk being built
     // The planned leave.
     bool leaving = false, left = false;

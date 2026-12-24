@@ -535,7 +535,10 @@ void Impl::set_state(size_t store, State state, Cause cause, Now now) {
     const bool thawed = s.state == State::frozen && state != State::frozen;
     s.state = state;
     s.cause = cause;
-    if (state == State::serving) served_once = true;
+    if (state == State::serving) {
+        s.served_once = true;
+        s.lost_at = never;
+    }
     if (thawed) {
         s.thawed_at = now.mono_ms;
         s.wait_until = now.mono_ms + spec.timing.startup_wait;
@@ -569,6 +572,8 @@ bool Impl::promote(size_t store, Now now) {
         cause = peer_serving ? Cause::merged : Cause::both_joining;
     else if (!spec.strict && !linked_once && since(now, started) >= spec.timing.startup_wait)
         cause = Cause::alone;   // (b) a node that never linked
+    else if (!spec.strict && s.lost_at != never && since(now, s.lost_at) >= spec.timing.startup_wait)
+        cause = Cause::alone;   // (c) a store whose begun merge lost its peer, and no answer since
     else
         return false;
     const uint64_t records = s.store->records();

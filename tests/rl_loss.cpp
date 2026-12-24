@@ -98,9 +98,36 @@ void leaving() {
         Sim s(1, {}); s.start(1); s.engine(1).link_down(2, Cause::pin, s.now_of(1)); s.run(31000);
         CHECK(s.state(1) == State::joining && s.engine(1).reason(0) == Cause::pin);
     }
-    // A node that has never served takes its copy from node 2, which is lost after its covers and part of its
-    // records and stays down. Available: the wait starts again from the loss, and the node then serves with
-    // what it took; nothing deleted comes back. Strict: it stays Joining.
+    if (wanted("refused_after_hello")) {   // a refusal sent after this side took the peer's hello is an answer, not a loss
+        // Node 1 is 5300 ms ahead and each frame takes 600 ms: node 1 reads node 2's hello 5900 ms behind and
+        // refuses; node 2 reads node 1's 4700 ms ahead, takes it, then gets the refuse. The back-off outlasts
+        // startup_wait, so no later link answers for it.
+        SimOptions o; o.timing.backoff_min = 30000; o.timing.backoff_max = 40000;
+        Sim s(1, o); s.delay(1, 2, 600, 600); s.skew(1, 5300); s.start(1); s.start(2);
+        s.run(10000);
+        CHECK(s.count(2, Event::link_up) >= 1 && s.count(2, Event::link_refused) >= 1 && s.count(1, Event::link_up) == 0);
+        s.run(30000);
+        CHECK(s.state(2) == State::joining && s.engine(2).reason(0) == Cause::clock);   // node 1 up and refusing
+        s.kill(1); s.run(40000);
+        CHECK(s.state(2) == State::joining && s.engine(2).reason(0) == Cause::clock);   // and after it is gone
+    }
+    if (wanted("merge_lost_per_store")) {   // a store that already serves does not hold back one whose merge was lost
+        SimOptions o; o.chunk_bytes = 1024; o.stores = {plain("s"), plain("t")};
+        Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+        s.kill(1); s.run(100); s.engine(2).serve_alone(s.now_of(2));
+        fill(s, 2, 100, 1);                                                    // store t is large, store s empty
+        s.start(1);
+        CHECK(s.run_until([&] { return s.state(1, 0) == State::serving && s.frames(2, 1, rl::Type::xchunk) >= 3; }));
+        CHECK(s.state(1, 1) == State::joining);
+        s.kill(2); s.run(29000);
+        CHECK(s.state(1, 0) == State::serving && s.state(1, 1) == State::joining);
+        s.run(2000);
+        CHECK(s.state(1, 1) == State::serving && s.engine(1).reason(1) == Cause::alone && s.store(1, 1).records() > 0);
+    }
+    // A node that has never served takes its copy from node 2. A first link is cut after part of the records,
+    // and node 2 then deletes a record node 1 holds. The next link is lost after its covers and part of its
+    // records, and node 2 stays down. Available: the wait starts again from the loss, and the node then serves
+    // with what it took; the deleted record stays deleted. Strict: it stays Joining.
     for (const bool strict : {false, true}) {
         if (!wanted(strict ? "merge_lost_strict" : "merge_lost")) continue;
         SimOptions o; o.strict = strict; o.chunk_bytes = 1024;
@@ -108,9 +135,23 @@ void leaving() {
         s.kill(1); s.run(100); s.engine(2).serve_alone(s.now_of(2)); CHECK(s.state(2) == State::serving);
         fill(s, 2, 100);
         for (int i = 0; i < 10; ++i) CHECK(s.remove(2, "c", "k" + std::to_string(i)).result == rl::Result::ok);
+        const auto holds = [&](const std::string& key) {
+            return s.store(1).read("c", key, static_cast<int64_t>(s.now_of(1).wall_ms / 1000)).status == rs::Status::ok;
+        };
         s.start(1);
-        CHECK(s.run_until([&] { return s.frames(2, 1, rl::Type::xchunk) >= 3; }));   // the covers, then records
+        CHECK(s.run_until([&] { return s.frames(2, 1, rl::Type::xchunk) >= 3; }));
+        s.cut(1, 2);
+        std::string held;
+        for (int i = 10; i < 100 && held.empty(); ++i)
+            if (holds("k" + std::to_string(i))) held = "k" + std::to_string(i);
+        CHECK(!held.empty());                                                    // node 1 holds it
+        if (strict) s.engine(2).serve_alone(s.now_of(2));                       // node 2 froze at the cut
+        CHECK(s.remove(2, "c", held).result == rl::Result::ok);                 // and node 2 deletes it
+        const size_t before = s.frames(2, 1, rl::Type::xchunk);
+        s.heal(1, 2);
+        CHECK(s.run_until([&] { return s.frames(2, 1, rl::Type::xchunk) >= before + 3; }));   // the covers, then records
         s.kill(2);
+        CHECK(!holds(held));
         const uint64_t lost_at = s.now();
         CHECK(s.state(1) == State::joining && s.store(1).records() > 0 && s.store(1).records() < 90);
         s.run(29000); CHECK(s.state(1) == State::joining);
@@ -124,7 +165,7 @@ void leaving() {
         unsigned present = 0;
         for (int i = 0; i < 100; ++i) {
             const rl::Read r = s.read(1, "c", "k" + std::to_string(i));
-            if (i < 10) CHECK(r.result == rl::Result::missing);   // covered: deleted on node 2, absent here
+            if (i < 10 || "k" + std::to_string(i) == held) CHECK(r.result == rl::Result::missing);   // deleted on node 2: absent here
             if (r.result == rl::Result::ok) { CHECK(r.value == "v" + std::to_string(i)); ++present; }
         }
         CHECK(present == s.store(1).records() && present > 0 && present < 90);   // what was taken, and only that

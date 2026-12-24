@@ -51,7 +51,7 @@ All in milliseconds. None may be 0.
 | Setting | Default | What it bounds |
 | --- | --- | --- |
 | `peer_wait` | 800 | How long a hello is waited for, and how long a closing connection may take to send what was queued for it |
-| `startup_wait` | 30000 | How long an Available server that has never had an answer from its peer (its hello accepted, or a refusal) waits before it serves alone. One that has never served and loses its peer before a merge completes waits this long again from the loss, then serves with what it has taken |
+| `startup_wait` | 30000 | How long an Available server that has never had an answer from its peer (its hello accepted, or a refusal) waits before it serves alone. A store that has never served and whose peer is lost, without a refusal, before its merge completes waits this long again from the loss, then serves with what it has taken; a store that already serves does not hold it back |
 | `backoff_min` | 200 | The first wait before a new connection attempt |
 | `backoff_max` | 5000 | The longest wait between attempts |
 | `send_interval` | 100 | The longest a write or a touch waits before it goes to the peer |
@@ -190,6 +190,11 @@ A store is in one of four states:
 | Serving | The store answers reads, writes and touches. |
 | Frozen | Strict setting only: the peer was lost without a goodbye. Reads, writes and touches answer `unavailable` until the link returns and the copies are merged. |
 
+A refusal is an answer, so it never lets a store serve alone. That includes `pin`: any process at the
+peer's address that presents a certificate other than the enrolled one keeps an Available store that has
+never served Joining, with reason `pin`, until a hello from the real peer is accepted. If the peer cannot
+come back, the operator's `serve_alone` is the way out.
+
 Why a store is in its state:
 
 | Cause | Meaning |
@@ -201,7 +206,7 @@ Why a store is in its state:
 | `deletion_file` | Failed: the deletion file cannot be read, a kept entry cannot be put back, the directory does not allow files, or a write to the file could not be undone |
 | `merged` | Serving: a merge with a serving peer finished |
 | `both_joining` | Serving: a merge finished with a peer that was joining too |
-| `alone` | Serving without a peer: the server is its own only member, or it had no answer from its peer within `startup_wait` (Available), counted again from the loss of a peer whose merge had begun |
+| `alone` | Serving without a peer: the server is its own only member, or it had no answer from its peer within `startup_wait` (Available), counted again, for a store that never served, from a plain loss of the peer during its merge |
 | `by_operator` | Serving: the operator told the server to serve alone |
 | `peer_lost` | Frozen: the peer was lost without a goodbye (Strict) |
 | `relinked` | Joining: the link to the peer was accepted again, and a merge decides how the store rejoins |
