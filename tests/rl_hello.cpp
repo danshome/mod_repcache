@@ -49,6 +49,12 @@ Sim::Seen last_of(const Sim& sim, unsigned node, Event event) {
     return found;
 }
 
+// The cause of the node's latest store refusal, or none when it saw none.
+Cause last_store_refusal(const Sim& sim, unsigned node) {
+    const Sim::Seen found = last_of(sim, node, Event::store_refused);
+    return found.event == Event::store_refused ? found.cause : Cause::none;
+}
+
 std::string xchunk_for_store(uint16_t store) {
     rl::Msg m;
     m.type = rl::Type::xchunk;
@@ -187,7 +193,7 @@ SimOptions long_name(uint64_t room) {
     o.stores = {plain(std::string(64, 'n'))};
     o.stores[0].config.max_context = 1;
     o.stores[0].config.max_key = 1;
-    o.stores[0].config.classes[0].max_value = 1;
+    o.stores[0].config.max_value = 1;
     o.stores[0].link_allowance = 4 * (65536 + 64) + 69632 + room;
     return o;
 }
@@ -196,8 +202,8 @@ SimOptions long_name(uint64_t room) {
 void change_field(rs::Config& c, int field) {
     switch (field) {
         case 0: c.binding += "x"; break;
-        case 1: c.classes[0].max_value += 1; break;
-        case 2: c.contexts.emplace_back("special", 0u); break;
+        case 1: c.budget += 1; break;
+        case 2: c.max_value += 1; break;
         case 3: c.max_key += 1; break;
         case 4: c.tombstone_seconds += 1; break;
         case 5: c.max_lifetime += 1; break;
@@ -217,7 +223,7 @@ Cause refusal_for_changed_field(int field) {
 }
 
 Cause expected_cause(int field) {
-    const Cause causes[7] = {Cause::shape_binding,   Cause::shape_classes,  Cause::shape_contexts,
+    const Cause causes[7] = {Cause::shape_binding,   Cause::shape_budget,   Cause::shape_value,
                              Cause::shape_limits,    Cause::shape_retention, Cause::shape_lifetime,
                              Cause::shape_tolerance};
     return causes[field];
@@ -813,9 +819,9 @@ void link_memory() {
 void store_refusals() {
     {   // a store-level mismatch refuses that store only, and both sides name the field
         SimOptions o; o.stores = {plain("s"), plain("t")};
-        Sim s(1, o); s.edit(2, [](rl::NodeSpec& n) { n.stores[1].config.classes[0].bytes += 1; });
+        Sim s(1, o); s.edit(2, [](rl::NodeSpec& n) { n.stores[1].config.budget += 1; });
         s.start(1); s.start(2); s.run(2000);
-        CHECK(s.engine(1).reason(1) == Cause::shape_classes && s.engine(2).reason(1) == Cause::shape_classes);
+        CHECK(s.engine(1).reason(1) == Cause::shape_budget && s.engine(2).reason(1) == Cause::shape_budget);
         CHECK(s.engine(1).reason(0) == Cause::quorum && s.count(1, Event::link_refused) == 0);
         CHECK(s.count(1, Event::store_refused, 1) == 1 && s.count(2, Event::store_refused, 1) == 1);
         CHECK(s.count(1, Event::store_refused, 0) == 0 && s.linked(1, 2) && s.settle());
@@ -826,6 +832,12 @@ void store_refusals() {
         CHECK(a.engine(1).reason(0) == Cause::quorum && a.engine(2).reason(0) == Cause::quorum && a.linked(1, 2));
         a.kill(2);                                                         // a store refusal lasts as long as its link
         CHECK(a.engine(1).reason(1) == Cause::start);
+    }
+    {   // a different budget or value limit refuses that store only
+        Sim s(1, {}); s.edit(2, [](rl::NodeSpec& n) { n.stores[0].config.budget = 131072; }); s.start(1); s.start(2); s.run(2000);
+        CHECK(last_store_refusal(s, 1) == Cause::shape_budget && s.state(1) == State::joining);
+        Sim t(1, {}); t.edit(2, [](rl::NodeSpec& n) { n.stores[0].config.max_value = 1024; }); t.start(1); t.start(2); t.run(2000);
+        CHECK(last_store_refusal(t, 1) == Cause::shape_value);
     }
     {   // stores are matched by name, whatever their order
         SimOptions o; o.stores = {plain("s"), plain("t"), plain("u")};
@@ -918,7 +930,7 @@ void configuration() {
     {   // what a store may use for its links, and the frame limit they share
         SimOptions o; o.stores = {plain("s"), plain("t")};
         Sim s(1, o);
-        s.edit(1, [](rl::NodeSpec& n) { n.stores[1].config.classes.push_back(rs::ClassConfig{"big", uint64_t{64} << 20, 200000}); });
+        s.edit(1, [](rl::NodeSpec& n) { n.stores[1].config.budget = uint64_t{65} << 20; n.stores[1].config.max_value = 200000; });
         s.start(1);
         const uint64_t limit = 65 + 255 + 1024 + 200000 + 64, fixed = 4 * limit + 69632;
         CHECK(s.engine(1).frame_limit() == limit);
@@ -945,10 +957,6 @@ void configuration() {
             const auto a = rl::shape_of(base), b = rl::shape_of(changed);
             for (int word = 0; word < 7; ++word) CHECK((a[word] != b[word]) == (word == field));
         }
-        rs::Config one = base, two = base;          // the order the context rules were written in does not matter
-        one.contexts = {{"a", 0u}, {"b", 0u}};
-        two.contexts = {{"b", 0u}, {"a", 0u}};
-        CHECK(rl::shape_of(one) == rl::shape_of(two) && rl::shape_of(one)[2] != rl::shape_of(base)[2]);
         rs::Config grace = base; grace.sweep_grace += 1;
         CHECK(rl::shape_of(grace)[4] != rl::shape_of(base)[4]);
         const auto differ_in = [](const rs::Config& one, const rs::Config& other, int only) {
@@ -959,17 +967,6 @@ void configuration() {
         };
         rs::Config longer = base; longer.max_context += 1;                  // the other limit of the two
         CHECK(differ_in(base, longer, 3));
-        rs::Config pair = base;                     // the same classes and rules, with other contexts sent elsewhere
-        pair.classes.push_back(rs::ClassConfig{"second", uint64_t{1} << 20, 4096});
-        pair.contexts = {{"special", 0u}};
-        rs::Config rest = pair; rest.default_class = 1;
-        CHECK(differ_in(pair, rest, 2));
-        rs::Config moved = pair; moved.contexts[0].second = 1;              // or one named context
-        CHECK(differ_in(pair, moved, 2) && rl::shape_of(moved)[2] != rl::shape_of(rest)[2]);
-        rs::Config split = base, joined = base;     // a name cannot run into the one after it
-        split.classes = {rs::ClassConfig{"ab", 1, 1}, rs::ClassConfig{"c", 1, 1}};
-        joined.classes = {rs::ClassConfig{"a", 1, 1}, rs::ClassConfig{"bc", 1, 1}};
-        CHECK(rl::shape_of(split)[1] != rl::shape_of(joined)[1]);
     }
     {   // a read is answered only by a store that is Serving
         rs::Config config = plain("s").config;

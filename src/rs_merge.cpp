@@ -21,13 +21,8 @@ namespace rs {
 Status Store::merge(const Item& item, int64_t now) { return merge_held(item, now, 0); }
 
 Status Store::commit(const Item& item, Hold& hold, int64_t now) {
-    uint64_t held = 0;
-    if (hold.cls == class_of(item.context)) {
-        held = hold.bytes;
-        hold.bytes = 0;
-    } else {
-        release(hold);  // not this item's class: nothing the merge could draw on
-    }
+    const uint64_t held = hold.bytes;
+    hold.bytes = 0;
     return merge_held(item, now, held);
 }
 
@@ -36,12 +31,11 @@ Status Store::merge_held(const Item& item, int64_t now, uint64_t held) {
     // The kinds that are kept until a time of their own, and counted together.
     const bool tombstone = item.kind == Item::tombstone || item.kind == Item::context_tombstone ||
                            item.kind == Item::husk;
-    const unsigned cls = class_of(item.context);
-    Hold unused{cls, held};
+    Hold unused{held};
     if (status == Status::ok && !(tombstone && item.keep_until <= now)) {  // passed: no effect at all
         Stripe& s = stripe_of(item.context);
         std::unique_lock lock(s.mutex);
-        ClassCounters& u = usage_[cls];
+        Counters& u = usage_;
         Ledger ledger(u);  // committed before the lock is released
         // The held bytes become the ledger's reservation: the merge draws on
         // them first, and the ledger gives back what is left over.

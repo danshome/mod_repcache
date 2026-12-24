@@ -24,14 +24,14 @@ namespace rl {
 // goes back and is what every timer is measured on.
 struct Now { uint64_t wall_ms = 0, mono_ms = 0; };
 enum class State : uint8_t { failed = 0, joining = 1, serving = 2, frozen = 3 };
-enum class Result : uint8_t { ok, missing, exists, conflict, no_room, too_large, invalid, corrupt, unavailable };
+enum class Result : uint8_t { ok, missing, exists, conflict, no_room, too_large, invalid, unavailable };
 enum class Cause : uint8_t {
     none, start, config, link_allowance, merged, quorum, alone, by_operator, peer_lost, no_majority,
     partial_link, relinked, stale_copy, unsynced, leave,                         // state changes
     lost, closed, planned, version, node, members, clock, setting, pin, hello_timeout, peer_wait,
     proposal_timeout, outcome_timeout, exchange_stalled, keepalive, bad_frame, bad_item, corrupt_item,
     resume_failed, rotation_conflict, queue_full,                                // link down or refused
-    absent, shape_binding, shape_classes, shape_contexts, shape_limits, shape_retention,
+    absent, shape_binding, shape_budget, shape_value, shape_limits, shape_retention,
     shape_lifetime, shape_tolerance };                                           // store refused on a link
 enum class Event : uint8_t {
     link_up, link_down, link_refused, store_refused, exchange_begin, exchange_end, exchange_failed,
@@ -43,8 +43,8 @@ struct Timing {
              touch_batch = 250, keepalive = 5000, refresh = 86400000, refresh_stagger = 60000,
              resume_wait = 3000, exchange_stall = 10000, busy_retry = 20, sweep = 1000;
 };
-// link_allowance is what the store may use for its links, beside its class
-// budgets; 0 takes the larger of 1 MiB and an eighth of the class budgets.
+// link_allowance is what the store may use for its links, beside its budget;
+// 0 takes the larger of 1 MiB and an eighth of the budget.
 struct StoreSpec { std::string name; rs::Config config; uint64_t link_allowance = 0; };
 struct NodeSpec {
     uint16_t node = 0;
@@ -187,9 +187,8 @@ Read read_gated(State, const rs::Store*, std::string_view context, std::string_v
 // more than backoff_max. `random` picks the point in that range.
 uint32_t backoff_ms(unsigned attempt, const Timing&, uint64_t random);
 // Seven words that two nodes compare to see whether they describe a store the
-// same way. In order they cover: the binding; the classes (name, bytes and
-// max_value of each); the context rules, in order of name, and the default
-// class; max_context and max_key; tombstone_seconds and sweep_grace;
+// same way. In order they cover: the binding; the budget; max_value;
+// max_context and max_key; tombstone_seconds and sweep_grace;
 // max_lifetime; clock_tolerance.
 std::array<uint64_t, 7> shape_of(const rs::Config&);
 

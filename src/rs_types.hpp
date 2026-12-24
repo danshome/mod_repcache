@@ -2,8 +2,6 @@
 #pragma once
 #include <cstdint>
 #include <string>
-#include <utility>
-#include <vector>
 
 namespace rs {
 
@@ -40,22 +38,14 @@ struct Item {
     int64_t keep_until = 0;           // tombstones and husk only
 };
 
-// A budget class: a byte budget and the largest value a record may hold.
-struct ClassConfig {
-    std::string name;
-    uint64_t bytes;
-    uint32_t max_value;
-};
-
 struct Config {
-    std::string binding;                                     // 1..255 bytes
-    std::vector<ClassConfig> classes;                        // at least one
-    std::vector<std::pair<std::string, unsigned>> contexts;  // exact context name -> class index
-    unsigned default_class = 0;                              // every other context
+    std::string binding;                 // 1..255 bytes
+    uint64_t budget = 0;                 // bytes, > 0: what everything the store holds may be charged
+    uint32_t max_value = 0;              // bytes, > 0: the largest value a record may hold
     uint32_t max_context = 255, max_key = 1024;
-    int64_t tombstone_seconds = 0;                           // required, >= 2
-    int64_t clock_tolerance = 5;                             // whole seconds, >= 0
-    uint32_t max_lifetime = 86400;                           // seconds, > 0: how far ahead an expiry may lie
+    int64_t tombstone_seconds = 0;       // required, >= 2
+    int64_t clock_tolerance = 5;         // whole seconds, >= 0
+    uint32_t max_lifetime = 86400;       // seconds, > 0: how far ahead an expiry may lie
     // Seconds a record stays held after it expired before sweep removes it.
     // Must be below half of tombstone_seconds.
     uint32_t sweep_grace = 60;
@@ -68,6 +58,10 @@ struct Op {
     std::string context, key, value;
     int64_t expires = 0;
     int32_t expected_version = 0;  // update only; 0 means unconditional
+    // Update only, and at most one of them. keep_value: value is empty and
+    // the record keeps its value and its version. keep_expiry: expires is 0
+    // and the record keeps its effective expiry.
+    bool keep_value = false, keep_expiry = false;
     Stamp stamp;
 };
 

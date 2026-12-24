@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Many threads over one store: no read or export ever shows a value under a
-// context or key other than its own, and the class accounting stays exact.
+// context or key other than its own, and the budget accounting stays exact.
 // Some threads apply operations to contexts of their own, others merge items
 // into those same contexts, one sweeps and one exports.
 #include <array>
@@ -8,7 +8,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -45,14 +44,12 @@ bool starts_with(const std::string& value, const std::string& prefix) {
     return value.compare(0, prefix.size(), prefix) == 0;
 }
 
-// Every fourth context of each worker is in the small class, so both classes
-// are written from every thread and both run out of room.
+// One budget that every thread writes to and that runs out of room.
 rs::Config config() {
     rs::Config c;
     c.binding = "b1";
-    c.classes = {{"large", 256 * 1024, 256}, {"small", 48 * 1024, 256}};
-    for (unsigned w = 0; w < workers; ++w)
-        for (unsigned i = 0; i < contexts_per_worker; i += 4) c.contexts.emplace_back(context_name(w, i), 1);
+    c.budget = 128 * 1024;
+    c.max_value = 256;
     c.tombstone_seconds = 2;
     c.sweep_grace = 0;  // the only grace so short a retention allows
     return c;
@@ -169,16 +166,13 @@ uint64_t deliver(rs::Store& store, unsigned merger, const std::atomic<int64_t>& 
     return taken;
 }
 
-// What the classes must be charged for the items held: see Store. Returns how
+// What the budget must be charged for the items held: see Store. Returns how
 // many husks were among them.
-uint64_t check_accounting(const rs::Store& store, const rs::Config& c) {
-    std::map<std::string, unsigned> class_of(c.contexts.begin(), c.contexts.end());
-    std::vector<rs::ClassUsage> expected(c.classes.size());
+uint64_t check_accounting(const rs::Store& store) {
+    rs::Usage u;
     std::set<std::string> with_records, touched;
     uint64_t husks = 0;
     store.for_each_item([&](const rs::Item& i) {
-        const auto named = class_of.find(i.context);
-        rs::ClassUsage& u = expected[named == class_of.end() ? c.default_class : named->second];
         if (i.kind == rs::Item::record) {
             u.used += rs::record_cost(i.context.size(), i.key.size(), i.value.size());
             ++u.records;
@@ -194,18 +188,13 @@ uint64_t check_accounting(const rs::Store& store, const rs::Config& c) {
             touched.insert(i.context);
         }
     });
-    for (const std::string& context : touched) {
-        if (with_records.count(context) != 0) continue;
-        const auto named = class_of.find(context);
-        expected[named == class_of.end() ? c.default_class : named->second].used += rs::touch_cost(context.size());
-    }
-    for (unsigned i = 0; i < expected.size(); ++i) {
-        const rs::ClassUsage u = store.usage(i);
-        CHECK(u.used <= u.limit);
-        CHECK(u.used == expected[i].used);
-        CHECK(u.records == expected[i].records);
-        CHECK(u.tombstones == expected[i].tombstones);
-    }
+    for (const std::string& context : touched)
+        if (with_records.count(context) == 0) u.used += rs::touch_cost(context.size());
+    const rs::Usage held = store.usage();
+    CHECK(held.used <= held.limit);
+    CHECK(held.used == u.used);
+    CHECK(held.records == u.records);
+    CHECK(held.tombstones == u.tombstones);
     return husks;
 }
 
@@ -243,10 +232,8 @@ int main() {
                 if (i.value.size() > prefix.size() && i.value[prefix.size()] == 'm')
                     merged_seen.fetch_add(1, std::memory_order_relaxed);
             });
-            for (unsigned i = 0; i < c.classes.size(); ++i) {
-                const rs::ClassUsage u = store.usage(i);
-                CHECK(u.used <= u.limit);
-            }
+            const rs::Usage u = store.usage();
+            CHECK(u.used <= u.limit);
         }
     });
 
@@ -264,15 +251,15 @@ int main() {
     for (std::thread& t : threads) t.join();
 
     CHECK(store.corrupt_count() == 0);
-    check_accounting(store, c);
+    check_accounting(store);
     // Records expired and left husks while the threads ran. The workers delete
     // their contexts so often that few husks are left at the end, so the
     // records still held are now swept past the last expiry any of them can
     // have: each leaves its husk, and the accounting is exact with them.
     CHECK(husks_seen.load() > 0);
     store.sweep(clock.load() + 3);
-    const uint64_t husks_held = check_accounting(store, c);
-    CHECK(husks_held > 0 && store.usage(0).records + store.usage(1).records == 0);
+    const uint64_t husks_held = check_accounting(store);
+    CHECK(husks_held > 0 && store.usage().records == 0);
     // The prefix rule was put to the test on both paths.
     CHECK(values_read.load() > 0);
     CHECK(records_seen.load() > 0);
@@ -283,7 +270,7 @@ int main() {
     std::printf("values_read=%llu records_seen=%llu refused=%llu\n",
                 static_cast<unsigned long long>(values_read.load()),
                 static_cast<unsigned long long>(records_seen.load()),
-                static_cast<unsigned long long>(store.usage(0).refused + store.usage(1).refused));
+                static_cast<unsigned long long>(store.usage().refused));
     std::printf("merged=%llu merged_seen=%llu merge_refused=%llu\n",
                 static_cast<unsigned long long>(merged.load()),
                 static_cast<unsigned long long>(merged_seen.load()),

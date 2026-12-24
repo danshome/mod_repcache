@@ -14,10 +14,18 @@ constexpr auto R = rs::Op::remove;
 rs::Config cfg() {
     rs::Config c;
     c.binding = "b1";
-    c.classes = {{"a", 4096, 1024}, {"b", 600, 64}};
-    c.contexts = {{"B", 1}};
+    c.budget = 4096;
+    c.max_value = 1024;
     c.tombstone_seconds = 100;
     c.sweep_grace = 0;
+    return c;
+}
+
+// A budget a few records fill.
+rs::Config small() {
+    rs::Config c = cfg();
+    c.budget = 600;
+    c.max_value = 64;
     return c;
 }
 
@@ -33,6 +41,11 @@ rs::Op op(rs::Op::Kind kind, std::string ctx, std::string key, std::string value
     return o;
 }
 
+// Merges every item of one store into another, as a peer would be given them.
+void for_each_into(const rs::Store& from, rs::Store& to) {
+    from.for_each_item([&to](const rs::Item& item) { CHECK(to.merge(item, 0) == rs::Status::ok); });
+}
+
 void validation() {
     CHECK(rs::Store::validate(cfg()) == rs::Status::ok);
     auto bad = cfg();
@@ -44,22 +57,10 @@ void validation() {
     bad = cfg();
     bad.binding = std::string(255, 'x');
     CHECK(rs::Store::validate(bad) == rs::Status::ok);
-    bad = cfg();
-    bad.classes.clear();
-    bad.contexts.clear();
-    CHECK(rs::Store::validate(bad) == rs::Status::invalid);
-    bad = cfg();
-    bad.classes[1].bytes = 0;
-    CHECK(rs::Store::validate(bad) == rs::Status::invalid);
-    bad = cfg();
-    bad.contexts = {{"B", 2}};
-    CHECK(rs::Store::validate(bad) == rs::Status::invalid);
-    bad = cfg();
-    bad.contexts = {{"B", 1}, {"B", 0}};
-    CHECK(rs::Store::validate(bad) == rs::Status::invalid);
-    bad = cfg();
-    bad.default_class = 2;
-    CHECK(rs::Store::validate(bad) == rs::Status::invalid);
+    {   // a budget or a value limit of 0 is refused
+        rs::Config c = cfg(); c.budget = 0; CHECK(rs::Store::validate(c) == rs::Status::invalid);
+        c = cfg(); c.max_value = 0; CHECK(rs::Store::validate(c) == rs::Status::invalid);
+    }
     bad = cfg();
     bad.tombstone_seconds = 0;
     CHECK(rs::Store::validate(bad) == rs::Status::invalid);
@@ -120,7 +121,7 @@ void validation() {
     bad.max_key = 65536;
     CHECK(rs::Store::validate(bad) == rs::Status::invalid);
     bad = cfg();
-    bad.classes[0].max_value = UINT32_MAX;
+    bad.max_value = UINT32_MAX;
     CHECK(rs::Store::validate(bad) == rs::Status::invalid);
 }
 
@@ -148,7 +149,7 @@ void basics() {
     CHECK(s.apply(op(R, "s1", "k", "", 0, 6), 10) == rs::Status::ok);
     CHECK(s.read("s1", "k", 10).status == rs::Status::missing);
     // Only the reserve stays charged, as the tombstone.
-    CHECK(s.usage(0).used == rs::tombstone_overhead + 3 && s.usage(0).records == 0);
+    CHECK(s.usage().used == rs::tombstone_overhead + 3 && s.usage().records == 0);
     CHECK(s.apply(op(R, "s1", "k", "", 0, 7), 10) == rs::Status::missing);
     CHECK(s.corrupt_count() == 0);
 }
@@ -179,38 +180,111 @@ void exact_bytes() {
     CHECK(s.read("ab", "c", 10).value == "1" && s.read("a", "bc", 10).value == "2");
 }
 
-void classes() {
-    rs::Store s(cfg());
+void budget() {
+    {   // one budget: writes fill it and are then refused, nothing is evicted
+        rs::Config c = cfg(); c.budget = 4096; c.max_value = 100;
+        rs::Store s(c); int ok = 0;
+        for (int i = 0; i < 200; ++i) if (s.apply(op(C, "c", "k" + std::to_string(i), std::string(100, 'v'), 500, 1 + i), 10) == rs::Status::ok) ++ok;
+        CHECK(ok > 0 && ok < 200 && s.usage().used <= s.usage().limit && s.usage().limit == 4096 && s.usage().refused == uint64_t(200 - ok));
+        CHECK(s.apply(op(C, "c", "big", std::string(101, 'v'), 500, 300), 10) == rs::Status::too_large);
+        for (int i = 0; i < ok; ++i) CHECK(s.read("c", "k" + std::to_string(i), 10).status == rs::Status::ok);
+    }
+    rs::Store s(small());
     CHECK(s.apply(op(C, "B", "k", std::string(65, 'v'), 500, 8), 10) == rs::Status::too_large);
-    CHECK(s.usage(1).refused == 0);  // too_large is not no_room
+    CHECK(s.usage().refused == 0);  // too_large is not no_room
     int made = 0;
     while (s.apply(op(C, "B", "k" + std::to_string(made), std::string(64, 'v'), 500, 9 + made), 10) ==
            rs::Status::ok)
         ++made;
-    CHECK(made >= 1 && s.usage(1).used <= 600 && s.usage(1).refused == 1);
-    CHECK(s.usage(1).records == static_cast<uint64_t>(made));
-    CHECK(s.usage(1).limit == 600);
+    CHECK(made >= 1 && s.usage().used <= 600 && s.usage().refused == 1);
+    CHECK(s.usage().records == static_cast<uint64_t>(made));
+    CHECK(s.usage().limit == 600);
     CHECK(s.read("B", "k0", 10).status == rs::Status::ok);  // the first one is still there
-    CHECK(s.apply(op(C, "s3", "k", "x", 500, 900), 10) == rs::Status::ok);  // class 0 unaffected
-    CHECK(s.usage(0).records == 1 && s.usage(0).used == rs::record_cost(2, 1, 1));
-    CHECK(s.check(op(C, "s1", "k", "x", 500, 901), 10) == rs::Status::ok);
-    CHECK(s.check(op(C, "s3", "k", "x", 500, 901), 10) == rs::Status::exists);  // check agrees with apply
+    // Every context draws on the same budget.
+    CHECK(s.apply(op(C, "s3", "k", "x", 500, 900), 10) == rs::Status::no_room);
+    CHECK(s.check(op(C, "B", "k0", "x", 500, 901), 10) == rs::Status::exists);  // check agrees with apply
     CHECK(s.check(op(C, "B", "zz", "x", 500, 901), 10) == rs::Status::no_room);
-    CHECK(s.usage(1).refused == 1);  // check changes nothing, refusals included
+    CHECK(s.usage().refused == 2);  // check changes nothing, refusals included
     CHECK(s.read("s1", "k", 10).status == rs::Status::missing);
     CHECK(s.apply(op(C, "s4", "k", "x", 10, 902), 10) == rs::Status::ok);  // already expired
     CHECK(s.read("s4", "k", 9).status == rs::Status::missing);
-    CHECK(s.usage(0).records == 1);
-    // Removing frees the budget.
+    CHECK(s.usage().records == static_cast<uint64_t>(made));
+    // Removing frees the budget, for any context.
     CHECK(s.apply(op(R, "B", "k0", "", 0, 950), 10) == rs::Status::ok);
-    CHECK(s.apply(op(C, "B", "kz", std::string(64, 'v'), 500, 951), 10) == rs::Status::ok);
+    CHECK(s.apply(op(C, "s3", "k", "x", 500, 951), 10) == rs::Status::ok);
+}
+
+// Update without a value, or without an expiry, as the reference back-end has it.
+void keep_value_or_expiry() {
+    {   // update without a value keeps value and version; without an expiry keeps the expiry; both win the merge
+        rs::Store a(cfg()), b(cfg()), c(cfg());
+        CHECK(a.apply(op(C, "c", "k", "v", 600, 1000), 0) == rs::Status::ok);
+        rs::Op o = op(U, "c", "k", "", 900, 2000); o.keep_value = true;
+        CHECK(a.apply(o, 0) == rs::Status::ok && a.read("c", "k", 0).value == "v" && a.read("c", "k", 0).version == 1 && a.read("c", "k", 0).expires == 900);
+        for_each_into(a, c); CHECK(c.read("c", "k", 0).value == "v" && c.read("c", "k", 0).version == 1 && c.read("c", "k", 0).expires == 900);
+        rs::Op o2 = op(U, "c", "k", "w", 0, 3000); o2.keep_expiry = true;
+        CHECK(a.apply(o2, 0) == rs::Status::ok && a.read("c", "k", 0).value == "w" && a.read("c", "k", 0).expires == 900);
+        for_each_into(a, b); CHECK(b.read("c", "k", 0).value == "w" && b.read("c", "k", 0).expires == 900);
+        for_each_into(a, c); CHECK(c.read("c", "k", 0).value == "w" && c.read("c", "k", 0).version == 2);
+        rs::Op both = op(U, "c", "k", "", 0, 4000); both.keep_value = both.keep_expiry = true; CHECK(a.check(both, 0) == rs::Status::invalid);
+    }
+    {   // what each may be set with
+        rs::Store s(cfg());
+        CHECK(s.apply(op(C, "c", "k", "v", 600, 1000), 0) == rs::Status::ok);
+        rs::Op o = op(U, "c", "k", "x", 900, 2000); o.keep_value = true;
+        CHECK(s.check(o, 0) == rs::Status::invalid);  // a value with keep_value
+        o = op(U, "c", "k", "x", 900, 2000); o.keep_expiry = true;
+        CHECK(s.check(o, 0) == rs::Status::invalid);  // an expiry with keep_expiry
+        o = op(C, "c", "n", "", 900, 2000); o.keep_value = true;
+        CHECK(s.check(o, 0) == rs::Status::invalid);  // update only
+        o = op(R, "c", "k", "", 0, 2000); o.keep_expiry = true;
+        CHECK(s.check(o, 0) == rs::Status::invalid);
+        o = op(U, "c", "k", "", 900, 2000); o.keep_value = true; o.expected_version = 2;
+        CHECK(s.apply(o, 0) == rs::Status::conflict);  // the version check as before
+        o.expected_version = 1;
+        CHECK(s.apply(o, 0) == rs::Status::ok && s.read("c", "k", 0).version == 1);
+        o = op(U, "c", "nope", "", 900, 2100); o.keep_value = true;
+        CHECK(s.apply(o, 0) == rs::Status::missing);
+    }
+    {   // prepared without a value, the item is accepted where the record it follows is held
+        rs::Store a(cfg()), b(cfg());
+        for (rs::Store* s : {&a, &b}) CHECK(s->apply(op(C, "c", "k", "v", 600, 1000), 0) == rs::Status::ok);
+        rs::Op o = op(U, "c", "k", "", 900, 2000); o.keep_value = true;
+        rs::Prepared p = a.prepare(o, 0);
+        CHECK(p.status == rs::Status::ok && p.items.size() == 1 && p.version == 1);
+        CHECK(p.items[0].value == "v" && p.items[0].version == 1 && p.items[0].expires == 900);
+        rs::Hold h;
+        CHECK(b.accept(U, p.items[0], 0, h) == rs::Status::ok && b.commit(p.items[0], h, 0) == rs::Status::ok);
+        CHECK(a.commit(p.items[0], p.hold, 0) == rs::Status::ok);
+        for (rs::Store* s : {&a, &b})
+            CHECK(s->read("c", "k", 0).value == "v" && s->read("c", "k", 0).version == 1 && s->read("c", "k", 0).expires == 900);
+        CHECK(b.accept(U, p.items[0], 0, h) == rs::Status::conflict);  // the record held is no longer before it
+    }
+    {   // keep_expiry keeps the effective expiry, which a touch may have set
+        rs::Store s(cfg());
+        CHECK(s.apply(op(C, "c", "k", "v", 600, 1000), 0) == rs::Status::ok);
+        CHECK(s.apply(op(rs::Op::touch, "c", "", "", 700, 2000), 0) == rs::Status::ok);
+        rs::Op o = op(U, "c", "k", "w", 0, 3000); o.keep_expiry = true;
+        CHECK(s.apply(o, 0) == rs::Status::ok && s.read("c", "k", 0).expires == 700 && s.read("c", "k", 0).version == 2);
+    }
+}
+
+void past_expiry() {
+    {   // an expiry already past: a create is ok and stores nothing
+        rs::Store s(cfg()); CHECK(s.apply(op(C, "c", "k", "v", -1, 1), 0) == rs::Status::ok && s.read("c", "k", 0).status == rs::Status::missing);
+    }
+    {   // and an update to one leaves a record that reads missing
+        rs::Store s(cfg());
+        CHECK(s.apply(op(C, "c", "k", "v", 600, 1), 0) == rs::Status::ok);
+        CHECK(s.apply(op(U, "c", "k", "w", 0, 2), 0) == rs::Status::ok && s.read("c", "k", 0).status == rs::Status::missing);
+    }
 }
 
 void cost_and_updates() {
     CHECK(rs::record_cost(2, 3, 5) == 128 + 2 + 3 + 5 + 64 + 2 + 3);
-    rs::Store s(cfg());
+    rs::Store s(small());
     CHECK(s.apply(op(C, "B", "k", "small", 500, 1), 10) == rs::Status::ok);
-    const auto before = s.usage(1).used;
+    const auto before = s.usage().used;
     CHECK(before == rs::record_cost(1, 1, 5));
     // A larger value that does not fit leaves the record unchanged.
     auto big = op(U, "B", "k", std::string(64, 'x'), 500, 2);
@@ -218,7 +292,7 @@ void cost_and_updates() {
     CHECK(s.apply(op(C, "B", "k3", std::string(64, 'y'), 500, 4), 10) == rs::Status::no_room);
     CHECK(s.check(big, 10) == rs::Status::ok);  // 59 more bytes still fit
     CHECK(s.apply(op(C, "B", "k4", std::string(20, 'y'), 500, 5), 10) == rs::Status::no_room);
-    const auto refused = s.usage(1).refused;
+    const auto refused = s.usage().refused;
     CHECK(refused == 2);
     big.value = std::string(65, 'x');
     CHECK(s.apply(big, 10) == rs::Status::too_large);
@@ -226,17 +300,17 @@ void cost_and_updates() {
     // Shrinking always fits and releases bytes.
     auto shrink = op(U, "B", "k2", "s", 500, 7);
     CHECK(s.apply(shrink, 10) == rs::Status::ok);
-    CHECK(s.usage(1).used == before + rs::record_cost(1, 2, 1));
-    CHECK(s.usage(1).refused == refused);  // too_large and ok results are not refusals
-    // Growing past the class leaves the record unchanged and counts a refusal.
-    rs::Store t(cfg());
+    CHECK(s.usage().used == before + rs::record_cost(1, 2, 1));
+    CHECK(s.usage().refused == refused);  // too_large and ok results are not refusals
+    // Growing past the budget leaves the record unchanged and counts a refusal.
+    rs::Store t(small());
     CHECK(t.apply(op(C, "B", "a", "1", 500, 1), 10) == rs::Status::ok);
     CHECK(t.apply(op(C, "B", "b", "1", 500, 2), 10) == rs::Status::ok);
     CHECK(t.apply(op(C, "B", "c", "1", 500, 3), 10) == rs::Status::ok);  // 3 x 197 = 591 of 600
     CHECK(t.apply(op(C, "B", "d", "1", 500, 3), 10) == rs::Status::no_room);
-    const auto r0 = t.usage(1).refused;
+    const auto r0 = t.usage().refused;
     CHECK(t.apply(op(U, "B", "b", std::string(64, 'x'), 500, 4), 10) == rs::Status::no_room);
-    CHECK(t.usage(1).refused == r0 + 1);
+    CHECK(t.usage().refused == r0 + 1);
     CHECK(t.read("B", "b", 10).value == "1" && t.read("B", "b", 10).version == 1);
     // An update that does not change the value size always fits.
     CHECK(t.apply(op(U, "B", "b", "2", 500, 5), 10) == rs::Status::ok);
@@ -247,13 +321,13 @@ void expiry() {
     CHECK(s.apply(op(C, "e", "k", "old", 20, 1), 10) == rs::Status::ok);
     CHECK(s.apply(op(U, "e", "k", "x", 30, 2), 20) == rs::Status::missing);  // expired: not updatable
     // The update left the expired record's husk: its identity without the value.
-    CHECK(s.usage(0).records == 0 && s.usage(0).tombstones == 1);
-    CHECK(s.usage(0).used == rs::tombstone_cost(1, 1));
+    CHECK(s.usage().records == 0 && s.usage().tombstones == 1);
+    CHECK(s.usage().used == rs::tombstone_cost(1, 1));
     CHECK(s.apply(op(C, "e", "k", "new", 90, 3), 20) == rs::Status::ok);     // takes the husk's place
-    CHECK(s.usage(0).tombstones == 0);
+    CHECK(s.usage().tombstones == 0);
     auto r = s.read("e", "k", 21);
     CHECK(r.value == "new" && r.version == 1);
-    CHECK(s.usage(0).records == 1 && s.usage(0).used == rs::record_cost(1, 1, 3));
+    CHECK(s.usage().records == 1 && s.usage().used == rs::record_cost(1, 1, 3));
 }
 
 }  // namespace
@@ -262,7 +336,9 @@ int main() {
     validation();
     basics();
     exact_bytes();
-    classes();
+    budget();
+    keep_value_or_expiry();
+    past_expiry();
     cost_and_updates();
     expiry();
     return 0;

@@ -48,21 +48,29 @@ constexpr auto missing = rs::Status::missing;
 constexpr auto conflict = rs::Status::conflict;
 constexpr auto no_room = rs::Status::no_room;
 
-// A class of 4096 bytes for every context but "B", which has 600.
+// A budget of 4096 bytes.
 rs::Config cfg() {
     rs::Config c;
     c.binding = "b1";
-    c.classes = {{"a", 4096, 1024}, {"b", 600, 64}};
-    c.contexts = {{"B", 1}};
+    c.budget = 4096;
+    c.max_value = 1024;
     c.tombstone_seconds = 100;
     c.sweep_grace = 0;
+    return c;
+}
+
+// A budget of 600 bytes and values up to 64: a few records fill it.
+rs::Config small() {
+    rs::Config c = cfg();
+    c.budget = 600;
+    c.max_value = 64;
     return c;
 }
 
 // The same with room for everything a test writes.
 rs::Config roomy() {
     rs::Config c = cfg();
-    c.classes[0].bytes = 1u << 20;
+    c.budget = 1u << 20;
     return c;
 }
 
@@ -135,13 +143,13 @@ void holds() {
     CHECK(p.status == rs::Status::ok && p.items.size() == 1 && p.version == 1);
     CHECK(p.items[0].kind == rs::Item::record && p.items[0].version == 1 && p.items[0].incarnation == p.items[0].stamp);
     CHECK(a.read("s", "k", 10).status == rs::Status::missing);              // nothing readable before commit
-    CHECK(p.hold.bytes == rs::record_cost(1, 1, 2) && a.usage(0).held == p.hold.bytes);
+    CHECK(p.hold.bytes == rs::record_cost(1, 1, 2) && a.usage().held == p.hold.bytes);
     rs::Hold hb;
-    CHECK(b.accept(rs::Op::create, p.items[0], 10, hb) == rs::Status::ok && b.usage(0).held == hb.bytes);
+    CHECK(b.accept(rs::Op::create, p.items[0], 10, hb) == rs::Status::ok && b.usage().held == hb.bytes);
     CHECK(a.commit(p.items[0], p.hold, 10) == rs::Status::ok && b.commit(p.items[0], hb, 10) == rs::Status::ok);
-    CHECK(a.usage(0).held == 0 && b.usage(0).held == 0);
+    CHECK(a.usage().held == 0 && b.usage().held == 0);
     c.apply(op(C, "s", "k", "v1", 900, 5), 10);
-    CHECK(sorted(a) == sorted(c) && sorted(b) == sorted(c) && a.usage(0).used == c.usage(0).used);
+    CHECK(sorted(a) == sorted(c) && sorted(b) == sorted(c) && a.usage().used == c.usage().used);
     // update, remove and remove_context give what apply gives
     auto u = a.prepare(op(U, "s", "k", "v2", 800, 7), 10);
     CHECK(u.status == rs::Status::ok && u.version == 2 && u.items[0].incarnation == p.items[0].incarnation);
@@ -149,7 +157,7 @@ void holds() {
     rs::Item wrong = u.items[0]; wrong.version = 5; rs::Hold hw;
     CHECK(b.accept(rs::Op::update, wrong, 10, hw) == rs::Status::conflict && hw.bytes == 0);
     a.release(u.hold); b.release(hu);
-    CHECK(a.read("s", "k", 10).value == "v1" && a.usage(0).used == c.usage(0).used);   // an abort leaves no trace
+    CHECK(a.read("s", "k", 10).value == "v1" && a.usage().used == c.usage().used);   // an abort leaves no trace
     // a touch on the peer newer than the proposal does not refuse it
     b.apply(op(T, "s", "", "", 700, 50), 10);
     auto n = a.prepare(op(C, "s", "k2", "x", 900, 20), 10); rs::Hold hn;
@@ -159,8 +167,8 @@ void holds() {
     rs::Hold h;
     CHECK(b.accept(rs::Op::create, p.items[0], 10, h) == rs::Status::exists);
     CHECK(a.prepare(op(D, "s", "nokey", "", 0, 30), 10).status == rs::Status::missing);
-    // a hold keeps other writers out of the bytes, and a delete in a full class still fits
-    rs::Store f(cfg()); int made = 0;
+    // a hold keeps other writers out of the bytes, and a delete in a full budget still fits
+    rs::Store f(small()); int made = 0;
     while (f.apply(op(C, "B", "k" + std::to_string(made), std::string(64, 'v'), 500, 100 + made), 10) == rs::Status::ok) ++made;
     auto d = f.prepare(op(D, "B", "k0", "", 0, 900), 10);
     CHECK(d.status == rs::Status::ok && d.hold.bytes == 0 && f.commit(d.items[0], d.hold, 10) == rs::Status::ok);
@@ -169,8 +177,8 @@ void holds() {
     CHECK(f.apply(op(C, "B", "other", std::string(64, 'v'), 500, 902), 10) == rs::Status::no_room);   // the hold has the bytes
     f.release(big.hold);
     CHECK(f.apply(op(C, "B", "other", std::string(64, 'v'), 500, 903), 10) == rs::Status::ok);
-    // a held write commits when the class has no room beyond its hold, on the origin and on a peer
-    rs::Store g(cfg()), g2(cfg()); const std::string last = "k" + std::to_string(made - 1);
+    // a held write commits when the budget has no room beyond its hold, on the origin and on a peer
+    rs::Store g(small()), g2(small()); const std::string last = "k" + std::to_string(made - 1);
     for (int i = 0; i + 1 < made; ++i) for (rs::Store* s : {&g, &g2})
         CHECK(s->apply(op(C, "B", "k" + std::to_string(i), std::string(64, 'v'), 500, 100 + i), 10) == rs::Status::ok);
     auto fin = g.prepare(op(C, "B", last, std::string(64, 'v'), 500, 950), 10); rs::Hold hf;
@@ -179,7 +187,7 @@ void holds() {
     CHECK(g2.accept(rs::Op::create, fin.items[0], 10, hf) == rs::Status::ok);
     CHECK(g.commit(fin.items[0], fin.hold, 10) == rs::Status::ok && g2.commit(fin.items[0], hf, 10) == rs::Status::ok);
     for (rs::Store* s : {&g, &g2})
-        CHECK(s->usage(1).used <= s->usage(1).limit && s->usage(1).held == 0 && s->read("B", last, 10).status == rs::Status::ok);
+        CHECK(s->usage().used <= s->usage().limit && s->usage().held == 0 && s->read("B", last, 10).status == rs::Status::ok);
     // touch: stored or not
     bool stored = true;
     CHECK(a.apply(op(T, "none", "", "", 900, 60), 10, nullptr, &stored) == rs::Status::ok && !stored && !a.touch_of("none"));
@@ -201,28 +209,28 @@ void prepared_items() {
     CHECK(d.items[0].kind == rs::Item::tombstone && d.items[0].keep_until == 955);
     CHECK(a.read("s", "j", 10).status == ok);  // still there until the commit
     CHECK(a.commit(d.items[0], d.hold, 10) == ok && c.apply(op(D, "s", "j", "", 0, 20), 10) == ok);
-    CHECK(sorted(a) == sorted(c) && a.usage(0).used == c.usage(0).used);
+    CHECK(sorted(a) == sorted(c) && a.usage().used == c.usage().used);
     // update: the next version of the same incarnation
     auto u = a.prepare(op(U, "s", "k", "longer value", 800, 21), 10);
     CHECK(u.status == ok && u.items[0].kind == rs::Item::record && u.items[0].version == 2);
-    CHECK(u.hold.bytes == 10 && a.usage(0).held == 10);  // only what the value grows by
+    CHECK(u.hold.bytes == 10 && a.usage().held == 10);  // only what the value grows by
     CHECK(a.commit(u.items[0], u.hold, 10) == ok && c.apply(op(U, "s", "k", "longer value", 800, 21), 10) == ok);
-    CHECK(sorted(a) == sorted(c) && a.usage(0).used == c.usage(0).used && a.usage(0).held == 0);
+    CHECK(sorted(a) == sorted(c) && a.usage().used == c.usage().used && a.usage().held == 0);
     // an update that names the wrong version is refused as apply refuses it
     rs::Op versioned = op(U, "s", "k", "x", 800, 22);
     versioned.expected_version = 1;
-    CHECK(a.prepare(versioned, 10).status == conflict && a.usage(0).held == 0);
+    CHECK(a.prepare(versioned, 10).status == conflict && a.usage().held == 0);
     // remove_context: one context tombstone kept past everything it covers
     auto x = a.prepare(op(X, "s", "", "", 0, 30), 10);
     CHECK(x.status == ok && x.items.size() == 1 && x.items[0].kind == rs::Item::context_tombstone);
     CHECK(x.items[0].keep_until == 955 && x.hold.bytes == 0);  // the tombstone of "j" was kept until then
     CHECK(a.commit(x.items[0], x.hold, 10) == ok && c.apply(op(X, "s", "", "", 0, 30), 10) == ok);
-    CHECK(sorted(a) == sorted(c) && a.usage(0).used == c.usage(0).used);
+    CHECK(sorted(a) == sorted(c) && a.usage().used == c.usage().used);
     // on a context that holds nothing the tombstone is new bytes
     auto e = a.prepare(op(X, "empty", "", "", 0, 31), 10);
     CHECK(e.status == ok && e.hold.bytes == rs::touch_cost(5) && e.items[0].keep_until == 110);
     CHECK(a.commit(e.items[0], e.hold, 10) == ok && c.apply(op(X, "empty", "", "", 0, 31), 10) == ok);
-    CHECK(sorted(a) == sorted(c) && a.usage(0).used == c.usage(0).used && a.usage(0).held == 0);
+    CHECK(sorted(a) == sorted(c) && a.usage().used == c.usage().used && a.usage().held == 0);
     // a create that has already expired stores nothing and holds nothing
     auto gone = a.prepare(op(C, "t", "new", "v", 10, 32), 10);
     CHECK(gone.status == ok && gone.items.empty() && gone.hold.bytes == 0 && gone.version == 0);
@@ -234,7 +242,7 @@ void prepared_items() {
     CHECK(fresh.prepare(op(C, "", "k", "v", 900, 8), 10).status == invalid);
     CHECK(fresh.prepare(op(C, "t", "big", std::string(2000, 'v'), 900, 8), 10).status == rs::Status::too_large);
     CHECK(fresh.prepare(op(C, "t", "k", "v", 900, 8), 10).status == rs::Status::exists);
-    CHECK(fresh.usage(0).held == 0 && fresh.usage(0).used == rs::record_cost(1, 1, 1));
+    CHECK(fresh.usage().held == 0 && fresh.usage().used == rs::record_cost(1, 1, 1));
     // prepare leaves no husk where apply would
     rs::Store h(roomy());
     CHECK(h.apply(op(C, "s", "k", "v", 20, 5), 10) == ok);
@@ -255,14 +263,14 @@ void verdicts() {
     // and it must be an item merge would take: a stamp past the tolerance is not
     rs::Item late = p.items[0];
     late.stamp = late.incarnation = rs::Stamp{16000, 0, 1};
-    CHECK(b.accept(C, late, 10, h) == invalid && b.usage(0).held == 0);
+    CHECK(b.accept(C, late, 10, h) == invalid && b.usage().held == 0);
     late.stamp = late.incarnation = rs::Stamp{15999, 0, 1};
     CHECK(b.accept(C, late, 10, h) == ok && h.bytes == rs::record_cost(1, 1, 1));
     // a hold handed in is given back before the new one is taken
-    CHECK(b.accept(C, late, 10, h) == ok && b.usage(0).held == h.bytes && b.usage(0).used == h.bytes);
+    CHECK(b.accept(C, late, 10, h) == ok && b.usage().held == h.bytes && b.usage().used == h.bytes);
     b.release(h);
     b.release(h);  // nothing left to give back
-    CHECK(b.usage(0).held == 0 && b.usage(0).used == 0 && b.merge_invalid() == 0);
+    CHECK(b.usage().held == 0 && b.usage().used == 0 && b.merge_invalid() == 0);
     a.release(p.hold);
 
     // create against a tombstone, a context tombstone, a husk and an expired record
@@ -277,7 +285,7 @@ void verdicts() {
     };
     CHECK(b.accept(C, create("s", 45, 10), 10, h) == conflict && b.accept(C, create("s", 50, 10), 10, h) == conflict);
     CHECK(b.accept(C, create("x", 45, 10), 10, h) == conflict && b.accept(C, create("x", 50, 10), 10, h) == conflict);
-    CHECK(h.bytes == 0 && b.usage(0).held == 0);
+    CHECK(h.bytes == 0 && b.usage().held == 0);
     CHECK(b.accept(C, create("s", 51, 10), 10, h) == ok && b.commit(create("s", 51, 10), h, 10) == ok);
     CHECK(b.accept(C, create("x", 51, 10), 10, h) == ok && b.commit(create("x", 51, 10), h, 10) == ok);
     CHECK(b.read("s", "k", 10).value == "new" && b.read("x", "k", 10).value == "new");
@@ -332,79 +340,78 @@ void verdicts() {
     // remove_context passes whatever the store holds
     auto all = o.prepare(op(X, "s", "", "", 0, 47), 10);
     CHECK(all.status == ok && none.accept(D, all.items[0], 10, h) == invalid);
-    CHECK(none.accept(X, all.items[0], 10, h) == ok && h.bytes == rs::touch_cost(1) && none.usage(0).held == h.bytes);
-    CHECK(none.commit(all.items[0], h, 10) == ok && none.usage(0).held == 0);
+    CHECK(none.accept(X, all.items[0], 10, h) == ok && h.bytes == rs::touch_cost(1) && none.usage().held == h.bytes);
+    CHECK(none.commit(all.items[0], h, 10) == ok && none.usage().held == 0);
     CHECK(later.accept(X, all.items[0], 10, h) == ok && later.commit(all.items[0], h, 10) == ok);
     CHECK(later.read("s", "k", 10).status == ok);  // a later incarnation is not covered
     CHECK(o.commit(all.items[0], all.hold, 10) == ok && sorted(o) == sorted(none));
 }
 
-// The bytes of a hold when the class is full, and what is counted.
+// The bytes of a hold when the budget is full, and what is counted.
 void room() {
-    rs::Store f(cfg()), origin(cfg());
+    rs::Store f(small()), origin(small());
     for (int i = 0; i < 2; ++i)
         CHECK(f.apply(op(C, "B", "k" + std::to_string(i), std::string(64, 'v'), 500, 100 + i), 10) == ok);
-    const uint64_t used = f.usage(1).used;
+    const uint64_t used = f.usage().used;
     CHECK(f.prepare(op(C, "B", "k2", std::string(64, 'v'), 500, 200), 10).status == no_room);
-    CHECK(f.usage(1).refused == 1 && f.usage(1).held == 0 && f.usage(1).used == used);
+    CHECK(f.usage().refused == 1 && f.usage().held == 0 && f.usage().used == used);
     auto p = origin.prepare(op(C, "B", "k2", std::string(64, 'v'), 500, 200), 10);
     rs::Hold h;
     CHECK(p.status == ok && f.accept(C, p.items[0], 10, h) == no_room && h.bytes == 0);
-    CHECK(f.usage(1).refused == 2 && f.usage(1).held == 0 && f.usage(1).used == used);
+    CHECK(f.usage().refused == 2 && f.usage().held == 0 && f.usage().used == used);
     CHECK(f.merge_refused() == 0);  // nothing was merged
     origin.release(p.hold);
-    CHECK(origin.usage(1).used == 0 && origin.usage(1).held == 0);
+    CHECK(origin.usage().used == 0 && origin.usage().held == 0);
 
     // commit gives the hold back whatever becomes of the item
     auto q = origin.prepare(op(C, "B", "k", "v", 500, 201), 10);
-    CHECK(q.status == ok && origin.usage(1).held == q.hold.bytes && q.hold.cls == 1);
+    CHECK(q.status == ok && origin.usage().held == q.hold.bytes);
     rs::Item bad = q.items[0];
     bad.version = 0;
     CHECK(origin.commit(bad, q.hold, 10) == invalid && q.hold.bytes == 0);
-    CHECK(origin.usage(1).used == 0 && origin.usage(1).held == 0 && origin.merge_invalid() == 1);
-    // also when the item belongs to another class than the hold
+    CHECK(origin.usage().used == 0 && origin.usage().held == 0 && origin.merge_invalid() == 1);
+    // also when the item is another than the one the hold was taken for
     q = origin.prepare(op(C, "B", "k", "v", 500, 202), 10);
     rs::Item elsewhere = q.items[0];
     elsewhere.context = "s";
     CHECK(origin.commit(elsewhere, q.hold, 10) == ok && q.hold.bytes == 0);
-    CHECK(origin.usage(1).used == 0 && origin.usage(1).held == 0);
-    CHECK(origin.usage(0).used == rs::record_cost(1, 1, 1) && origin.usage(0).held == 0);
+    CHECK(origin.usage().used == rs::record_cost(1, 1, 1) && origin.usage().held == 0);
     // and when what the item would store has passed
-    rs::Hold stray{1, 0};
+    rs::Hold stray;
     auto x = origin.prepare(op(X, "B", "", "", 0, 203), 10);
     CHECK(x.status == ok && x.hold.bytes == rs::touch_cost(1));
-    CHECK(origin.commit(x.items[0], x.hold, 500) == ok && origin.usage(1).used == 0 && origin.usage(1).held == 0);
+    CHECK(origin.commit(x.items[0], x.hold, 500) == ok && origin.usage().used == rs::record_cost(1, 1, 1) && origin.usage().held == 0);
     origin.release(stray);
-    CHECK(origin.usage(1).used == 0);
+    CHECK(origin.usage().used == rs::record_cost(1, 1, 1));
 
     // A hold is what the write adds to what it replaces. When that has shrunk
     // by the commit and the difference no longer fits, the commit is refused
     // and the hold is still given back.
-    rs::Store s(cfg());
+    rs::Store s(small());
     CHECK(s.apply(op(C, "B", "k0", std::string(64, 'v'), 20, 100), 10) == ok);
     auto late = s.prepare(op(C, "B", "k0", std::string(64, 'w'), 500, 950), 30);  // over the expired record
     CHECK(late.status == ok && late.hold.bytes == 0);
     s.sweep(30);  // the record leaves its husk, and others take the room
     CHECK(s.apply(op(C, "B", "k1", std::string(64, 'v'), 500, 951), 30) == ok);
     CHECK(s.apply(op(C, "B", "kk", std::string(63, 'v'), 500, 952), 30) == ok);
-    const uint64_t full = s.usage(1).used;
+    const uint64_t full = s.usage().used;
     CHECK(s.commit(late.items[0], late.hold, 30) == no_room && late.hold.bytes == 0);
-    CHECK(s.usage(1).used == full && s.usage(1).held == 0 && s.merge_refused() == 1 && s.usage(1).refused == 1);
+    CHECK(s.usage().used == full && s.usage().held == 0 && s.merge_refused() == 1 && s.usage().refused == 1);
     CHECK(s.read("B", "k0", 30).status == missing);
 
     // A husk whose keep_until has passed and that no sweep has removed is not
     // counted in a prepared record's favour, as it is not in a merged one's:
     // until the sweep, prepare may refuse what apply finds room for.
-    rs::Store unswept(cfg()), swept(cfg());
+    rs::Store unswept(small()), swept(small());
     for (rs::Store* t : {&unswept, &swept}) {
         CHECK(t->apply(op(C, "B", "k0", std::string(64, 'v'), 20, 100), 10) == ok);
         t->sweep(30);  // the husk is kept until 130
         CHECK(t->apply(op(C, "B", "k1", std::string(64, 'v'), 500, 200), 30) == ok);
         CHECK(t->apply(op(C, "B", "t", "", 500, 201), 30) == ok && t->apply(op(D, "B", "t", "", 0, 202), 30) == ok);
-        CHECK(t->usage(1).limit - t->usage(1).used == 205);
+        CHECK(t->usage().limit - t->usage().used == 205);
     }
     const rs::Op again = op(C, "B", "k0", std::string(64, 'w'), 500, 300);
-    CHECK(unswept.prepare(again, 130).status == no_room && unswept.usage(1).held == 0);
+    CHECK(unswept.prepare(again, 130).status == no_room && unswept.usage().held == 0);
     CHECK(unswept.apply(again, 130) == ok);
     swept.sweep(130);
     auto fits = swept.prepare(again, 130);
@@ -422,11 +429,11 @@ uint64_t failing_seed = 0;
     } while (false)
 
 bool same_usage(const rs::Store& a, const rs::Store& b) {
-    const rs::ClassUsage x = a.usage(0), y = b.usage(0);
+    const rs::Usage x = a.usage(), y = b.usage();
     return x.used == y.used && x.records == y.records && x.tombstones == y.tombstones;
 }
 
-// What the default class must be charged for the items the store holds.
+// What the budget must be charged for the items the store holds.
 uint64_t charged(const rs::Store& s) {
     uint64_t used = 0;
     std::set<std::string> with_records, touched;
@@ -456,7 +463,7 @@ void lockstep(uint64_t seed, bool tight) {
     constexpr int64_t now = 10;
     Generator g(seed);
     rs::Config config = roomy();
-    if (tight) config.classes[0].bytes = 1500;
+    if (tight) config.budget = 1500;
     rs::Store applied(config), origin(config), peer(config);
     rs::Clock clock(1);
     uint64_t wall = 1000;
@@ -489,14 +496,14 @@ void lockstep(uint64_t seed, bool tight) {
 
         const bool give_up = g.below(5) == 0;
         const auto before = sorted(origin);
-        const uint64_t used = origin.usage(0).used, refused = origin.usage(0).refused;
+        const uint64_t used = origin.usage().used, refused = origin.usage().refused;
         int32_t version = 0;
         const rs::Status expected = give_up ? applied.check(o, now) : applied.apply(o, now, &version);
         rs::Prepared p = origin.prepare(o, now);
         SEEDED(p.status == expected);
         SEEDED(sorted(origin) == before);
-        SEEDED(origin.usage(0).held == p.hold.bytes && origin.usage(0).used == used + p.hold.bytes);
-        SEEDED(origin.usage(0).refused == refused + (expected == no_room ? 1 : 0));
+        SEEDED(origin.usage().held == p.hold.bytes && origin.usage().used == used + p.hold.bytes);
+        SEEDED(origin.usage().refused == refused + (expected == no_room ? 1 : 0));
         if (p.status != ok) {
             SEEDED(p.items.empty() && p.hold.bytes == 0);
             continue;
@@ -504,25 +511,25 @@ void lockstep(uint64_t seed, bool tight) {
         SEEDED(p.items.size() == 1 && p.version == (o.kind == C || o.kind == U ? p.items[0].version : 0));
         rs::Hold h;
         SEEDED(peer.accept(o.kind, p.items[0], now, h) == ok && h.bytes == p.hold.bytes);
-        SEEDED(peer.usage(0).held == h.bytes);
+        SEEDED(peer.usage().held == h.bytes);
         if (give_up) {
             origin.release(p.hold);
             peer.release(h);
-            SEEDED(sorted(origin) == before && origin.usage(0).used == used);
+            SEEDED(sorted(origin) == before && origin.usage().used == used);
         } else {
             const uint64_t held = p.hold.bytes;
             SEEDED(origin.commit(p.items[0], p.hold, now) == ok && peer.commit(p.items[0], h, now) == ok);
-            const uint64_t after = origin.usage(0).used;
+            const uint64_t after = origin.usage().used;
             SEEDED(held == (after > used ? after - used : 0));
             if (o.kind == C || o.kind == U) SEEDED(p.version == version);
         }
-        SEEDED(p.hold.bytes == 0 && h.bytes == 0 && origin.usage(0).held == 0 && peer.usage(0).held == 0);
+        SEEDED(p.hold.bytes == 0 && h.bytes == 0 && origin.usage().held == 0 && peer.usage().held == 0);
         SEEDED(sorted(origin) == sorted(applied) && sorted(peer) == sorted(applied));
         SEEDED(same_usage(origin, applied) && same_usage(peer, applied));
-        SEEDED(origin.usage(0).used <= origin.usage(0).limit);
-        SEEDED(origin.usage(0).used == charged(origin) && peer.usage(0).used == charged(peer));
+        SEEDED(origin.usage().used <= origin.usage().limit);
+        SEEDED(origin.usage().used == charged(origin) && peer.usage().used == charged(peer));
     }
-    SEEDED(origin.records() == origin.usage(0).records + origin.usage(1).records);
+    SEEDED(origin.records() == origin.usage().records);
 }
 
 // Two stores while time moves: operations, sweeps, and single items of the
@@ -537,8 +544,7 @@ std::pair<size_t, size_t> held_commits(uint64_t seed) {
     failing_seed = seed;
     Generator g(seed);
     rs::Config config = roomy();
-    config.contexts.clear();
-    if (seed % 3 == 0) config.classes[0].bytes = 1500;
+    if (seed % 3 == 0) config.budget = 1500;
     config.sweep_grace = seed % 2 == 0 ? 0 : 10;
     rs::Store stores[2] = {rs::Store(config), rs::Store(config)};
     rs::Clock clocks[2] = {rs::Clock(1), rs::Clock(2)};
@@ -567,16 +573,16 @@ std::pair<size_t, size_t> held_commits(uint64_t seed) {
             const std::vector<rs::Item> theirs = items(stores[1 - at]);
             if (theirs.empty()) continue;
             const rs::Item& item = theirs[g.below(theirs.size())];
-            const uint64_t before = s.usage(0).used, refused = s.merge_refused();
+            const uint64_t before = s.usage().used, refused = s.merge_refused();
             rs::Hold h;
             if (rs::StoreTestAccess::hold(s, item, now, h) == no_room) {
-                SEEDED(h.bytes == 0 && s.usage(0).held == 0 && s.usage(0).used == before);
+                SEEDED(h.bytes == 0 && s.usage().held == 0 && s.usage().used == before);
                 SEEDED(s.merge(item, now) == no_room);
             } else {
                 const uint64_t held = h.bytes;
-                SEEDED(s.usage(0).held == held && s.usage(0).used == before + held);
+                SEEDED(s.usage().held == held && s.usage().used == before + held);
                 SEEDED(s.commit(item, h, now) == ok && h.bytes == 0 && s.merge_refused() == refused);
-                const uint64_t after = s.usage(0).used, added = after > before ? after - before : 0;
+                const uint64_t after = s.usage().used, added = after > before ? after - before : 0;
                 SEEDED(held >= added);
                 const uint64_t passed = rs::touch_cost(item.context.size()) +
                                         2 * rs::tombstone_cost(item.context.size(), item.key.size());
@@ -588,21 +594,21 @@ std::pair<size_t, size_t> held_commits(uint64_t seed) {
             SEEDED(clocks[at].observe(item.stamp, wall(), UINT64_MAX));
             SEEDED(clocks[at].observe(item.incarnation, wall(), UINT64_MAX));
         }
-        SEEDED(s.usage(0).held == 0 && s.usage(0).used == charged(s) && s.usage(0).used <= s.usage(0).limit);
+        SEEDED(s.usage().held == 0 && s.usage().used == charged(s) && s.usage().used <= s.usage().limit);
     }
     return {with_bytes, generous};
 }
 
 // Writers that prepare and then commit or give up, a writer that applies and
-// a reader that exports, all at once in a class too small for them. The class
+// a reader that exports, all at once in a budget too small for them. The budget
 // never reads over its limit, and when they are done no hold is left and the
-// class is charged exactly what the store holds.
+// budget is charged exactly what the store holds.
 void threads() {
     rs::Store s(cfg());
     std::atomic<bool> over{false}, running{true};
     std::atomic<uint64_t> committed{0}, refused{0};
     const auto look = [&] {
-        const rs::ClassUsage u = s.usage(0);
+        const rs::Usage u = s.usage();
         if (u.used > u.limit) over = true;
     };
     const auto writer = [&](uint16_t node, bool prepares) {
@@ -660,7 +666,7 @@ void threads() {
     running = false;
     reader.join();
     CHECK(!over && committed > 0 && refused > 0);
-    CHECK(s.usage(0).held == 0 && s.usage(0).used == charged(s) && s.usage(0).used <= s.usage(0).limit);
+    CHECK(s.usage().held == 0 && s.usage().used == charged(s) && s.usage().used <= s.usage().limit);
 }
 
 // One pass of export_some to its end, each call checked against its bound.
@@ -809,7 +815,7 @@ size_t export_all(uint64_t seed) {
         }
         for (const std::string& e : covers) SEEDED(is_cover(decoded(e)));
         for (const std::string& e : records) SEEDED(!is_cover(decoded(e)));
-        SEEDED(sorted(fresh) == whole && fresh.usage(0).used == s.usage(0).used);
+        SEEDED(sorted(fresh) == whole && fresh.usage().used == s.usage().used);
         // The pass of touches: exactly the touches and the husks of their
         // contexts, each context's husks before its touch.
         SEEDED(sorted(touches) == sorted(owed));
@@ -877,7 +883,6 @@ size_t export_all(uint64_t seed) {
 void smallest_items() {
     failing_seed = 0;
     rs::Config config = roomy();
-    config.contexts.clear();  // every one-byte context in the roomy class
     rs::Store s(config);
     int made = 0;
     for (int context = 1; made < 2000; ++context)

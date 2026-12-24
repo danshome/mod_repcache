@@ -51,7 +51,7 @@ inline Result result_of(rs::Status status) {
         case rs::Status::no_room: return Result::no_room;
         case rs::Status::too_large: return Result::too_large;
         case rs::Status::invalid: return Result::invalid;
-        case rs::Status::corrupt: return Result::corrupt;
+        case rs::Status::corrupt: return Result::invalid;  // no write path returns it
     }
     return Result::invalid;
 }

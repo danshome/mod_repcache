@@ -15,7 +15,8 @@ constexpr auto T = rs::Op::touch;
 rs::Config cfg() {
     rs::Config c;
     c.binding = "b1";
-    c.classes = {{"a", 4096, 1024}};
+    c.budget = 4096;
+    c.max_value = 1024;
     c.tombstone_seconds = 100;
     c.sweep_grace = 0;  // sweep removes a record in the second it expires
     return c;
@@ -66,11 +67,11 @@ void touch_and_sweep() {
     CHECK(s.read("s1", "c", 10).expires == 950);
     CHECK(s.apply(op(T, "none", "", "", 900, 6), 10) == rs::Status::ok &&
           s.read("none", "x", 10).status == rs::Status::missing);
-    auto before = s.usage(0).used;
+    auto before = s.usage().used;
     s.sweep(600);
     CHECK(s.read("s1", "a", 600).status == rs::Status::missing &&
           s.read("s1", "c", 600).status == rs::Status::ok);
-    CHECK(s.usage(0).used < before);
+    CHECK(s.usage().used < before);
     CHECK(s.apply(op(X, "s1", "", "", 0, 7), 10) == rs::Status::ok &&
           s.read("s1", "c", 10).status == rs::Status::missing);
     CHECK(s.apply(op(X, "never", "", "", 0, 8), 10) == rs::Status::ok);
@@ -78,12 +79,12 @@ void touch_and_sweep() {
     // for the tombstone left on the empty context "never". The delete replaced
     // everything "s1" held: the touch, the record created after it and the
     // husks of the two records that expired with the touch at 600.
-    CHECK(s.usage(0).used == rs::touch_cost(2) + rs::touch_cost(5) && s.usage(0).records == 0);
+    CHECK(s.usage().used == rs::touch_cost(2) + rs::touch_cost(5) && s.usage().records == 0);
     CHECK(s.tombstone_count() == 2);
     s.sweep(600);
-    CHECK(s.usage(0).used == rs::touch_cost(2));  // the tombstone of "never" lasted until 110
+    CHECK(s.usage().used == rs::touch_cost(2));  // the tombstone of "never" lasted until 110
     s.sweep(955);                                 // the record expired at 950, plus the tolerance
-    CHECK(s.usage(0).used == 0);
+    CHECK(s.usage().used == 0);
 }
 
 void touch_rules() {
@@ -115,7 +116,7 @@ void touch_entry_lifetime() {
     // touch set stays in force: the same record cannot be created or arrive
     // in that time.
     s.sweep(900);
-    CHECK(s.usage(0).records == 0 && s.usage(0).used == rs::tombstone_cost(1, 1));
+    CHECK(s.usage().records == 0 && s.usage().used == rs::tombstone_cost(1, 1));
     CHECK(s.tombstone_count() == 1);
     CHECK(s.apply(op(C, "t", "k", "v", 2000, 1), 900) == rs::Status::invalid);
     CHECK(s.merge(arriving("t", "k", "v", 2000, 1), 900) == rs::Status::ok);
@@ -143,7 +144,7 @@ void touch_retention() {
         s.apply(op(T, "t", "", "", 900, 5), 10);
         CHECK(s.apply(op(X, "t", "", "", 0, 6), 10) == rs::Status::ok);
         // Only the context tombstone is charged.
-        CHECK(s.usage(0).used == rs::touch_cost(1) && s.usage(0).records == 0);
+        CHECK(s.usage().used == rs::touch_cost(1) && s.usage().records == 0);
         // The context tombstone refuses a create older than the delete.
         CHECK(s.apply(op(C, "t", "k", "v", 100, 2), 10) == rs::Status::invalid);
         s.apply(op(C, "t", "n", "v", 100, 7), 10);  // newer than the touch: its own expiry
@@ -155,7 +156,7 @@ void touch_retention() {
         s.apply(op(C, "t", "k", "v", 500, 1), 10);
         s.apply(op(T, "t", "", "", 900, 5), 10);
         CHECK(s.apply(op(rs::Op::remove, "t", "k", "", 0, 6), 10) == rs::Status::ok);
-        CHECK(s.usage(0).used == kept(1) + rs::tombstone_overhead + 2);  // the touch is still kept
+        CHECK(s.usage().used == kept(1) + rs::tombstone_overhead + 2);  // the touch is still kept
         // The record tombstone refuses the older create.
         CHECK(s.apply(op(C, "t", "k", "v", 100, 2), 10) == rs::Status::invalid);
         // Another key: a local create must be newer than the touch, and a
@@ -173,19 +174,19 @@ void touch_retention() {
         s.apply(op(U, "t", "k", "w", 300, 6), 10);  // newer than the touch: expires at 300
         s.sweep(400);
         // The record left its husk, kept until 500, and the touch is charged.
-        CHECK(s.usage(0).records == 0 && s.usage(0).used == kept(1) + rs::tombstone_cost(1, 1));
+        CHECK(s.usage().records == 0 && s.usage().used == kept(1) + rs::tombstone_cost(1, 1));
         CHECK(s.merge(arriving("t", "j", "v", 2000, 2), 400) == rs::Status::ok);  // older than the kept touch
         CHECK(s.read("t", "j", 400).expires == 800);
         s.sweep(799);  // neither the record nor the touch has expired
         CHECK(s.read("t", "j", 799).expires == 800 && s.tombstone_count() == 0);
         s.sweep(800);  // both expire together: the record leaves its husk and the touch goes
-        CHECK(s.usage(0).records == 0 && s.usage(0).used == rs::tombstone_cost(1, 1));
+        CHECK(s.usage().records == 0 && s.usage().used == rs::tombstone_cost(1, 1));
         CHECK(s.tombstone_count() == 1);
         CHECK(s.apply(op(C, "t", "j", "v", 2000, 2), 800) == rs::Status::invalid);  // not newer than the husk
         CHECK(s.merge(arriving("t", "j", "v", 2000, 2), 800) == rs::Status::ok);
         CHECK(s.read("t", "j", 800).status == rs::Status::missing);
         s.sweep(900);  // the husk was kept for the retention
-        CHECK(s.usage(0).used == 0);
+        CHECK(s.usage().used == 0);
         s.apply(op(C, "t", "j", "v", 2000, 3), 900);
         CHECK(s.read("t", "j", 900).expires == 2000);
     }
@@ -195,14 +196,14 @@ void touch_retention() {
         s.apply(op(C, "t", "k", "v", 500, 1), 10);
         s.apply(op(T, "t", "", "", 50, 5), 10);
         s.apply(op(X, "t", "", "", 0, 6), 10);
-        CHECK(s.usage(0).used == rs::touch_cost(1));
+        CHECK(s.usage().used == rs::touch_cost(1));
         // Refused by the context tombstone, which lasts until 110.
         CHECK(s.apply(op(C, "t", "k", "v", 2000, 2), 60) == rs::Status::invalid);
         CHECK(s.read("t", "k", 60).status == rs::Status::missing);
         s.sweep(60);  // the tombstone stays
-        CHECK(s.usage(0).records == 0 && s.usage(0).used == rs::touch_cost(1));
+        CHECK(s.usage().records == 0 && s.usage().used == rs::touch_cost(1));
         s.sweep(110);
-        CHECK(s.usage(0).used == 0);
+        CHECK(s.usage().used == 0);
         s.apply(op(C, "t", "k", "v", 2000, 2), 110);
         CHECK(s.read("t", "k", 110).expires == 2000);
     }
@@ -214,7 +215,7 @@ void touch_retention() {
         s.apply(op(X, "t", "", "", 0, 6), 10);
         CHECK(s.apply(op(T, "t", "", "", 700, 8), 10) == rs::Status::ok);
         CHECK(s.apply(op(C, "t", "k", "v", 100, 2), 10) == rs::Status::invalid);  // the tombstone
-        CHECK(s.usage(0).used == rs::touch_cost(1));  // the context tombstone alone
+        CHECK(s.usage().used == rs::touch_cost(1));  // the context tombstone alone
         s.apply(op(C, "t", "j", "v", 100, 7), 10);    // older than the touch that stored nothing
         CHECK(s.read("t", "j", 10).expires == 100);
     }
@@ -230,8 +231,8 @@ void touch_retention() {
     }
 }
 
-// A touch entry whose context holds no records is charged to the context's
-// class, so entries left behind by deleted contexts cannot grow past the budget.
+// A touch entry whose context holds no records is charged to the budget, so
+// entries left behind by deleted contexts cannot grow past it.
 void touch_budget() {
     {
         // The charge follows the context's records: none while it holds some,
@@ -239,27 +240,27 @@ void touch_budget() {
         rs::Store s(cfg());
         s.apply(op(C, "t", "k", "v", 500, 1), 10);
         s.apply(op(T, "t", "", "", 900, 5), 10);
-        CHECK(s.usage(0).used == rs::record_cost(1, 1, 1));  // free beside a record
+        CHECK(s.usage().used == rs::record_cost(1, 1, 1));  // free beside a record
         // The tombstones keep the reserves of the records they replaced, which
         // stay charged until the tombstones are swept; the touch is counted apart.
         const uint64_t reserve = rs::tombstone_overhead + 2;
         s.apply(op(rs::Op::remove, "t", "k", "", 0, 6), 10);
-        CHECK(s.usage(0).used == kept(1) + reserve && s.usage(0).records == 0);
+        CHECK(s.usage().used == kept(1) + reserve && s.usage().records == 0);
         s.apply(op(C, "t", "k", "v", 500, 7), 10);
         // released by the new record; the old tombstone is still held
-        CHECK(s.usage(0).used == rs::record_cost(1, 1, 1) + reserve);
+        CHECK(s.usage().used == rs::record_cost(1, 1, 1) + reserve);
         s.apply(op(U, "t", "k", "ww", 500, 8), 10);  // replacing the only record
-        CHECK(s.usage(0).used == rs::record_cost(1, 1, 2) + reserve);
+        CHECK(s.usage().used == rs::record_cost(1, 1, 2) + reserve);
         // The context tombstone replaces the record, the record tombstone and the
         // touch, all older than it, and is charged one tombstone's cost.
         s.apply(op(X, "t", "", "", 0, 9), 10);
-        CHECK(s.usage(0).used == rs::touch_cost(1));
+        CHECK(s.usage().used == rs::touch_cost(1));
         s.apply(op(X, "t", "", "", 0, 10), 10);  // again, on the empty context: charged once
-        CHECK(s.usage(0).used == rs::touch_cost(1));
+        CHECK(s.usage().used == rs::touch_cost(1));
         s.sweep(904);  // the record tombstone it replaced covered an expiry of 900
-        CHECK(s.usage(0).used == rs::touch_cost(1));
+        CHECK(s.usage().used == rs::touch_cost(1));
         s.sweep(905);
-        CHECK(s.usage(0).used == 0);
+        CHECK(s.usage().used == 0);
     }
     {
         // A sweep that empties a context charges the touch it keeps.
@@ -271,18 +272,18 @@ void touch_budget() {
         s.apply(op(U, "t", "j", "v", 300, 7), 10);
         s.sweep(300);
         // Each record left its husk, kept until 400.
-        CHECK(s.usage(0).records == 0 && s.usage(0).used == kept(1) + 2 * rs::tombstone_cost(1, 1));
+        CHECK(s.usage().records == 0 && s.usage().used == kept(1) + 2 * rs::tombstone_cost(1, 1));
         CHECK(s.tombstone_count() == 2);
         s.sweep(400);
-        CHECK(s.usage(0).used == kept(1) && s.tombstone_count() == 0);
+        CHECK(s.usage().used == kept(1) && s.tombstone_count() == 0);
         s.sweep(799);
-        CHECK(s.usage(0).used == kept(1));
+        CHECK(s.usage().used == kept(1));
         s.sweep(800);  // the expired touch of a context without records is dropped
-        CHECK(s.usage(0).used == 0 && s.tombstone_count() == 0);
+        CHECK(s.usage().used == 0 && s.tombstone_count() == 0);
     }
     {
         // Create, touch far ahead and delete on ever new contexts: the context
-        // tombstones left behind fill the class and further creates are refused,
+        // tombstones left behind fill the budget and further creates are refused,
         // however many contexts are tried. Once they are swept the room comes back.
         // A delete of a context that holds nothing is refused once its
         // tombstone no longer fits.
@@ -301,39 +302,40 @@ void touch_budget() {
             // Deleting a stored record always fits.
             CHECK(gone == rs::Status::ok || (gone == rs::Status::no_room && made == rs::Status::no_room));
             if (gone == rs::Status::ok) ++deleted; else ++refused;
-            CHECK(s.usage(0).used <= s.usage(0).limit && s.usage(0).records == 0);
+            CHECK(s.usage().used <= s.usage().limit && s.usage().records == 0);
         }
         CHECK(stored > 0 && stored < 1000 && deleted < 1000);
         CHECK(static_cast<uint64_t>(deleted) <= 4096 / kept(2));
-        CHECK(s.usage(0).refused == static_cast<uint64_t>(refused));
+        CHECK(s.usage().refused == static_cast<uint64_t>(refused));
         CHECK(s.tombstone_count() == static_cast<uint64_t>(deleted));
-        CHECK(s.usage(0).used > 0);
+        CHECK(s.usage().used > 0);
         s.sweep(far - 1);
-        CHECK(s.usage(0).used > 0);
+        CHECK(s.usage().used > 0);
         s.sweep(far);  // the context tombstones last a tolerance past the touched expiry
-        CHECK(s.usage(0).used > 0);
+        CHECK(s.usage().used > 0);
         s.sweep(far + 5);
-        CHECK(s.usage(0).used == 0);
+        CHECK(s.usage().used == 0);
         CHECK(s.apply(op(C, "c0", "k", "v", far + 100, 9000), far) == rs::Status::ok);
     }
     {
         // A record that fits only once the kept touch's charge is released is stored.
         rs::Config c = cfg();
-        // The class holds the record and the tombstone its key keeps.
+        // The budget holds the record and the tombstone its key keeps.
         const uint64_t reserve = rs::tombstone_overhead + 2;
-        c.classes = {{"a", rs::record_cost(1, 1, 1) + reserve, 1024}};
+        c.budget = rs::record_cost(1, 1, 1) + reserve;
+        c.max_value = 1024;
         rs::Store s(c);
         CHECK(s.apply(op(C, "t", "k", "v", 500, 1), 10) == rs::Status::ok);
         s.apply(op(T, "t", "", "", 900, 5), 10);
         s.apply(op(rs::Op::remove, "t", "k", "", 0, 6), 10);
-        CHECK(s.usage(0).used == kept(1) + reserve);
+        CHECK(s.usage().used == kept(1) + reserve);
         CHECK(s.check(op(C, "t", "k", "v", 500, 7), 10) == rs::Status::ok);
         CHECK(s.apply(op(C, "t", "k", "v", 500, 7), 10) == rs::Status::ok);
-        CHECK(s.usage(0).used == s.usage(0).limit && s.usage(0).refused == 0);
+        CHECK(s.usage().used == s.usage().limit && s.usage().refused == 0);
         // The charge of another context's kept touch is not released.
         s.apply(op(rs::Op::remove, "t", "k", "", 0, 8), 10);
         CHECK(s.apply(op(C, "u", "k", "v", 500, 9), 10) == rs::Status::no_room);
-        CHECK(s.usage(0).used == kept(1) + reserve && s.usage(0).refused == 1);
+        CHECK(s.usage().used == kept(1) + reserve && s.usage().refused == 1);
     }
 }
 

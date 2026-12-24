@@ -26,23 +26,22 @@ constexpr auto invalid = rs::Status::invalid;
 constexpr auto missing = rs::Status::missing;
 constexpr auto no_room = rs::Status::no_room;
 
-// Two roomy classes; contexts "c2" and "c3" use the second.
+// A roomy budget.
 rs::Config cfg() {
     rs::Config c;
     c.binding = "b1";
-    c.classes = {{"a", 1u << 20, 1024}, {"b", 1u << 20, 1024}};
-    c.contexts = {{"c2", 1}, {"c3", 1}};
+    c.budget = 2u << 20;
+    c.max_value = 1024;
     c.tombstone_seconds = 100;
     c.clock_tolerance = 5;
     c.sweep_grace = 0;  // sweep removes a record in the second it expires
     return c;
 }
 
-// One class of exactly this many bytes.
+// A budget of exactly this many bytes.
 rs::Config tight(uint64_t bytes) {
     rs::Config c = cfg();
-    c.classes = {{"a", bytes, 1024}};
-    c.contexts.clear();
+    c.budget = bytes;
     return c;
 }
 
@@ -137,11 +136,8 @@ std::vector<std::string> snapshot(const rs::Store& s) {
 }
 
 bool same_usage(const rs::Store& a, const rs::Store& b) {
-    for (unsigned c = 0; c < 2; ++c) {
-        const rs::ClassUsage x = a.usage(c), y = b.usage(c);
-        if (x.used != y.used || x.records != y.records || x.tombstones != y.tombstones) return false;
-    }
-    return true;
+    const rs::Usage x = a.usage(), y = b.usage();
+    return x.used == y.used && x.records == y.records && x.tombstones == y.tombstones;
 }
 
 void copy(const rs::Store& from, rs::Store& to, int64_t now = 10) {
@@ -213,16 +209,19 @@ void version_ceiling() {
     CHECK(S.merge(top, 10) == ok);
     CHECK(S.apply(op(U, "m", "k", "y", 900, 31), 10) == invalid);
     CHECK(S.read("m", "k", 10).value == "x" && S.read("m", "k", 10).version == INT32_MAX);
+    rs::Op keep = op(U, "m", "k", "", 950, 32);  // an update that keeps the value keeps the version too
+    keep.keep_value = true;
+    CHECK(S.apply(keep, 10) == ok && S.read("m", "k", 10).version == INT32_MAX && S.read("m", "k", 10).expires == 950);
 }
 
 // A touch applies to a record whichever arrives first, and is not copied into it.
 void touch_before_record() {
     rs::Store J(cfg()), K(cfg());
     CHECK(J.merge(touch_item("s9", 950, 40), 10) == ok);
-    CHECK(J.usage(0).used == rs::touch_cost(2));  // kept for a context with no records
+    CHECK(J.usage().used == rs::touch_cost(2));  // kept for a context with no records
     CHECK(J.merge(record_item("s9", "k", "v", 1, 35, /*expires*/ 500), 10) == ok);
     CHECK(J.read("s9", "k", 10).expires == 950);
-    CHECK(J.usage(0).used == rs::record_cost(2, 1, 1));  // free beside a record
+    CHECK(J.usage().used == rs::record_cost(2, 1, 1));  // free beside a record
     CHECK(K.merge(record_item("s9", "k", "v", 1, 35, 500), 10) == ok);
     CHECK(K.merge(touch_item("s9", 950, 40), 10) == ok);
     CHECK(K.read("s9", "k", 10).expires == 950);
@@ -250,7 +249,7 @@ void incarnations_around_context_tombstone() {
     for (const rs::Item& i : list) CHECK(s.merge(i, 10) == ok);
     CHECK(snapshot(s) == held && held.size() == 2);
     CHECK(s.read("s", "k", 10).value == "new");
-    CHECK(s.usage(0).used == rs::record_cost(1, 1, 3) + rs::touch_cost(1));
+    CHECK(s.usage().used == rs::record_cost(1, 1, 3) + rs::touch_cost(1));
 }
 
 // One incarnation at (version 2, stamp 20), (version 2, stamp 21) and
@@ -290,7 +289,7 @@ void touch_below_context_tombstone() {
     CHECK(every_order({touch_item("s", 900, 4), after[0]}) == snapshot(local));
     rs::Store merged(cfg());
     for (const rs::Item& i : list) CHECK(merged.merge(i, 10) == ok);
-    CHECK(same_usage(merged, local) && local.usage(0).used == rs::touch_cost(1));
+    CHECK(same_usage(merged, local) && local.usage().used == rs::touch_cost(1));
 }
 
 // Record tombstones at 5 and 12 for one key and a context tombstone at 9: each
@@ -306,7 +305,7 @@ void tombstones_around_context_tombstone() {
         if (i.kind == rs::Item::context_tombstone) CHECK(i.stamp.ms == 9 && i.keep_until == 50);
         else CHECK(i.kind == rs::Item::tombstone && i.stamp.ms == 12 && i.keep_until == 20);
     }
-    CHECK(s.usage(0).used == rs::touch_cost(1) + rs::tombstone_overhead + 2);
+    CHECK(s.usage().used == rs::touch_cost(1) + rs::tombstone_overhead + 2);
 }
 
 // A record at incarnation 3, its tombstone at 5, a re-create at 7 that expires
@@ -320,11 +319,11 @@ void deleted_record_stays_deleted() {
     CHECK(s.apply(op(C, "s", "k", "second", 50, 7), 10) == ok);
     // The key holds its tombstone beside the later record, and pays for both.
     CHECK(items(s).size() == 2 && s.tombstone_count() == 1);
-    CHECK(s.usage(0).used == rs::record_cost(1, 1, 6) + rs::tombstone_overhead + 2);
+    CHECK(s.usage().used == rs::record_cost(1, 1, 6) + rs::tombstone_overhead + 2);
     s.sweep(60);  // the later record leaves a husk beside the tombstone
     CHECK(s.read("s", "k", 60).status == missing && s.tombstone_count() == 2);
     CHECK(s.merge(first[0], 60) == ok);
-    CHECK(s.read("s", "k", 60).status == missing && s.usage(0).records == 0);
+    CHECK(s.read("s", "k", 60).status == missing && s.usage().records == 0);
     // The same through merge alone.
     rs::Store m(cfg());
     CHECK(m.merge(record_item("s", "k", "first", 1, 3), 10) == ok);
@@ -334,7 +333,7 @@ void deleted_record_stays_deleted() {
     CHECK(m.read("s", "k", 10).value == "second" && m.tombstone_count() == 1);
     m.sweep(60);
     CHECK(m.merge(record_item("s", "k", "first", 1, 3), 60) == ok);
-    CHECK(m.read("s", "k", 60).status == missing && m.usage(0).records == 0);
+    CHECK(m.read("s", "k", 60).status == missing && m.usage().records == 0);
     // The tombstone is held beside the later record whichever arrives first.
     CHECK(every_order({record_item("s", "k", "first", 1, 3), tomb_item("s", "k", 5, 905),
                        record_item("s", "k", "second", 1, 7, 50)})
@@ -347,9 +346,9 @@ void stale_stamps() {
     rs::Store s(cfg());
     const auto refused = [&](const rs::Op& o) {
         const auto before = snapshot(s);
-        const rs::ClassUsage used = s.usage(0);
+        const rs::Usage used = s.usage();
         CHECK(s.check(o, 10) == invalid && s.apply(o, 10) == invalid);
-        CHECK(snapshot(s) == before && s.usage(0).used == used.used && s.usage(0).refused == used.refused);
+        CHECK(snapshot(s) == before && s.usage().used == used.used && s.usage().refused == used.refused);
     };
     CHECK(s.apply(op(C, "c", "k", "v", 900, 10), 10) == ok);
     CHECK(s.apply(op(U, "c", "k", "w", 900, 20), 10) == ok);  // incarnation 10, value stamp 20
@@ -410,7 +409,7 @@ void strict_comparisons() {
     CHECK(t.merge(touch_item("s", 900, 9), 10) == ok);
     CHECK(t.merge(tomb_item("s", "j", 9, 500), 10) == ok);
     CHECK(t.merge(context_tomb_item("s", 9, 500), 10) == ok);
-    CHECK(items(t).size() == 1 && t.usage(0).used == rs::touch_cost(1));
+    CHECK(items(t).size() == 1 && t.usage().used == rs::touch_cost(1));
     // A superseded tombstone leaves nothing of itself behind.
     rs::Store w(cfg());
     CHECK(w.merge(context_tomb_item("s", 5, 800), 10) == ok);
@@ -440,7 +439,7 @@ void expired_items() {
     CHECK(c.merge(context_tomb_item("s", 5, 300), 10) == ok);
     CHECK(c.merge(context_tomb_item("s", 5, 400), 10) == ok);
     CHECK(c.merge(context_tomb_item("s", 5, 350), 10) == ok);
-    CHECK(items(c).size() == 1 && items(c)[0].keep_until == 400 && c.usage(0).used == rs::touch_cost(1));
+    CHECK(items(c).size() == 1 && items(c)[0].keep_until == 400 && c.usage().used == rs::touch_cost(1));
     // An expired touch is stored: it may be shortening a lifetime.
     rs::Store t(cfg());
     CHECK(t.merge(touch_item("s", 5, 40), 10) == ok);
@@ -509,9 +508,9 @@ void invalid_items() {
 void space() {
     {
         rs::Store s(tight(rs::record_cost(1, 1, 1)));
-        CHECK(s.merge(record_item("t", "k", "v", 1, 3), 10) == ok);  // the class is full
+        CHECK(s.merge(record_item("t", "k", "v", 1, 3), 10) == ok);  // the budget is full
         CHECK(s.merge(record_item("t", "j", "v", 1, 4), 10) == no_room);
-        CHECK(s.merge_refused() == 1 && s.merge_refused_tombstones() == 0 && s.usage(0).refused == 1);
+        CHECK(s.merge_refused() == 1 && s.merge_refused_tombstones() == 0 && s.usage().refused == 1);
         CHECK(s.merge(record_item("t", "k", "longer", 2, 5), 10) == no_room);  // a replacement that grows
         CHECK(s.read("t", "k", 10).value == "v" && s.merge_refused() == 2);
         CHECK(s.merge(touch_item("u", 900, 6), 10) == no_room);  // a context with no records
@@ -519,59 +518,59 @@ void space() {
         CHECK(s.merge(tomb_item("t", "j", 7, 500), 10) == no_room);  // covers nothing held
         CHECK(s.merge(context_tomb_item("u", 7, 500), 10) == no_room);
         CHECK(s.merge(husk_item("t", "j", 1, 7, 500), 10) == no_room);  // a husk of a record not held
-        CHECK(s.merge_refused() == 6 && s.merge_refused_tombstones() == 3 && s.usage(0).refused == 6);
-        CHECK(items(s).size() == 1 && s.usage(0).used == s.usage(0).limit);
+        CHECK(s.merge_refused() == 6 && s.merge_refused_tombstones() == 3 && s.usage().refused == 6);
+        CHECK(items(s).size() == 1 && s.usage().used == s.usage().limit);
         CHECK(s.merge(touch_item("t", 900, 8), 10) == ok);  // free beside a record
         // A tombstone for the held record always fits; the touch it leaves is charged.
         CHECK(s.merge(tomb_item("t", "k", 9, 500), 10) == ok);
-        CHECK(s.usage(0).records == 0 && s.usage(0).tombstones == 1);
-        CHECK(s.usage(0).used == rs::tombstone_overhead + 2 + rs::touch_cost(1));
+        CHECK(s.usage().records == 0 && s.usage().tombstones == 1);
+        CHECK(s.usage().used == rs::tombstone_overhead + 2 + rs::touch_cost(1));
         CHECK(s.merge_refused() == 6);
     }
     {
         // A husk that takes the place of a held record always fits, and so
         // does the touch that is charged once the context holds no record. A
-        // later record takes the husk's place when the class has the room.
+        // later record takes the husk's place when the budget has the room.
         rs::Store s(tight(rs::record_cost(1, 1, 1)));
         CHECK(s.merge(record_item("t", "k", "v", 1, 3), 10) == ok);
         CHECK(s.merge(touch_item("t", 900, 8), 10) == ok);
         CHECK(s.merge(husk_item("t", "k", 1, 3, 500), 10) == ok);
-        CHECK(s.usage(0).records == 0 && s.usage(0).tombstones == 1);
-        CHECK(s.usage(0).used == rs::tombstone_cost(1, 1) + rs::touch_cost(1));
+        CHECK(s.usage().records == 0 && s.usage().tombstones == 1);
+        CHECK(s.usage().used == rs::tombstone_cost(1, 1) + rs::touch_cost(1));
         CHECK(s.merge(record_item("t", "k", "toolong", 1, 9), 10) == no_room);
         CHECK(s.read("t", "k", 10).status == missing && s.merge_refused() == 1);
         CHECK(s.merge_refused_tombstones() == 0);
         CHECK(s.merge(record_item("t", "k", "w", 1, 9), 10) == ok);
-        CHECK(s.read("t", "k", 10).value == "w" && s.usage(0).used == s.usage(0).limit);
-        CHECK(s.usage(0).records == 1 && s.usage(0).tombstones == 0);
+        CHECK(s.read("t", "k", 10).value == "w" && s.usage().used == s.usage().limit);
+        CHECK(s.usage().records == 1 && s.usage().tombstones == 0);
     }
     {
         // A context tombstone frees every record it covers before it is charged.
         rs::Store s(tight(rs::record_cost(1, 1, 1)));
         CHECK(s.merge(record_item("t", "k", "v", 1, 3), 10) == ok);
         CHECK(s.merge(context_tomb_item("t", 4, 500), 10) == ok);
-        CHECK(s.usage(0).used == rs::touch_cost(1) && s.usage(0).records == 0);
+        CHECK(s.usage().used == rs::touch_cost(1) && s.usage().records == 0);
         CHECK(s.merge(context_tomb_item("t", 6, 500), 10) == ok);  // a replacement costs nothing more
-        CHECK(s.usage(0).used == rs::touch_cost(1) && s.tombstone_count() == 1);
+        CHECK(s.usage().used == rs::touch_cost(1) && s.tombstone_count() == 1);
     }
     {
         // A kept touch is charged and released by an arriving record. Once it
         // has expired its records, sweep leaves their husks and drops it.
         rs::Store s(cfg());
         CHECK(s.merge(touch_item("t", 300, 9), 10) == ok);
-        CHECK(s.usage(0).used == rs::touch_cost(1));
+        CHECK(s.usage().used == rs::touch_cost(1));
         CHECK(s.merge(touch_item("t", 400, 10), 10) == ok);  // replaced, charged once
-        CHECK(s.usage(0).used == rs::touch_cost(1));
+        CHECK(s.usage().used == rs::touch_cost(1));
         CHECK(s.merge(record_item("t", "k", "v", 1, 3, 200), 10) == ok);
-        CHECK(s.usage(0).used == rs::record_cost(1, 1, 1));
+        CHECK(s.usage().used == rs::record_cost(1, 1, 1));
         s.sweep(399);
-        CHECK(s.usage(0).records == 1);  // lives by the touch
+        CHECK(s.usage().records == 1);  // lives by the touch
         s.sweep(400);
-        CHECK(s.usage(0).used == rs::tombstone_cost(1, 1) && s.usage(0).records == 0);
+        CHECK(s.usage().used == rs::tombstone_cost(1, 1) && s.usage().records == 0);
         CHECK(items(s).size() == 1 && items(s)[0].kind == rs::Item::husk);
         CHECK(items(s)[0].stamp.ms == 3 && items(s)[0].keep_until == 500);
         s.sweep(500);
-        CHECK(s.usage(0).used == 0 && items(s).empty());
+        CHECK(s.usage().used == 0 && items(s).empty());
     }
 }
 
@@ -624,8 +623,8 @@ void husk_order() {
         CHECK(left.incarnation == created && left.stamp == v2.stamp && left.keep_until == 500);
         CHECK(left.value.empty() && left.expires == 0);
         CHECK(s->read("s", "k", 10).status == missing);
-        CHECK(s->usage(0).used == rs::tombstone_cost(1, 1));
-        CHECK(s->usage(0).records == 0 && s->usage(0).tombstones == 1 && s->tombstone_count() == 1);
+        CHECK(s->usage().used == rs::tombstone_cost(1, 1));
+        CHECK(s->usage().records == 0 && s->usage().tombstones == 1 && s->tombstone_count() == 1);
     }
     {
         // A later version of the same incarnation takes the husk's place.
@@ -633,7 +632,7 @@ void husk_order() {
         const auto s = held_by(list);
         CHECK(every_order(list) == snapshot(*s) && items(*s).size() == 1);
         CHECK(s->read("s", "k", 10).value == "three" && s->read("s", "k", 10).version == 3);
-        CHECK(s->usage(0).used == rs::record_cost(1, 1, 5) && s->tombstone_count() == 0);
+        CHECK(s->usage().used == rs::record_cost(1, 1, 5) && s->tombstone_count() == 0);
     }
     {
         // So does a later incarnation.
@@ -647,7 +646,7 @@ void husk_order() {
         const std::vector<rs::Item> list = {husk_item("s", "k", 1, 7, 500), record_item("s", "k", "old", 1, 1)};
         const auto s = held_by(list);
         CHECK(every_order(list) == snapshot(*s) && items(*s).size() == 1);
-        CHECK(s->read("s", "k", 10).status == missing && s->usage(0).records == 0);
+        CHECK(s->read("s", "k", 10).status == missing && s->usage().records == 0);
         CHECK(items(*s)[0].kind == rs::Item::husk && items(*s)[0].stamp.ms == 7);
     }
     {
@@ -658,12 +657,12 @@ void husk_order() {
             const auto s = held_by(list);
             CHECK(every_order(list) == snapshot(*s) && items(*s).size() == 1);
             CHECK(items(*s)[0].kind == rs::Item::tombstone && items(*s)[0].keep_until == 300);
-            CHECK(s->usage(0).used == rs::tombstone_cost(1, 1));
+            CHECK(s->usage().used == rs::tombstone_cost(1, 1));
         }
         const std::vector<rs::Item> list = {husk_item("s", "k", 1, 7, 500), tomb_item("s", "k", 5, 300)};
         const auto s = held_by(list);
         CHECK(every_order(list) == snapshot(*s) && items(*s).size() == 2 && s->tombstone_count() == 2);
-        CHECK(s->usage(0).used == 2 * rs::tombstone_cost(1, 1));
+        CHECK(s->usage().used == 2 * rs::tombstone_cost(1, 1));
     }
     {
         // And so does a context tombstone.
@@ -672,7 +671,7 @@ void husk_order() {
             const auto s = held_by(list);
             CHECK(every_order(list) == snapshot(*s) && items(*s).size() == 1);
             CHECK(items(*s)[0].kind == rs::Item::context_tombstone);
-            CHECK(s->usage(0).used == rs::touch_cost(1));
+            CHECK(s->usage().used == rs::touch_cost(1));
         }
         const std::vector<rs::Item> list = {husk_item("s", "k", 1, 7, 500), context_tomb_item("s", 5, 300)};
         CHECK(every_order(list).size() == 2);
@@ -683,7 +682,7 @@ void husk_order() {
                                             husk_item("s", "k", 1, 7, 400)};
         const auto s = held_by(list);
         CHECK(every_order(list) == snapshot(*s) && items(*s).size() == 1);
-        CHECK(items(*s)[0].keep_until == 500 && s->usage(0).used == rs::tombstone_cost(1, 1));
+        CHECK(items(*s)[0].keep_until == 500 && s->usage().used == rs::tombstone_cost(1, 1));
     }
     {
         // Of two husks of different versions the later stays, and nothing of
@@ -702,7 +701,7 @@ void husk_order() {
         const auto s = held_by(list);
         CHECK(every_order(list) == snapshot(*s) && items(*s).size() == 2);
         CHECK(s->read("s", "k", 10).status == missing);
-        CHECK(s->usage(0).used == rs::tombstone_cost(1, 1) + rs::touch_cost(1));
+        CHECK(s->usage().used == rs::tombstone_cost(1, 1) + rs::touch_cost(1));
     }
 }
 
@@ -726,24 +725,24 @@ void passed_husks_cover_nothing() {
     CHECK(s.tombstone_count() == 1);  // check changes nothing
     CHECK(s.merge(record_item("s", "k", "v", 1, 3), 110) == ok);
     CHECK(s.read("s", "k", 110).value == "v" && s.tombstone_count() == 0);
-    CHECK(s.usage(0).used == rs::record_cost(1, 1, 1));
+    CHECK(s.usage().used == rs::record_cost(1, 1, 1));
     // An older husk is not held back by a newer one that has passed.
     rs::Store h(cfg());
     CHECK(h.merge(husk_item("s", "k", 1, 12, 100), 10) == ok);
     CHECK(h.merge(husk_item("s", "k", 1, 5, 300), 100) == ok);
     CHECK(items(h).size() == 1 && items(h)[0].stamp.ms == 5 && items(h)[0].keep_until == 300);
-    CHECK(h.usage(0).used == rs::tombstone_cost(1, 1) && h.tombstone_count() == 1);
+    CHECK(h.usage().used == rs::tombstone_cost(1, 1) && h.tombstone_count() == 1);
     // sweep frees it.
     h.sweep(299);
     CHECK(h.tombstone_count() == 1);
     h.sweep(300);
-    CHECK(items(h).empty() && h.usage(0).used == 0);
+    CHECK(items(h).empty() && h.usage().used == 0);
     // A local create takes the place of a passed husk as of one in force.
     rs::Store l(cfg());
     CHECK(l.merge(husk_item("s", "k", 1, 5, 100), 10) == ok);
     CHECK(l.apply(op(C, "s", "k", "late", 900, 4), 100) == ok);
     CHECK(l.read("s", "k", 100).value == "late" && l.tombstone_count() == 0);
-    CHECK(l.usage(0).used == rs::record_cost(1, 1, 4));
+    CHECK(l.usage().used == rs::record_cost(1, 1, 4));
 }
 
 // Local operations on a key that holds a husk.
@@ -767,7 +766,7 @@ void husk_and_local_operations() {
     CHECK(s.check(op(C, "s", "k", "x", 900, 24), 10) == ok);
     CHECK(s.apply(op(C, "s", "k", "x", 900, 24), 10, &version) == ok && version == 1);
     CHECK(s.read("s", "k", 10).value == "x" && s.tombstone_count() == 0);
-    CHECK(s.usage(0).used == rs::record_cost(1, 1, 1) && s.usage(0).records == 1);
+    CHECK(s.usage().used == rs::record_cost(1, 1, 1) && s.usage().records == 1);
     // A store that merges the result holds the same.
     rs::Store m(cfg());
     CHECK(m.merge(husk_item("s", "k", 2, 20, 500), 10) == ok);
@@ -782,24 +781,24 @@ void husk_and_local_operations() {
     CHECK(x.apply(op(X, "s", "", "", 0, 8), 10) == invalid);  // not newer than what is held
     CHECK(x.apply(op(X, "s", "", "", 0, 9), 10) == ok);
     CHECK(items(x).size() == 1 && items(x)[0].kind == rs::Item::context_tombstone);
-    CHECK(items(x)[0].keep_until == 700 && x.usage(0).used == rs::touch_cost(1));
-    CHECK(x.usage(0).tombstones == 1);
+    CHECK(items(x)[0].keep_until == 700 && x.usage().used == rs::touch_cost(1));
+    CHECK(x.usage().tombstones == 1);
 
-    // The husk gives its bytes to the record created in its place: a class
+    // The husk gives its bytes to the record created in its place: a budget
     // that holds exactly one record takes the create. With a second husk in
-    // the class it does not fit, and nothing changes.
+    // the budget it does not fit, and nothing changes.
     rs::Store t(tight(rs::record_cost(1, 1, 1)));
     CHECK(t.merge(husk_item("t", "k", 1, 3, 500), 10) == ok);
     CHECK(t.merge(husk_item("t", "j", 1, 3, 500), 10) == ok);
     const auto full = snapshot(t);
     CHECK(t.check(op(C, "t", "k", "v", 900, 5), 10) == no_room);
-    CHECK(t.apply(op(C, "t", "k", "v", 900, 5), 10) == no_room && t.usage(0).refused == 1);
-    CHECK(snapshot(t) == full && t.usage(0).used == 2 * rs::tombstone_cost(1, 1));
+    CHECK(t.apply(op(C, "t", "k", "v", 900, 5), 10) == no_room && t.usage().refused == 1);
+    CHECK(snapshot(t) == full && t.usage().used == 2 * rs::tombstone_cost(1, 1));
     rs::Store one(tight(rs::record_cost(1, 1, 1)));
     CHECK(one.merge(husk_item("t", "k", 1, 3, 500), 10) == ok);
     CHECK(one.check(op(C, "t", "k", "v", 900, 5), 10) == ok);
     CHECK(one.apply(op(C, "t", "k", "v", 900, 5), 10) == ok);
-    CHECK(one.usage(0).used == one.usage(0).limit && one.usage(0).refused == 0);
+    CHECK(one.usage().used == one.usage().limit && one.usage().refused == 0);
 }
 
 // A record that was updated to a short expiry and swept stays gone, also
@@ -818,8 +817,8 @@ void shortened_update_stays() {
     CHECK(left.size() == 1 && left[0].kind == rs::Item::husk && left[0].key == "k");
     CHECK(left[0].version == 2 && left[0].incarnation == (rs::Stamp{1, 0, 1}));
     CHECK(left[0].stamp == (rs::Stamp{2, 0, 1}) && left[0].keep_until == 120);
-    CHECK(s.usage(0).used == rs::tombstone_cost(1, 1) && s.usage(0).records == 0);
-    CHECK(s.usage(0).tombstones == 1);
+    CHECK(s.usage().used == rs::tombstone_cost(1, 1) && s.usage().records == 0);
+    CHECK(s.usage().tombstones == 1);
     CHECK(s.merge(first[0], 20) == ok && s.read("s", "k", 20).status == missing);
     // A later incarnation, created on a store that never held the key.
     CHECK(s.merge(record_item("s", "k", "again", 1, 7, 30), 20) == ok);
@@ -830,7 +829,7 @@ void shortened_update_stays() {
     CHECK(left.size() == 1 && left[0].kind == rs::Item::husk && left[0].version == 1);
     CHECK(left[0].stamp.ms == 7 && left[0].keep_until == 130);
     CHECK(s.merge(first[0], 30) == ok);
-    CHECK(s.read("s", "k", 30).status == missing && s.usage(0).records == 0);
+    CHECK(s.read("s", "k", 30).status == missing && s.usage().records == 0);
     s.sweep(30);
     CHECK(s.read("s", "k", 30).status == missing && snapshot(s).size() == 1);
 
@@ -848,7 +847,7 @@ void shortened_update_stays() {
         CHECK(m.read("s", "k", 15).value == "again");
         m.sweep(40);
         CHECK(m.merge(v1, 40) == ok && m.merge(v2, 40) == ok);
-        CHECK(m.read("s", "k", 40).status == missing && m.usage(0).records == 0);
+        CHECK(m.read("s", "k", 40).status == missing && m.usage().records == 0);
     }
 
     // Two stores that swept at different times hold the same husk with
@@ -864,7 +863,7 @@ void shortened_update_stays() {
     early.sweep(149);
     CHECK(early.tombstone_count() == 1);
     early.sweep(150);
-    CHECK(items(early).empty() && early.usage(0).used == 0);
+    CHECK(items(early).empty() && early.usage().used == 0);
 }
 
 // A context touched to a short expiry and swept stays gone: every record the
@@ -877,18 +876,18 @@ void shortened_touch_stays() {
     const std::vector<rs::Item> original = items(lagging);
     CHECK(s.apply(op(T, "s", "", "", 20, 3), 10) == ok);
     s.sweep(19);
-    CHECK(s.usage(0).records == 2 && s.tombstone_count() == 0);
+    CHECK(s.usage().records == 2 && s.tombstone_count() == 0);
     s.sweep(20);
     const std::vector<rs::Item> left = items(s);
     CHECK(left.size() == 2 && left[0].kind == rs::Item::husk && left[1].kind == rs::Item::husk);
     CHECK(left[0].key == "j" && left[0].stamp.ms == 2 && left[0].keep_until == 120);
     CHECK(left[1].key == "k" && left[1].stamp.ms == 1 && left[1].keep_until == 120);
-    CHECK(s.usage(0).used == 2 * rs::tombstone_cost(1, 1) && s.usage(0).records == 0);
-    CHECK(s.usage(0).tombstones == 2);
+    CHECK(s.usage().used == 2 * rs::tombstone_cost(1, 1) && s.usage().records == 0);
+    CHECK(s.usage().tombstones == 2);
     const auto held = snapshot(s);
     copy(lagging, s, 20);
     CHECK(s.read("s", "k", 20).status == missing && s.read("s", "j", 20).status == missing);
-    CHECK(s.usage(0).records == 0 && snapshot(s) == held);
+    CHECK(s.usage().records == 0 && snapshot(s) == held);
     // The husks travel like any other item and end the records elsewhere.
     copy(s, lagging, 20);
     CHECK(lagging.read("s", "k", 20).status == missing && lagging.read("s", "j", 20).status == missing);
@@ -906,19 +905,19 @@ void shortened_touch_stays() {
     const std::vector<rs::Item> beside = items(d);
     CHECK(beside.size() == 3 && beside[0].kind == rs::Item::touch);
     CHECK(beside[1].kind == rs::Item::husk && beside[1].key == "j" && beside[1].keep_until == 120);
-    CHECK(d.usage(0).used == rs::record_cost(1, 1, 4) + rs::tombstone_cost(1, 1));
+    CHECK(d.usage().used == rs::record_cost(1, 1, 4) + rs::tombstone_cost(1, 1));
     for (const rs::Item& i : original) CHECK(d.merge(i, 20) == ok);
     CHECK(d.read("s", "j", 20).status == missing && d.read("s", "k", 20).value == "kept");
-    CHECK(d.usage(0).records == 1);
+    CHECK(d.usage().records == 1);
 
     // The expired touch of a context without records is dropped and leaves
     // nothing; one that has not expired stays and is charged.
     rs::Store t(cfg());
-    CHECK(t.merge(touch_item("s", 15, 3), 10) == ok && t.usage(0).used == rs::touch_cost(1));
+    CHECK(t.merge(touch_item("s", 15, 3), 10) == ok && t.usage().used == rs::touch_cost(1));
     t.sweep(14);
     CHECK(items(t).size() == 1 && items(t)[0].kind == rs::Item::touch);
     t.sweep(15);
-    CHECK(items(t).empty() && t.usage(0).used == 0);
+    CHECK(items(t).empty() && t.usage().used == 0);
     CHECK(t.merge(touch_item("s", 900, 3), 15) == ok);
     CHECK(t.merge(record_item("s", "k", "v", 1, 2, 20), 15) == ok);
     CHECK(t.merge(record_item("s", "j", "v", 1, 4, 20), 15) == ok);  // written after the touch
@@ -926,7 +925,7 @@ void shortened_touch_stays() {
     CHECK(items(t).size() == 3 && items(t)[0].kind == rs::Item::touch && items(t)[1].key == "j");
     CHECK(t.read("s", "k", 20).expires == 900);
     CHECK(t.merge(tomb_item("s", "k", 5, 500), 20) == ok);
-    CHECK(t.usage(0).used == 2 * rs::tombstone_cost(1, 1) + rs::touch_cost(1));
+    CHECK(t.usage().used == 2 * rs::tombstone_cost(1, 1) + rs::touch_cost(1));
 }
 
 // What dropping a touch in a sweep gives up. A touch shortens a context on
@@ -971,7 +970,7 @@ void swept_touch_misses_unseen() {
                 // The record the issuing store held is gone in either order.
                 if (!later_version) CHECK(s->read("s", "k", 20).status == missing);
                 for (const rs::Item& i : items(*s)) CHECK(i.kind != rs::Item::touch);
-                CHECK(s->usage(0).records == (sweep_first ? 1u : 0u));
+                CHECK(s->usage().records == (sweep_first ? 1u : 0u));
             }
         }
     }
@@ -998,8 +997,8 @@ void touch_leaves_expired_records() {
         CHECK(left[1].kind == rs::Item::husk && left[1].key == "j" && left[1].version == 1);
         CHECK(left[1].stamp.ms == 1 && left[1].keep_until == 125);
         CHECK(left[2].kind == rs::Item::record && left[2].key == "k");
-        CHECK(s.usage(0).used == rs::record_cost(1, 1, 2) + rs::tombstone_cost(1, 1));
-        CHECK(s.usage(0).records == 1 && s.usage(0).tombstones == 1);
+        CHECK(s.usage().used == rs::record_cost(1, 1, 2) + rs::tombstone_cost(1, 1));
+        CHECK(s.usage().records == 1 && s.usage().tombstones == 1);
         copy(s, peer, 25);
         CHECK(peer.read("s", "j", 25).status == missing && peer.read("s", "k", 25).expires == 900);
         CHECK(snapshot(peer) == snapshot(s) && same_usage(peer, s));
@@ -1046,8 +1045,8 @@ void expired_record_and_local_operations() {
     std::vector<rs::Item> left = items(s);
     CHECK(left.size() == 2 && left[0].kind == rs::Item::husk && left[0].key == "k");
     CHECK(left[0].version == 1 && left[0].stamp.ms == 1 && left[0].keep_until == 125);
-    CHECK(s.usage(0).used == rs::record_cost(1, 1, 5) + rs::tombstone_cost(1, 1));
-    CHECK(s.usage(0).records == 1 && s.usage(0).tombstones == 1);
+    CHECK(s.usage().used == rs::record_cost(1, 1, 5) + rs::tombstone_cost(1, 1));
+    CHECK(s.usage().records == 1 && s.usage().tombstones == 1);
     held = snapshot(s);
     CHECK(s.apply(op(U, "s", "k", "w", 900, 5), 25) == missing && snapshot(s) == held);
     // The same after a sweep, so the result does not depend on which came first.
@@ -1063,7 +1062,7 @@ void expired_record_and_local_operations() {
     CHECK(last.apply(op(T, "s", "", "", 20, 2), 10) == ok);
     CHECK(last.apply(op(U, "s", "k", "w", 900, 3), 25) == missing);
     CHECK(items(last).size() == 2 && items(last)[0].kind == rs::Item::touch);
-    CHECK(last.usage(0).used == rs::tombstone_cost(1, 1) + rs::touch_cost(1));
+    CHECK(last.usage().used == rs::tombstone_cost(1, 1) + rs::touch_cost(1));
 
     // A create over the expired record is a later incarnation and takes its
     // place: nothing else is left.
@@ -1071,7 +1070,7 @@ void expired_record_and_local_operations() {
     CHECK(c.apply(op(C, "s", "k", "v", 20, 1), 10) == ok);
     CHECK(c.apply(op(C, "s", "k", "again", 900, 3), 25) == ok);
     CHECK(items(c).size() == 1 && c.read("s", "k", 25).value == "again");
-    CHECK(c.usage(0).used == rs::record_cost(1, 1, 5) && c.tombstone_count() == 0);
+    CHECK(c.usage().used == rs::record_cost(1, 1, 5) && c.tombstone_count() == 0);
     // A create that had itself already expired stores nothing and leaves the
     // husk of the record it found.
     rs::Store e(cfg());
@@ -1079,14 +1078,14 @@ void expired_record_and_local_operations() {
     CHECK(e.apply(op(C, "s", "k", "again", 25, 3), 25) == ok);
     left = items(e);
     CHECK(left.size() == 1 && left[0].kind == rs::Item::husk && left[0].stamp.ms == 1);
-    CHECK(left[0].keep_until == 125 && e.usage(0).used == rs::tombstone_cost(1, 1));
+    CHECK(left[0].keep_until == 125 && e.usage().used == rs::tombstone_cost(1, 1));
     // One that is refused changes nothing.
     rs::Store f(tight(rs::record_cost(1, 1, 1)));
     CHECK(f.apply(op(C, "t", "k", "v", 20, 1), 10) == ok);
     held = snapshot(f);
     CHECK(f.apply(op(C, "t", "k", "longer", 900, 3), 25) == no_room);
     CHECK(f.apply(op(C, "t", "k", std::string(1025, 'x'), 900, 3), 25) == rs::Status::too_large);
-    CHECK(snapshot(f) == held && f.usage(0).used == f.usage(0).limit && f.usage(0).refused == 1);
+    CHECK(snapshot(f) == held && f.usage().used == f.usage().limit && f.usage().refused == 1);
 }
 
 // A lengthening update written on another store and not yet merged here
@@ -1141,7 +1140,7 @@ void sweep_grace() {
         CHECK(s->merge(record_item("s", "k", "v", 1, 3, 20), 10) == ok);
         CHECK(s->read("s", "k", 19).status == ok && s->read("s", "k", 20).status == missing);
         s->sweep(30);
-        CHECK(s->usage(0).records == 1 && s->tombstone_count() == 0);
+        CHECK(s->usage().records == 1 && s->tombstone_count() == 0);
         CHECK(s->read("s", "k", 30).status == missing);
     }
     CHECK(touched.merge(touch_item("s", 900, 4), 40) == ok);
@@ -1152,21 +1151,21 @@ void sweep_grace() {
     // No touch arrives.
     alone.sweep(50);
     alone.sweep(79);
-    CHECK(alone.usage(0).records == 1 && alone.tombstone_count() == 0);
+    CHECK(alone.usage().records == 1 && alone.tombstone_count() == 0);
     alone.sweep(90);
     const std::vector<rs::Item> left = items(alone);
     CHECK(left.size() == 1 && left[0].kind == rs::Item::husk && left[0].keep_until == 290);
-    CHECK(alone.usage(0).records == 0 && alone.usage(0).used == rs::tombstone_cost(1, 1));
+    CHECK(alone.usage().records == 0 && alone.usage().used == rs::tombstone_cost(1, 1));
     CHECK(alone.merge(touch_item("s", 900, 4), 90) == ok);  // too late: lost with the record
     CHECK(alone.read("s", "k", 90).status == missing);
     // The grace ends in the second it is over.
     rs::Store edge(c);
     CHECK(edge.merge(record_item("s", "k", "v", 1, 3, 20), 10) == ok);
     edge.sweep(80);
-    CHECK(edge.usage(0).records == 0 && items(edge)[0].keep_until == 280);
+    CHECK(edge.usage().records == 0 && items(edge)[0].keep_until == 280);
     // A local update does not wait.
     CHECK(local.apply(op(U, "s", "k", "w", 900, 5), 30) == missing);
-    CHECK(local.usage(0).records == 0 && items(local)[0].kind == rs::Item::husk);
+    CHECK(local.usage().records == 0 && items(local)[0].kind == rs::Item::husk);
     CHECK(items(local)[0].keep_until == 230);
     // A touch that has expired stays while its context holds a record, even
     // one that is only waiting out the grace, and goes with it.
@@ -1174,7 +1173,7 @@ void sweep_grace() {
     CHECK(both.merge(record_item("s", "k", "v", 1, 3, 900), 10) == ok);
     CHECK(both.merge(touch_item("s", 20, 4), 10) == ok);
     both.sweep(79);
-    CHECK(items(both).size() == 2 && both.usage(0).records == 1);
+    CHECK(items(both).size() == 2 && both.usage().records == 1);
     both.sweep(80);
     CHECK(items(both).size() == 1 && items(both)[0].kind == rs::Item::husk);
 }
@@ -1189,12 +1188,12 @@ void sweep_out_of_reach() {
     CHECK(s.apply(op(C, "s", "updated", "v", 900, 2), 10) == ok);
     CHECK(s.apply(op(U, "s", "updated", "w", 20, 3), 10) == ok);
     s.sweep(19, false);
-    CHECK(s.usage(0).records == 2);
+    CHECK(s.usage().records == 2);
     s.sweep(20, false);
     const std::vector<rs::Item> left = items(s);
     CHECK(left.size() == 1 && left[0].kind == rs::Item::husk && left[0].key == "updated");
     CHECK(left[0].version == 2 && left[0].keep_until == 120);
-    CHECK(s.usage(0).used == rs::tombstone_cost(1, 7) && s.usage(0).records == 0);
+    CHECK(s.usage().used == rs::tombstone_cost(1, 7) && s.usage().records == 0);
     // The other side kept the plain record alive with a touch.
     CHECK(s.merge(touch_item("s", 900, 9), 20) == ok);
     CHECK(s.merge(record_item("s", "plain", "v", 1, 1, 20), 20) == ok);
@@ -1210,7 +1209,7 @@ void sweep_out_of_reach() {
     const std::vector<rs::Item> original = items(t);
     CHECK(t.apply(op(T, "s", "", "", 20, 2), 10) == ok);
     t.sweep(20, false);
-    CHECK(items(t).empty() && t.usage(0).used == 0);
+    CHECK(items(t).empty() && t.usage().used == 0);
     CHECK(t.merge(original[0], 20) == ok && t.read("s", "k", 20).expires == 900);
     // With the peers in reach the same sweep leaves the husk.
     rs::Store u(cfg());
@@ -1228,7 +1227,7 @@ void sweep_out_of_reach() {
     CHECK(g.merge(record_item("s", "k", "v", 1, 3, 20), 10) == ok);
     CHECK(g.merge(tomb_item("s", "j", 4, 79), 10) == ok);
     g.sweep(79, false);
-    CHECK(g.usage(0).records == 1 && g.tombstone_count() == 0);
+    CHECK(g.usage().records == 1 && g.tombstone_count() == 0);
     g.sweep(80, false);
     CHECK(items(g).empty());
 }
@@ -1259,11 +1258,11 @@ void out_of_reach_ends_cover() {
         if (current) {
             CHECK(left.size() == 1 && left[0].kind == rs::Item::husk && left[0].stamp.ms == 7);
             CHECK(s.merge(first[0], 30) == ok && s.read("s", "k", 30).status == missing);
-            CHECK(s.usage(0).records == 0);
+            CHECK(s.usage().records == 0);
         } else {
             // Nothing is held for the key, and the shortened record is back
             // as it was before the update.
-            CHECK(left.empty() && s.usage(0).used == 0 && s.tombstone_count() == 0);
+            CHECK(left.empty() && s.usage().used == 0 && s.tombstone_count() == 0);
             CHECK(s.merge(first[0], 30) == ok);
             const rs::ReadResult back = s.read("s", "k", 30);
             CHECK(back.status == ok && back.value == "long" && back.version == 1 && back.expires == 900);
@@ -1291,7 +1290,7 @@ void out_of_reach_ends_cover() {
         left = items(d);
         CHECK(left.size() == (current ? 2u : 1u) && left[0].kind == rs::Item::tombstone);
         CHECK(d.merge(deleted[0], 30) == ok && d.read("s", "k", 30).status == missing);
-        CHECK(d.usage(0).records == 0);
+        CHECK(d.usage().records == 0);
     }
 }
 
@@ -1309,14 +1308,14 @@ void passed_tombstones_cover_nothing() {
         CHECK(s.tombstone_count() == 1);  // check changes nothing
         CHECK(s.apply(op(C, "s", "k", "late", 900, 4), 110) == ok);
         CHECK(s.read("s", "k", 110).value == "late" && s.tombstone_count() == 0);
-        CHECK(s.usage(0).used == rs::record_cost(1, 1, 4));
+        CHECK(s.usage().used == rs::record_cost(1, 1, 4));
     }
     {
         rs::Store s(cfg());
         CHECK(s.merge(tomb_item("s", "k", 5, 110), 10) == ok);
         CHECK(s.merge(record_item("s", "k", "old", 1, 3), 110) == ok);
         CHECK(s.read("s", "k", 110).value == "old" && s.tombstone_count() == 0);
-        CHECK(s.usage(0).used == rs::record_cost(1, 1, 3));
+        CHECK(s.usage().used == rs::record_cost(1, 1, 3));
     }
     {
         // An older tombstone is not held back by a newer one that has passed.
@@ -1325,7 +1324,7 @@ void passed_tombstones_cover_nothing() {
         CHECK(s.merge(tomb_item("s", "k", 5, 300), 100) == ok);
         const std::vector<rs::Item> held = items(s);
         CHECK(held.size() == 1 && held[0].stamp.ms == 5 && held[0].keep_until == 300);
-        CHECK(s.usage(0).used == rs::tombstone_cost(1, 1) && s.tombstone_count() == 1);
+        CHECK(s.usage().used == rs::tombstone_cost(1, 1) && s.tombstone_count() == 1);
     }
     {
         rs::Store s(cfg());
@@ -1350,7 +1349,7 @@ void passed_tombstones_cover_nothing() {
         CHECK(f.merge(context_tomb_item("s", 5, 300), 100) == ok);
         const std::vector<rs::Item> held = items(f);
         CHECK(held.size() == 1 && held[0].stamp.ms == 5 && held[0].keep_until == 300);
-        CHECK(f.usage(0).used == rs::touch_cost(1) && f.tombstone_count() == 1);
+        CHECK(f.usage().used == rs::touch_cost(1) && f.tombstone_count() == 1);
     }
 }
 
@@ -1437,8 +1436,9 @@ void bounds() {
     i.incarnation = i.stamp;  // a create never leaves a version above 1
     bad(i);
     i = record_item("m", "k", "v", 1, 5);
-    i.incarnation = rs::Stamp{4, 0, 1};  // an update never leaves version 1
-    bad(i);
+    i.incarnation = rs::Stamp{4, 0, 1};  // an update that kept the value leaves version 1
+    rs::Store kept(c);
+    CHECK(kept.merge(i, 10) == ok && kept.read("m", "k", 10).version == 1 && kept.merge_invalid() == 0);
     // A husk is held to what holds for the record it is of, without a value
     // or an expiry.
     const rs::Item husk = husk_item("m", "k", 2, 5, 500);
@@ -1464,8 +1464,8 @@ void bounds() {
     i.incarnation = i.stamp;
     bad(i);
     i = husk;
-    i.version = 1;
-    bad(i);
+    i.version = 1;  // the husk of a record an update kept the value of
+    CHECK(kept.merge(i, 10) == ok && kept.merge_invalid() == 0 && kept.read("m", "k", 10).status == missing);
     // Each of them at its limit is taken; for a stamp that is the last
     // millisecond of second now plus the tolerance.
     CHECK(s.merge(record_item("m", "a", "v", 1, 15999, 1015), 10) == ok);
@@ -1536,7 +1536,7 @@ void newest_stamp_held() {
     CHECK(h.merge(record_item("c", "a", "v", 1, 3), 10) == ok);
     CHECK(h.merge(tomb_item("c", "k", 80, 100), 10) == ok);
     h.sweep(100);
-    CHECK(h.tombstone_count() == 0 && h.usage(0).records == 1);
+    CHECK(h.tombstone_count() == 0 && h.usage().records == 1);
     CHECK(h.check(op(T, "c", "", "", 900, 50), 100) == invalid);
     CHECK(h.check(op(X, "c", "", "", 0, 80), 100) == invalid);
     CHECK(h.check(op(C, "c", "k", "x", 900, 50), 100) == ok);  // nothing is held for the key
@@ -1850,7 +1850,7 @@ size_t convergence_with_expiry(uint64_t seed, bool sync) {
     return gone.size();
 }
 
-// What the store's class 0 must be charged for what the store exports, and no
+// What the store's budget must be charged for what the store exports, and no
 // key may hold a record and a husk at once.
 void exact_accounting(const rs::Store& s) {
     uint64_t used = 0, records = 0, tombstones = 0;
@@ -1878,14 +1878,14 @@ void exact_accounting(const rs::Store& s) {
     }
     for (const std::string& context : touched)
         if (with_records.count(context) == 0) used += rs::touch_cost(context.size());
-    const rs::ClassUsage u = s.usage(0);
+    const rs::Usage u = s.usage();
     CONVERGE(u.used == used && u.used <= u.limit && u.records == records && u.tombstones == tombstones);
     CONVERGE(s.tombstone_count() == tombstones);
 }
 
 // Three stores while time moves: operations on records that have expired and
 // not been swept, sweeps with and without the peers in reach, single items
-// that arrive late and whole copies, in a roomy class or a tight one and with
+// that arrive late and whole copies, in a roomy budget or a tight one and with
 // or without a sweep grace. After every step the store's accounting is exact,
 // check had given the verdict of apply, no operation but a create made a
 // missing key readable, and what the store exports, given to a fresh store,

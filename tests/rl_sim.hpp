@@ -40,12 +40,13 @@
 #include "rs_check.hpp"
 #include "rs_store.hpp"
 
-// One class of 1 MiB with values up to 4096 bytes, the name as binding.
+// A budget of 1 MiB with values up to 4096 bytes, the name as binding.
 inline rl::StoreSpec plain(const std::string& name) {
     rl::StoreSpec spec;
     spec.name = name;
     spec.config.binding = name;
-    spec.config.classes = {rs::ClassConfig{"main", uint64_t{1} << 20, 4096}};
+    spec.config.budget = uint64_t{1} << 20;
+    spec.config.max_value = 4096;
     spec.config.tombstone_seconds = 3600;
     return spec;
 }

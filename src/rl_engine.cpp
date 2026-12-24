@@ -95,21 +95,11 @@ std::array<uint64_t, 7> shape_of(const rs::Config& c) {
     shape[0] = hashed(bytes);
 
     bytes.clear();
-    for (const rs::ClassConfig& k : c.classes) {
-        put_text(bytes, k.name);
-        put(bytes, k.bytes, 8);
-        put(bytes, k.max_value, 8);
-    }
+    put(bytes, c.budget, 8);
     shape[1] = hashed(bytes);
 
     bytes.clear();
-    std::vector<std::pair<std::string, unsigned>> rules = c.contexts;
-    std::sort(rules.begin(), rules.end());
-    for (const auto& rule : rules) {
-        put_text(bytes, rule.first);
-        put(bytes, rule.second, 8);
-    }
-    put(bytes, c.default_class, 8);
+    put(bytes, c.max_value, 8);
     shape[2] = hashed(bytes);
 
     bytes.clear();
@@ -190,9 +180,7 @@ Impl::Impl(NodeSpec given, Host& h, Now now)
         // peer. A node that is the only member has no peer to differ from.
         if (c.clock_tolerance == 0 && !peers.empty()) continue;
         sound[i] = true;
-        uint64_t largest = 0;
-        for (const rs::ClassConfig& k : c.classes) largest = std::max<uint64_t>(largest, k.max_value);
-        stores[i].item_max = min_item + uint64_t{c.max_context} + c.max_key + largest;
+        stores[i].item_max = min_item + uint64_t{c.max_context} + c.max_key + c.max_value;
         frame_limit = std::max(frame_limit, std::max<uint64_t>(spec.chunk_bytes, stores[i].item_max) + 64);
     }
 
@@ -202,12 +190,9 @@ Impl::Impl(NodeSpec given, Host& h, Now now)
         if (!sound[i]) continue;
         Hosted& s = stores[i];
         const rs::Config& c = spec.stores[i].config;
-        uint64_t budget = 0;
-        for (const rs::ClassConfig& k : c.classes)
-            budget = k.bytes > UINT64_MAX - budget ? UINT64_MAX : budget + k.bytes;
         s.usage.allowance = spec.stores[i].link_allowance
                                 ? spec.stores[i].link_allowance
-                                : std::max<uint64_t>(uint64_t{1} << 20, budget / 8);
+                                : std::max<uint64_t>(uint64_t{1} << 20, c.budget / 8);
         s.usage.fixed = fixed;
         // Beside the fixed part there must be room for two items.
         if (fixed > s.usage.allowance || 2 * s.item_max > s.usage.allowance - fixed) {

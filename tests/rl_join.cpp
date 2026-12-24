@@ -503,7 +503,7 @@ void splits() {
     }
     {   // a merge whose union does not fit: the round fails, a copy follows, and what one side deleted stays deleted
         for (uint64_t seed = 1; seed <= 20; ++seed) {
-            SimOptions o; o.chunk_bytes = 1024; o.stores[0].config.classes[0].bytes = 16384;
+            SimOptions o; o.chunk_bytes = 1024; o.stores[0].config.budget = 16384;
             Sim s(seed, o); s.start(1); s.start(2); s.settle();
             auto shared = s.create(1, "c", "shared", "v"); CHECK(s.settle() && shared->result == rl::Result::ok);
             for (int i = 0; i < 30; ++i) s.create(1, "c", "s" + std::to_string(i), "v");   // more deletes than one chunk carries
@@ -539,7 +539,7 @@ void splits() {
     {   // what the side that takes a copy wrote before it learned so: on both nodes or on neither
         unsigned tried = 0, kept = 0, given_up = 0;
         for (uint64_t after = 20; after <= 45; ++after) {
-            SimOptions o; o.chunk_bytes = 1024; o.stores[0].config.classes[0].bytes = 16384;
+            SimOptions o; o.chunk_bytes = 1024; o.stores[0].config.budget = 16384;
             Sim s(1, o); s.start(1); s.start(2); s.settle();
             s.create(1, "c", "both", "v1"); CHECK(s.settle());
             s.cut(1, 2); s.run(100);
@@ -998,7 +998,7 @@ void frames() {
         CHECK(types(sent) == std::vector<Type>({Type::xbegin, Type::xchunk, Type::xend}) && sent[0].code == 2 && sent[2].count == 1);
     }
     {   // a write the store has no room for, with no round running: the two are put in step again by a copy
-        SimOptions o; o.stores[0].config.classes[0].bytes = 16384;
+        SimOptions o; o.stores[0].config.budget = 16384;
         Solo p(o); p.link(2, 0x03); p.empty_stream(1); p.drain();
         CHECK(p.s.state(1) == State::serving && p.engine().idle());
         unsigned held = 0;

@@ -2,12 +2,10 @@
 #include "rs_store.hpp"
 
 #include <algorithm>
-#include <deque>
 #include <functional>
 #include <iterator>
 #include <limits>
 #include <mutex>
-#include <set>
 #include <shared_mutex>
 #include <tuple>
 #include <utility>
@@ -37,37 +35,25 @@ int64_t saturating_add(int64_t a, int64_t b) {
 
 Status Store::validate(const Config& c) {
     if (c.binding.empty() || c.binding.size() > 255) return Status::invalid;
-    if (c.classes.empty()) return Status::invalid;
+    if (c.budget == 0 || c.max_value == 0) return Status::invalid;
     // Half of the retention is the unit the caller's freshness rule is stated
     // in, and the sweep grace must end well inside it.
     if (c.tombstone_seconds < 2) return Status::invalid;
     if (2 * uint64_t{c.sweep_grace} >= static_cast<uint64_t>(c.tombstone_seconds)) return Status::invalid;
     if (c.clock_tolerance < 0) return Status::invalid;
     if (c.max_lifetime == 0) return Status::invalid;
-    if (c.default_class >= c.classes.size()) return Status::invalid;
     // The encoder keeps context and key lengths in 16 bits.
     constexpr uint32_t width = 65535;
     if (c.max_context == 0 || c.max_context > width) return Status::invalid;
     if (c.max_key == 0 || c.max_key > width) return Status::invalid;
-    for (const auto& k : c.classes) {
-        if (k.bytes == 0) return Status::invalid;
-        // The largest record must stay decodable.
-        if (uint64_t{c.max_context} + c.max_key + k.max_value > max_item) return Status::invalid;
-    }
-    std::set<std::string> names;
-    for (const auto& entry : c.contexts) {
-        if (entry.second >= c.classes.size()) return Status::invalid;
-        if (!names.insert(entry.first).second) return Status::invalid;
-    }
+    // The largest record must stay decodable.
+    if (uint64_t{c.max_context} + c.max_key + c.max_value > max_item) return Status::invalid;
     return Status::ok;
 }
 
-Store::Store(Config c) : config_(std::move(c)), usage_(config_.classes.size()) {
-    for (const auto& entry : config_.contexts) class_by_context_.emplace(entry.first, entry.second);
-    for (size_t i = 0; i < usage_.size(); ++i) usage_[i].limit = config_.classes[i].bytes;
-}
+Store::Store(Config c) : config_(std::move(c)) { usage_.limit = config_.budget; }
 
-bool Store::ClassCounters::take(uint64_t bytes) {
+bool Store::Counters::take(uint64_t bytes) {
     uint64_t now_used = used.load(std::memory_order_relaxed);
     do {
         if (now_used > limit || bytes > limit - now_used) return false;
@@ -99,11 +85,6 @@ void Store::Ledger::commit() {
     counters_.records.fetch_add(static_cast<uint64_t>(records), std::memory_order_relaxed);
     counters_.tombstones.fetch_add(static_cast<uint64_t>(tombstones), std::memory_order_relaxed);
     bytes_ = reserved_ = records = tombstones = 0;
-}
-
-unsigned Store::class_of(std::string_view context) const {
-    auto it = class_by_context_.find(context);
-    return it == class_by_context_.end() ? config_.default_class : it->second;
 }
 
 // The hash only picks a lock. A context is still found by its exact bytes.
@@ -187,7 +168,6 @@ void Store::drop_husk(Context& c, std::string_view context, std::string_view key
 
 Store::Decision Store::decide(const Stripe& s, const Op& op, int64_t now) const {
     Decision d;
-    d.cls = class_of(op.context);
     // Malformed input first.
     const bool keyed = op.kind == Op::create || op.kind == Op::update || op.kind == Op::remove;
     if (!keyed && op.kind != Op::remove_context && op.kind != Op::touch) return d;
@@ -195,12 +175,19 @@ Store::Decision Store::decide(const Stripe& s, const Op& op, int64_t now) const 
     if (keyed && (op.key.empty() || op.key.size() > config_.max_key)) return d;
     const bool sets_expiry = op.kind == Op::create || op.kind == Op::update || op.kind == Op::touch;
     if (sets_expiry && op.expires > saturating_add(now, config_.max_lifetime)) return d;
+    // keep_value and keep_expiry are for an update, one at a time: both
+    // would change nothing.
+    if (op.keep_value || op.keep_expiry) {
+        if (op.kind != Op::update || (op.keep_value && op.keep_expiry)) return d;
+        if (op.keep_value && !op.value.empty()) return d;
+        if (op.keep_expiry && op.expires != 0) return d;
+    }
 
     const auto entry = s.contexts.find(op.context);
     const Context* c = entry == s.contexts.end() ? nullptr : &entry->second;
-    // Other stripes change the class while this one is held, so this answers
+    // Other stripes change the budget while this one is held, so this answers
     // for the moment it is asked. apply settles it by reserving.
-    const ClassCounters& u = usage_[d.cls];
+    const Counters& u = usage_;
     const auto fits = [&u](uint64_t added, uint64_t released) {
         if (added <= released) return true;
         const uint64_t used = u.used.load(std::memory_order_relaxed);
@@ -255,7 +242,7 @@ Store::Decision Store::decide(const Stripe& s, const Op& op, int64_t now) const 
             d.status = Status::exists;
             return d;
         }
-        if (op.value.size() > config_.classes[d.cls].max_value) {
+        if (op.value.size() > config_.max_value) {
             d.status = Status::too_large;
             return d;
         }
@@ -264,6 +251,7 @@ Store::Decision Store::decide(const Stripe& s, const Op& op, int64_t now) const 
             d.leave_husk = d.found != nullptr;  // the expired record found still leaves its husk
             return d;
         }
+        d.expires = op.expires;
         d.new_cost = record_cost(op.context.size(), op.key.size(), op.value.size());
         // An expired record would leave its husk, and the new record, a later
         // incarnation, would take that husk's place at once: it goes whole.
@@ -284,17 +272,22 @@ Store::Decision Store::decide(const Stripe& s, const Op& op, int64_t now) const 
         d.status = Status::conflict;
         return d;
     }
-    if (d.found->version == std::numeric_limits<int32_t>::max()) return d;  // invalid: would wrap
-    if (op.value.size() > config_.classes[d.cls].max_value) {
+    // Without a value the record keeps its value and its version; the new
+    // value stamp alone puts it after the one it replaces. A version that
+    // would wrap is invalid.
+    if (!op.keep_value && d.found->version == std::numeric_limits<int32_t>::max()) return d;
+    const size_t value_size = op.keep_value ? d.found->value.size() : op.value.size();
+    if (value_size > config_.max_value) {
         d.status = Status::too_large;
         return d;
     }
-    d.new_cost = record_cost(op.context.size(), op.key.size(), op.value.size());
+    d.expires = op.keep_expiry ? effective_expires(*c, *d.found) : op.expires;
+    d.new_cost = record_cost(op.context.size(), op.key.size(), value_size);
     d.drop_old = true;
     const bool room = fits(d.new_cost, d.old_cost + d.touch_credit);
     d.status = room ? Status::ok : Status::no_room;
     d.store = room;
-    d.version = d.found->version + 1;
+    d.version = op.keep_value ? d.found->version : d.found->version + 1;
     return d;
 }
 
@@ -320,14 +313,15 @@ Status Store::validate_item(const Item& item, int64_t now) const {
     if (versioned) {
         // A husk has the version and stamps of the record it is of.
         if (item.version < 1 || item.stamp < item.incarnation) return Status::invalid;
-        // A create leaves version 1 at the incarnation; every update raises both.
-        if ((item.version == 1) != (item.stamp == item.incarnation)) return Status::invalid;
+        // A create leaves version 1 at the incarnation. Every update takes a
+        // later value stamp, and raises the version unless it keeps the value.
+        if (item.version > 1 && item.stamp == item.incarnation) return Status::invalid;
     } else if (item.version != 0 || !item.incarnation.zero()) {
         return Status::invalid;
     }
     if (item.kind == Item::record) {
         if (item.keep_until != 0) return Status::invalid;
-        if (item.value.size() > config_.classes[class_of(item.context)].max_value) return Status::invalid;
+        if (item.value.size() > config_.max_value) return Status::invalid;
         return item.expires > lifetime ? Status::invalid : Status::ok;
     }
     if (!item.value.empty()) return Status::invalid;
@@ -357,11 +351,6 @@ ReadResult Store::read(std::string_view context, std::string_view key, int64_t n
     const Record& r = it->second;
     const int64_t expires = effective_expires(entry->second, r);
     if (expires <= now) return out;
-    if (tag_of(context, key, r) != r.tag) {
-        corrupt_.fetch_add(1, std::memory_order_relaxed);
-        out.status = Status::corrupt;
-        return out;
-    }
     out.status = Status::ok;
     out.version = r.version;
     out.expires = expires;
@@ -380,11 +369,11 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version, bool* stored) {
     Stripe& s = stripe_of(op.context);
     std::unique_lock lock(s.mutex);
     const Decision d = decide(s, op, now);
-    ClassCounters& u = usage_[d.cls];
+    Counters& u = usage_;
     Ledger ledger(u);  // committed before the lock is released
     Status status = d.status;
     if (status == Status::ok && op.kind == Op::remove_context) {
-        // The class may have filled from another stripe since decide looked.
+        // The budget may have filled from another stripe since decide looked.
         if (drop_context(s, op, now, ledger)) return Status::ok;
         status = Status::no_room;
     }
@@ -416,6 +405,7 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version, bool* stored) {
     drop_passed(c, op.context, &op.key, now, ledger);
     // d.found dies with the erase below, so keep what the new record inherits.
     const Stamp incarnation = op.kind == Op::update ? d.found->incarnation : op.stamp;
+    std::string value = op.keep_value ? d.found->value : op.value;
     if (d.drop_old) {
         c.records.erase(op.key);  // present whenever drop_old is set
         ledger.release(d.old_cost);
@@ -438,9 +428,9 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version, bool* stored) {
     }
     if (d.store) {
         Record r;
-        r.value = op.value;
+        r.value = std::move(value);
         r.version = d.version;
-        r.expires = op.expires;
+        r.expires = d.expires;
         r.incarnation = incarnation;
         r.stamp = op.stamp;
         r.tag = tag_of(op.context, op.key, r);
@@ -459,12 +449,11 @@ Prepared Store::prepare(const Op& op, int64_t now) {
     if (op.kind == Op::touch) return out;  // a touch asks nobody: it is applied
     Stripe& s = stripe_of(op.context);
     // Nothing the lock guards changes, so the shared lock is enough. The bytes
-    // are taken from the class counters, which no lock guards.
+    // are taken from the budget's counters, which no lock guards.
     std::shared_lock lock(s.mutex);
     const Decision d = decide(s, op, now);
     out.status = d.status;
-    out.hold.cls = d.cls;
-    if (d.status == Status::no_room) usage_[d.cls].refused.fetch_add(1, std::memory_order_relaxed);
+    if (d.status == Status::no_room) usage_.refused.fetch_add(1, std::memory_order_relaxed);
     if (d.status != Status::ok) return out;
     if (op.kind == Op::create && !d.store) return out;  // already expired: nothing to store
 
@@ -488,9 +477,9 @@ Prepared Store::prepare(const Op& op, int64_t now) {
     } else {
         item.kind = Item::record;
         item.key = op.key;
-        item.value = op.value;
+        item.value = op.keep_value ? d.found->value : op.value;
         item.version = d.version;
-        item.expires = op.expires;
+        item.expires = d.expires;
         item.incarnation = op.kind == Op::update ? d.found->incarnation : op.stamp;
     }
     out.status = hold_for(c, item, now, out.hold);
@@ -538,8 +527,10 @@ Status Store::accept(Op::Kind kind, const Item& item, int64_t now, Hold& hold) {
             return Status::missing;
         } else if (kind == Op::update) {
             // A record's version is at least 1, so the subtraction cannot wrap.
-            if (!(held->incarnation == item.incarnation) || held->version != item.version - 1)
-                return Status::conflict;
+            // An update that kept the value kept the version too.
+            const bool next = held->version == item.version - 1;
+            const bool kept = held->version == item.version && held->stamp < item.stamp;
+            if (!(held->incarnation == item.incarnation) || !(next || kept)) return Status::conflict;
         } else if (item.stamp < held->incarnation) {
             return Status::conflict;
         }
@@ -548,11 +539,10 @@ Status Store::accept(Op::Kind kind, const Item& item, int64_t now, Hold& hold) {
 }
 
 Status Store::hold_for(const Context* c, const Item& item, int64_t now, Hold& hold) {
-    hold.cls = class_of(item.context);
     hold.bytes = 0;
     const uint64_t bytes = need(c, item, now);
     if (bytes == 0) return Status::ok;
-    ClassCounters& u = usage_[hold.cls];
+    Counters& u = usage_;
     if (!u.take(bytes)) {
         u.refused.fetch_add(1, std::memory_order_relaxed);
         return Status::no_room;
@@ -565,10 +555,9 @@ Status Store::hold_for(const Context* c, const Item& item, int64_t now, Hold& ho
 void Store::release(Hold& hold) {
     const uint64_t bytes = hold.bytes;
     hold.bytes = 0;
-    if (bytes == 0 || hold.cls >= usage_.size()) return;
-    ClassCounters& u = usage_[hold.cls];
-    u.used.fetch_sub(bytes, std::memory_order_relaxed);
-    u.held.fetch_sub(bytes, std::memory_order_relaxed);
+    if (bytes == 0) return;
+    usage_.used.fetch_sub(bytes, std::memory_order_relaxed);
+    usage_.held.fetch_sub(bytes, std::memory_order_relaxed);
 }
 
 // This follows merge and merge_item step by step, and must be kept in step
@@ -762,8 +751,8 @@ void Store::settle_touch(Context& c, std::string_view context, Ledger& ledger) {
     const bool empty = c.records.empty();
     if (empty == c.touch->charged) return;
     // Charging follows the removal of the context's last record, which freed at
-    // least this much in the same class and the same ledger, so the class never
-    // goes over its limit.
+    // least this much in the same ledger, so the budget never goes over its
+    // limit.
     if (empty) {
         ledger.add(touch_cost(context.size()));
     } else {
@@ -844,23 +833,21 @@ void Store::sweep_context(Context& c, const std::string& context, int64_t now, b
 }
 
 void Store::sweep(int64_t now, bool peers_current) {
-    // One ledger per class, committed before each stripe's lock is released.
-    std::deque<Ledger> ledgers;
-    for (ClassCounters& u : usage_) ledgers.emplace_back(u);
+    // One ledger, committed before each stripe's lock is released.
+    Ledger ledger(usage_);
     for (Stripe& s : stripes_) {
         std::unique_lock lock(s.mutex);
         for (auto entry = s.contexts.begin(); entry != s.contexts.end();) {
-            sweep_context(entry->second, entry->first, now, peers_current, ledgers[class_of(entry->first)]);
+            sweep_context(entry->second, entry->first, now, peers_current, ledger);
             entry = entry->second.empty() ? s.contexts.erase(entry) : std::next(entry);
         }
-        for (Ledger& ledger : ledgers) ledger.commit();
+        ledger.commit();
     }
 }
 
-ClassUsage Store::usage(unsigned class_index) const {
-    ClassUsage out;
-    if (class_index >= usage_.size()) return out;
-    const ClassCounters& u = usage_[class_index];
+Usage Store::usage() const {
+    Usage out;
+    const Counters& u = usage_;
     out.used = u.used.load(std::memory_order_relaxed);
     out.limit = u.limit;
     out.records = u.records.load(std::memory_order_relaxed);
@@ -870,17 +857,9 @@ ClassUsage Store::usage(unsigned class_index) const {
     return out;
 }
 
-uint64_t Store::records() const {
-    uint64_t total = 0;
-    for (const auto& u : usage_) total += u.records.load(std::memory_order_relaxed);
-    return total;
-}
+uint64_t Store::records() const { return usage_.records.load(std::memory_order_relaxed); }
 
-uint64_t Store::tombstone_count() const {
-    uint64_t total = 0;
-    for (const auto& u : usage_) total += u.tombstones.load(std::memory_order_relaxed);
-    return total;
-}
+uint64_t Store::tombstone_count() const { return usage_.tombstones.load(std::memory_order_relaxed); }
 
 uint64_t Store::corrupt_count() const { return corrupt_.load(std::memory_order_relaxed); }
 

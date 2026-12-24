@@ -44,7 +44,8 @@ constexpr int64_t now = 10;
 rs::Config cfg() {
     rs::Config c;
     c.binding = "b1";
-    c.classes = {{"a", 1 << 16, 1024}};
+    c.budget = 1 << 16;
+    c.max_value = 1024;
     c.tombstone_seconds = 100;
     c.sweep_grace = 0;
     return c;
@@ -100,9 +101,10 @@ void deliver(const std::string& wire, const rs::Config& c, rs::Store& to) {
     }
 }
 
-// A damaged record is refused by read, left out of the export, and so never
-// reaches another store, while the records beside it still do.
-void not_read_and_not_exported() {
+// A read does not check the tag: it returns what is stored. A damaged record
+// is left out of the export, and so never reaches another store, while the
+// records beside it still do.
+void read_but_not_exported() {
     const auto c = cfg();
     rs::Store a(c), b(c);
     CHECK(a.apply(create("ctx", "k1", "value-a", 1000), now) == rs::Status::ok);
@@ -114,12 +116,11 @@ void not_read_and_not_exported() {
     held(a, "ctx", "k1").value = "value-b";
 
     const auto read = a.read("ctx", "k1", now);
-    CHECK(read.status == rs::Status::corrupt);
-    CHECK(read.value.empty());
-    CHECK(a.corrupt_count() == 1);
+    CHECK(read.status == rs::Status::ok && read.value == "value-b");
+    CHECK(a.corrupt_count() == 0);
 
     CHECK(!exports_record(a, "ctx", "k1"));
-    CHECK(a.corrupt_count() == 2);  // the export found it too
+    CHECK(a.corrupt_count() == 1);  // the export found it
     CHECK(exports_record(a, "ctx", "other"));
     for (const auto& item : exported(a)) CHECK(item.value != "value-b");
 
@@ -131,7 +132,8 @@ void not_read_and_not_exported() {
     CHECK(b.merge_invalid() == 0);
 }
 
-// Whichever tagged field was altered, the record is neither read nor exported.
+// Whichever tagged field was altered, the record is read as stored and not
+// exported.
 void every_field() {
     const auto c = cfg();
     const std::function<void(rs::Store&)> damage[] = {
@@ -147,7 +149,7 @@ void every_field() {
         rs::Store a(c), b(c);
         CHECK(a.apply(create("ctx", "k", "value", 1000), now) == rs::Status::ok);
         alter(a);
-        CHECK(a.read("ctx", "k", now).status == rs::Status::corrupt);
+        CHECK(a.read("ctx", "k", now).status == rs::Status::ok && a.corrupt_count() == 0);
         CHECK(!exports_record(a, "ctx", "k"));
         CHECK(exported(a).empty());
         deliver(wire_of(a, c), c, b);
@@ -164,11 +166,12 @@ void repaired_by_a_sound_copy() {
     deliver(wire_of(a, c), c, b);
     CHECK(b.read("ctx", "k1", now).value == "value-a");
     const auto sound = wire_of(a, c);
-    const auto used = a.usage(0).used;
+    const auto used = a.usage().used;
 
     held(a, "ctx", "k1").value = "value-b";
-    CHECK(a.read("ctx", "k1", now).status == rs::Status::corrupt);
+    CHECK(a.read("ctx", "k1", now).value == "value-b");
     const auto found = a.corrupt_count();
+    CHECK(found == 0);
 
     deliver(wire_of(b, c), c, a);  // merge returned ok, not invalid
     CHECK(a.merge_invalid() == 0);
@@ -177,8 +180,8 @@ void repaired_by_a_sound_copy() {
     CHECK(read.status == rs::Status::ok && read.value == "value-a" && read.version == 1);
     CHECK(wire_of(a, c) == sound);
     CHECK(wire_of(a, c) == wire_of(b, c));
-    CHECK(a.usage(0).used == used);
-    CHECK(a.usage(0).records == 1);
+    CHECK(a.usage().used == used);
+    CHECK(a.usage().records == 1);
     CHECK(a.corrupt_count() == found + 1);  // sound again: nothing more is found
 
     // The same holds when the damage is in the expiry.
@@ -231,13 +234,30 @@ void replaced_by_a_later_version() {
     const auto read = a.read("ctx", "k", now);
     CHECK(read.status == rs::Status::ok && read.value == "two" && read.version == 2);
     CHECK(wire_of(a, c) == wire_of(b, c));
-    CHECK(a.usage(0).used == b.usage(0).used);
+    CHECK(a.usage().used == b.usage().used);
+}
+
+// An item damaged on its way from a peer is still caught: decode checks the
+// tag and refuses it.
+void a_damaged_item_is_refused_by_decode() {
+    const auto c = cfg();
+    rs::Store a(c);
+    CHECK(a.apply(create("ctx", "k1", "value-a", 1000), now) == rs::Status::ok);
+    std::string wire = wire_of(a, c);
+    const size_t at = wire.find("value-a");
+    CHECK(at != std::string::npos);
+    wire[at] ^= 1;
+    rs::Item item;
+    size_t used = 0;
+    CHECK(rs::decode(c.binding, reinterpret_cast<const unsigned char*>(wire.data()), wire.size(), item, used) ==
+          rs::Status::corrupt);
 }
 
 }  // namespace
 
 int main() {
-    not_read_and_not_exported();
+    read_but_not_exported();
+    a_damaged_item_is_refused_by_decode();
     every_field();
     repaired_by_a_sound_copy();
     damage_does_not_replace_a_sound_copy();

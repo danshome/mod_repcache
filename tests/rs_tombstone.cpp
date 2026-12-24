@@ -12,13 +12,12 @@ constexpr auto U = rs::Op::update;
 constexpr auto D = rs::Op::remove;
 constexpr auto X = rs::Op::remove_context;
 
-// Class 0 is roomy; class 1 holds exactly four records of the size the fill
-// loop writes, so it can be filled to its last byte.
+// A roomy budget.
 rs::Config cfg() {
     rs::Config c;
     c.binding = "b1";
-    c.classes = {{"a", 4096, 1024}, {"b", 4 * rs::record_cost(1, 2, 64), 1024}};
-    c.contexts = {{"B", 1}};
+    c.budget = 4096;
+    c.max_value = 1024;
     c.tombstone_seconds = 100;
     c.clock_tolerance = 5;
     c.sweep_grace = 0;  // sweep removes a record in the second it expires
@@ -37,7 +36,7 @@ rs::Op op(rs::Op::Kind kind, std::string ctx, std::string key, std::string value
     return o;
 }
 
-// What a tombstone holds in its class: the reserve its record made at create.
+// What a tombstone is charged: the reserve its record made at create.
 constexpr uint64_t reserve(uint64_t ctx, uint64_t key) { return rs::tombstone_overhead + ctx + key; }
 
 void record_tombstone() {
@@ -47,24 +46,24 @@ void record_tombstone() {
     CHECK(s.apply(op(D, "n", "u", "", 0, 3), 10) == rs::Status::missing && s.tombstone_count() == 1);
     CHECK(s.read("n", "u", 10).status == rs::Status::missing);
     // Only the reserve stays charged.
-    CHECK(s.usage(0).used == reserve(1, 1) && s.usage(0).records == 0 && s.usage(0).tombstones == 1);
+    CHECK(s.usage().used == reserve(1, 1) && s.usage().records == 0 && s.usage().tombstones == 1);
     int32_t v = 0;
     CHECK(s.apply(op(C, "n", "u", "2", 1000, 4), 10, &v) == rs::Status::ok && v == 1);  // re-create
     CHECK(s.read("n", "u", 10).value == "2");
     s.sweep(999);
-    CHECK(s.tombstone_count() == 1 && s.usage(0).records == 1);
+    CHECK(s.tombstone_count() == 1 && s.usage().records == 1);
     // The re-created record expired at 1000 and leaves its husk, kept until
     // 1104, beside the tombstone, which is kept until 1000 + 5.
     s.sweep(1004);
-    CHECK(s.tombstone_count() == 2 && s.usage(0).records == 0);
-    CHECK(s.usage(0).used == 2 * reserve(1, 1));
+    CHECK(s.tombstone_count() == 2 && s.usage().records == 0);
+    CHECK(s.usage().used == 2 * reserve(1, 1));
     s.sweep(1005);
-    CHECK(s.tombstone_count() == 1 && s.usage(0).used == reserve(1, 1));
+    CHECK(s.tombstone_count() == 1 && s.usage().used == reserve(1, 1));
     CHECK(s.read("n", "u", 1005).status == rs::Status::missing);
     s.sweep(1103);
     CHECK(s.tombstone_count() == 1);
     s.sweep(1104);
-    CHECK(s.usage(0).tombstones == 0 && s.usage(0).used == 0);  // nothing is left
+    CHECK(s.usage().tombstones == 0 && s.usage().used == 0);  // nothing is left
 }
 
 void remove_of_nothing() {
@@ -86,7 +85,7 @@ void retention() {
         s.sweep(109);
         CHECK(s.tombstone_count() == 1);
         s.sweep(110);
-        CHECK(s.tombstone_count() == 0 && s.usage(0).used == 0);
+        CHECK(s.tombstone_count() == 0 && s.usage().used == 0);
     }
     {
         // A touch that raised the record's expiry lengthens the tombstone's life.
@@ -97,15 +96,15 @@ void retention() {
         s.apply(op(D, "n", "u", "", 0, 3), 10);
         s.sweep(499);
         CHECK(s.tombstone_count() == 1);
-        CHECK(s.usage(0).used == reserve(1, 1) + rs::touch_cost(1));  // the touch is kept and charged
+        CHECK(s.usage().used == reserve(1, 1) + rs::touch_cost(1));  // the touch is kept and charged
         // At 500 the touch expires with no records left in its context and is
         // dropped. It leaves nothing; the record's tombstone stays.
         s.sweep(500);
-        CHECK(s.tombstone_count() == 1 && s.usage(0).used == reserve(1, 1));
+        CHECK(s.tombstone_count() == 1 && s.usage().used == reserve(1, 1));
         s.sweep(504);
         CHECK(s.tombstone_count() == 1);
         s.sweep(505);
-        CHECK(s.tombstone_count() == 0 && s.usage(0).used == 0);
+        CHECK(s.tombstone_count() == 0 && s.usage().used == 0);
     }
 }
 
@@ -122,7 +121,7 @@ void create_against_tombstone() {
     CHECK(s.apply(op(C, "n", "w", "x", 1000, 5), 10) == rs::Status::ok);
     // Delete again: the new tombstone replaces the old one rather than adding.
     CHECK(s.apply(op(D, "n", "u", "", 0, 30), 10) == rs::Status::ok);
-    CHECK(s.tombstone_count() == 1 && s.usage(0).tombstones == 1);
+    CHECK(s.tombstone_count() == 1 && s.usage().tombstones == 1);
     CHECK(s.apply(op(C, "n", "u", "old", 1000, 25), 10) == rs::Status::invalid);
 }
 
@@ -133,10 +132,10 @@ void context_tombstone() {
     s.apply(op(D, "n", "b", "", 0, 3), 10);  // a record tombstone, replaced below
     CHECK(s.tombstone_count() == 1);
     CHECK(s.apply(op(X, "n", "", "", 0, 4), 10) == rs::Status::ok);
-    CHECK(s.tombstone_count() == 1 && s.usage(0).records == 0);
+    CHECK(s.tombstone_count() == 1 && s.usage().records == 0);
     CHECK(s.read("n", "a", 10).status == rs::Status::missing);
     // Charged one tombstone's cost, whatever it replaced.
-    CHECK(s.usage(0).used == rs::touch_cost(1));
+    CHECK(s.usage().used == rs::touch_cost(1));
     CHECK(s.apply(op(C, "n", "a", "late", 1000, 3), 10) == rs::Status::invalid);
     CHECK(s.apply(op(C, "n", "b", "late", 1000, 3), 10) == rs::Status::invalid);
     CHECK(s.apply(op(C, "n", "c", "ok", 1000, 5), 10) == rs::Status::ok);  // higher stamp
@@ -148,7 +147,7 @@ void context_tombstone() {
     CHECK(s.tombstone_count() == 1);
     // The two records created since expire at 1000 and leave their husks.
     s.sweep(1004);
-    CHECK(s.tombstone_count() == 3 && s.usage(0).records == 0);
+    CHECK(s.tombstone_count() == 3 && s.usage().records == 0);
     s.sweep(1005);
     CHECK(s.tombstone_count() == 2);
     CHECK(s.apply(op(C, "n", "a", "late", 2000, 3), 1005) == rs::Status::ok);
@@ -157,16 +156,16 @@ void context_tombstone() {
 void context_tombstone_empty_context() {
     rs::Store s(cfg());
     CHECK(s.apply(op(X, "n", "", "", 0, 4), 10) == rs::Status::ok && s.tombstone_count() == 1);
-    CHECK(s.usage(0).used == rs::touch_cost(1));  // the floor: one tombstone's cost
+    CHECK(s.usage().used == rs::touch_cost(1));  // the floor: one tombstone's cost
     CHECK(s.apply(op(C, "n", "a", "late", 1000, 3), 10) == rs::Status::invalid);
     // A second delete does not charge again, and a newer stamp moves the tombstone.
     CHECK(s.apply(op(X, "n", "", "", 0, 6), 10) == rs::Status::ok && s.tombstone_count() == 1);
-    CHECK(s.usage(0).used == rs::touch_cost(1));
+    CHECK(s.usage().used == rs::touch_cost(1));
     CHECK(s.apply(op(C, "n", "a", "late", 1000, 5), 10) == rs::Status::invalid);
     s.sweep(109);
     CHECK(s.tombstone_count() == 1);
     s.sweep(110);
-    CHECK(s.tombstone_count() == 0 && s.usage(0).used == 0);
+    CHECK(s.tombstone_count() == 0 && s.usage().used == 0);
     CHECK(s.apply(op(X, "", "", "", 0, 7), 10) == rs::Status::invalid);
     CHECK(s.apply(op(X, std::string(256, 'x'), "", "", 0, 7), 10) == rs::Status::invalid);
 }
@@ -175,46 +174,47 @@ void context_tombstone_empty_context() {
 // that may not fit. The delete is then refused and counted, never lost unseen.
 void floor_refused() {
     rs::Config c = cfg();
-    c.classes = {{"a", rs::record_cost(1, 1, 1), 1024}};
-    c.contexts.clear();
+    c.budget = rs::record_cost(1, 1, 1);
     rs::Store s(c);
-    CHECK(s.apply(op(C, "t", "k", "v", 500, 1), 10) == rs::Status::ok);  // class is full
-    CHECK(s.usage(0).used == s.usage(0).limit);
+    CHECK(s.apply(op(C, "t", "k", "v", 500, 1), 10) == rs::Status::ok);  // the budget is full
+    CHECK(s.usage().used == s.usage().limit);
     CHECK(s.check(op(X, "u", "", "", 0, 2), 10) == rs::Status::no_room);
-    CHECK(s.usage(0).refused == 0);  // check counts nothing
+    CHECK(s.usage().refused == 0);  // check counts nothing
     CHECK(s.apply(op(X, "u", "", "", 0, 2), 10) == rs::Status::no_room);  // empty context, no room
-    CHECK(s.tombstone_count() == 0 && s.usage(0).used == s.usage(0).limit);
-    CHECK(s.usage(0).refused == 1);
+    CHECK(s.tombstone_count() == 0 && s.usage().used == s.usage().limit);
+    CHECK(s.usage().refused == 1);
     CHECK(s.apply(op(C, "u", "k", "v", 500, 1), 10) == rs::Status::no_room);  // nothing covers it
-    CHECK(s.usage(0).refused == 2);
+    CHECK(s.usage().refused == 2);
     // A delete of the full context still succeeds and leaves its tombstone.
     CHECK(s.apply(op(X, "t", "", "", 0, 3), 10) == rs::Status::ok && s.tombstone_count() == 1);
-    CHECK(s.usage(0).used <= s.usage(0).limit && s.usage(0).records == 0);
+    CHECK(s.usage().used <= s.usage().limit && s.usage().records == 0);
 }
 
-// A class filled to its last byte still takes a delete: the tombstone uses the
-// reserve its record made.
-void full_class_delete() {
-    rs::Store f(cfg());
+// A budget filled to its last byte still takes a delete: the tombstone uses
+// the reserve its record made.
+void full_budget_delete() {
+    rs::Config exact = cfg();
+    exact.budget = 4 * rs::record_cost(1, 2, 64);  // exactly four records of the size the fill loop writes
+    rs::Store f(exact);
     int n = 0;
     while (f.apply(op(C, "B", "k" + std::to_string(n), std::string(64, 'v'), 500, 10 + n), 10) ==
            rs::Status::ok)
         ++n;
-    CHECK(n == 4 && f.usage(1).used == f.usage(1).limit);
+    CHECK(n == 4 && f.usage().used == f.usage().limit);
     CHECK(f.apply(op(D, "B", "k0", "", 0, 900), 10) == rs::Status::ok && f.tombstone_count() == 1);
-    CHECK(f.usage(1).used < f.usage(1).limit);
-    CHECK(f.apply(op(X, "B", "", "", 0, 901), 10) == rs::Status::ok && f.usage(1).records == 0);
-    CHECK(f.usage(1).used <= f.usage(1).limit);
+    CHECK(f.usage().used < f.usage().limit);
+    CHECK(f.apply(op(X, "B", "", "", 0, 901), 10) == rs::Status::ok && f.usage().records == 0);
+    CHECK(f.usage().used <= f.usage().limit);
     CHECK(f.tombstone_count() == 1);
     CHECK(f.apply(op(C, "B", "k0", "late", 500, 800), 10) == rs::Status::invalid);  // older than the tombstone
-    // Every record of a full class can be deleted one by one.
-    rs::Store g(cfg());
+    // Every record of a full budget can be deleted one by one.
+    rs::Store g(exact);
     for (int i = 0; i < 4; ++i)
         CHECK(g.apply(op(C, "B", "k" + std::to_string(i), std::string(64, 'v'), 500, 10 + i), 10) ==
               rs::Status::ok);
     for (int i = 0; i < 4; ++i)
         CHECK(g.apply(op(D, "B", "k" + std::to_string(i), "", 0, 100 + i), 10) == rs::Status::ok);
-    CHECK(g.tombstone_count() == 4 && g.usage(1).used == 4 * reserve(1, 2));
+    CHECK(g.tombstone_count() == 4 && g.usage().used == 4 * reserve(1, 2));
 }
 
 void update_keeps_working() {
@@ -234,7 +234,7 @@ int main() {
     context_tombstone();
     context_tombstone_empty_context();
     floor_refused();
-    full_class_delete();
+    full_budget_delete();
     update_keeps_working();
     return 0;
 }
