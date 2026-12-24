@@ -364,8 +364,9 @@ Status Store::check(const Op& op, int64_t now) const {
     return decide(s, op, now).status;
 }
 
-Status Store::apply(const Op& op, int64_t now, int32_t* version, bool* stored) {
+Status Store::apply(const Op& op, int64_t now, int32_t* version, bool* stored, std::vector<Item>* husks) {
     if (stored != nullptr) *stored = false;
+    if (husks != nullptr) husks->clear();
     Stripe& s = stripe_of(op.context);
     std::unique_lock lock(s.mutex);
     const Decision d = decide(s, op, now);
@@ -378,7 +379,7 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version, bool* stored) {
         status = Status::no_room;
     }
     if (status == Status::ok && op.kind == Op::touch) {
-        const bool kept = apply_touch(s, op, now, ledger);
+        const bool kept = apply_touch(s, op, now, ledger, husks);
         if (stored != nullptr) *stored = kept;
         return Status::ok;
     }
@@ -395,6 +396,7 @@ Status Store::apply(const Op& op, int64_t now, int32_t* version, bool* stored) {
         // leaves its husk as it would in a sweep.
         Context& c = s.contexts.find(op.context)->second;
         leave_husk(c, op.context, c.records.find(op.key), now, ledger);
+        if (husks != nullptr) husks->push_back(husk_item(op.context, op.key, c.husks.find(op.key)->second));
         settle_touch(c, op.context, ledger);
         return status;
     }
@@ -761,7 +763,7 @@ void Store::settle_touch(Context& c, std::string_view context, Ledger& ledger) {
     c.touch->charged = empty;
 }
 
-bool Store::apply_touch(Stripe& s, const Op& op, int64_t now, Ledger& ledger) {
+bool Store::apply_touch(Stripe& s, const Op& op, int64_t now, Ledger& ledger, std::vector<Item>* husks) {
     const auto entry = s.contexts.find(op.context);
     if (entry == s.contexts.end()) return false;  // nothing is stored for a context that holds nothing
     Context& c = entry->second;
@@ -775,8 +777,15 @@ bool Store::apply_touch(Stripe& s, const Op& op, int64_t now, Ledger& ledger) {
     // would lift its expiry and make it readable again, here and on every
     // store that merges the touch. The husk is of that version only, so a
     // later one written on a store this one has not heard from still lives.
-    for (auto it = c.records.begin(); it != c.records.end();)
-        it = effective_expires(c, it->second) > now ? std::next(it) : leave_husk(c, entry->first, it, now, ledger);
+    for (auto it = c.records.begin(); it != c.records.end();) {
+        if (effective_expires(c, it->second) > now) {
+            ++it;
+            continue;
+        }
+        const std::string key = it->first;
+        it = leave_husk(c, entry->first, it, now, ledger);
+        if (husks != nullptr) husks->push_back(husk_item(entry->first, key, c.husks.find(key)->second));
+    }
     // The context holds records here, so the entry is not charged.
     c.touch = Touch{op.stamp, op.expires, false};
     return true;

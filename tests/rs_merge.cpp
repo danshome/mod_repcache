@@ -999,6 +999,12 @@ void touch_leaves_expired_records() {
         CHECK(left[2].kind == rs::Item::record && left[2].key == "k");
         CHECK(s.usage().used == rs::record_cost(1, 1, 2) + rs::tombstone_cost(1, 1));
         CHECK(s.usage().records == 1 && s.usage().tombstones == 1);
+        // The records as the peer holds them, the husk and the touch, in
+        // every order: the husk comes before the touch or after it.
+        std::vector<rs::Item> all = items(peer);
+        all.push_back(left[0]);
+        all.push_back(left[1]);
+        CHECK(all.size() == 4 && every_order(all, 25) == snapshot(s));
         copy(s, peer, 25);
         CHECK(peer.read("s", "j", 25).status == missing && peer.read("s", "k", 25).expires == 900);
         CHECK(snapshot(peer) == snapshot(s) && same_usage(peer, s));

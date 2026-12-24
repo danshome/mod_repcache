@@ -4,7 +4,9 @@
 // sequence numbers and acknowledgements; and the deletion entries that keep
 // every delete until the peer holds it.
 #include <algorithm>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "rl_impl.hpp"
 #include "rs_wire.hpp"
@@ -77,9 +79,26 @@ Result Impl::touch(size_t store, std::string_view context, int64_t expires, Now 
     op.expires = expires;
     op.stamp = clock.next(now.wall_ms);
     bool stored = false;
-    const rs::Status status = s.store->apply(op, static_cast<int64_t>(now.wall_ms / 1000), nullptr, &stored);
+    std::vector<rs::Item> husks;
+    const rs::Status status =
+        s.store->apply(op, static_cast<int64_t>(now.wall_ms / 1000), nullptr, &stored, &husks);
     // A touch the store did not keep changed nothing here, and is not sent.
     if (status == rs::Status::ok && stored) {
+        // The records the touch found expired left husks here. They go ahead
+        // of the touch, in a batch sealed now, before any touches or round
+        // frame is built: a peer that still holds one of those records
+        // unswept takes its husk first, and the touch does not make it
+        // readable again there (spec 4.5 rule 4).
+        if (!husks.empty()) {
+            const rs::Config& c = spec.stores[store].config;
+            for (const rs::Item& husk : husks) {
+                std::string bytes;
+                rs::encode(c.binding, husk, bytes);
+                queue_item(store, bytes, now);
+            }
+            for (Peer& p : peers)
+                if (carries(s, p)) seal(store, p, now);
+        }
         rs::Item item;
         item.kind = rs::Item::touch;
         item.context = op.context;

@@ -207,11 +207,85 @@ void memory() {
     }
 }
 
+// Short lifetimes, so that a record expires and is still held for its sweep
+// grace within a test: a 15 s lifetime, a 6 s grace and 40 s husks, with
+// timings that fit in half of those 40 s.
+SimOptions short_lives() {
+    SimOptions o;
+    o.stores[0].config.tombstone_seconds = 40;
+    o.stores[0].config.sweep_grace = 6;
+    o.stores[0].config.max_lifetime = 15;
+    o.timing.exchange_stall = 4000;
+    o.timing.keepalive = 4000;
+    o.timing.resume_wait = 2000;
+    return o;
+}
+
+// Both nodes read the key alike: missing on both, or the same expiry.
+bool agree(Sim& s, const std::string& key) {
+    const rl::Read a = s.read(1, "c", key), b = s.read(2, "c", key);
+    return a.result == b.result && (a.result != rl::Result::ok || (a.expires == b.expires && a.value == b.value));
+}
+
 void touches() {
     if (wanted("touches")) {   // many touches of one context in an interval: one touches frame, the peer has the latest expiry
         Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle()); fill(s, 1, 1); uint64_t before = s.frames(1, 2, rl::Type::touches);
         for (int i = 0; i < 50; ++i) { s.touch(1, "c", 600 + i); s.run(1); }
         s.run(150); CHECK(s.frames(1, 2, rl::Type::touches) == before + 1 && s.read(2, "c", "k0").expires == s.read(1, "c", "k0").expires);
+    }
+    if (wanted("touch_expired")) {   // a touch after a record expired, within the sweep grace: the record stays missing on the peer too
+        // The touch goes out on the link, or after a cut through the round
+        // that follows, while the peer still holds the expired record.
+        for (const bool round : {false, true}) {
+            Sim s(1, short_lives()); s.start(1); s.start(2); CHECK(s.settle());
+            CHECK(s.create(1, "c", "k", "v", 15).result == rl::Result::ok && s.create(1, "c", "other", "w", 15).result == rl::Result::ok);
+            s.run(10000); CHECK(s.update(1, "c", "other", "w2", 0, 15).result == rl::Result::ok);   // the context keeps a live record
+            s.run(6000); CHECK(s.read(1, "c", "k").result == rl::Result::missing && s.read(2, "c", "k").result == rl::Result::missing);
+            const uint64_t rounds = s.count(2, Event::exchange_end);
+            if (round) s.cut(1, 2);
+            CHECK(s.touch(1, "c", 15) == rl::Result::ok);
+            if (round) { s.run(500); s.heal(1, 2); }
+            CHECK(s.settle());
+            CHECK(s.read(1, "c", "k").result == rl::Result::missing && s.read(2, "c", "k").result == rl::Result::missing);
+            CHECK(s.read(2, "c", "other").result == rl::Result::ok && agree(s, "other") && same(s, 1, 2));
+            CHECK(round == (s.count(2, Event::exchange_end) > rounds));
+        }
+    }
+    if (wanted("touch_chain")) {   // two touches one after the other: a live record takes the latest on both, an expired one stays missing
+        // The touches go out one at a time, or within one send interval, so
+        // that only the latest of them is sent.
+        for (const bool one_frame : {false, true}) {
+            SimOptions o = short_lives();
+            if (one_frame) o.timing.send_interval = 3900;
+            const auto between = [&](Sim& s) {
+                if (one_frame) s.run(3200); else { CHECK(s.settle()); s.run(3200); }
+            };
+            {   // both touches find the record live; at the second, only by the first
+                Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+                CHECK(s.create(1, "c", "k", "v", 15).result == rl::Result::ok && s.settle());
+                const uint64_t frames = s.frames(1, 2, rl::Type::touches);
+                CHECK(s.update(1, "c", "k", "v2", 0, 2).result == rl::Result::ok);   // its own expiry is now close
+                s.run(500); CHECK(s.touch(1, "c", 15) == rl::Result::ok);
+                between(s); CHECK(s.touch(1, "c", 15) == rl::Result::ok);   // the record's own expiry has passed
+                const int64_t latest = static_cast<int64_t>(s.wall(1) / 1000) + 15;
+                CHECK(s.settle() && s.read(1, "c", "k").expires == latest && agree(s, "k") && same(s, 1, 2));
+                CHECK(s.frames(1, 2, rl::Type::touches) == frames + (one_frame ? 1u : 2u));
+            }
+            {   // the first touch shortens the record, which has expired by the second
+                Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+                CHECK(s.create(1, "c", "k", "v", 15).result == rl::Result::ok && s.create(1, "c", "other", "w", 15).result == rl::Result::ok);
+                CHECK(s.settle());
+                const uint64_t frames = s.frames(1, 2, rl::Type::touches);
+                s.run(500); CHECK(s.touch(1, "c", 1) == rl::Result::ok);
+                CHECK(s.update(1, "c", "other", "w2", 0, 15).result == rl::Result::ok);   // the context keeps a live record
+                between(s); CHECK(s.read(1, "c", "k").result == rl::Result::missing);
+                CHECK(s.touch(1, "c", 15) == rl::Result::ok);
+                CHECK(s.settle());
+                CHECK(s.read(1, "c", "k").result == rl::Result::missing && s.read(2, "c", "k").result == rl::Result::missing);
+                CHECK(s.read(2, "c", "other").result == rl::Result::ok && agree(s, "other") && same(s, 1, 2));
+                CHECK(s.frames(1, 2, rl::Type::touches) == frames + (one_frame ? 1u : 2u));
+            }
+        }
     }
 }
 
