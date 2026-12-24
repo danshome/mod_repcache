@@ -26,6 +26,15 @@ unsigned exchanges(const Sim& s) { return s.count(1, Event::exchange_end) + s.co
 // Links that went down, over both nodes. A planned gap reports none.
 unsigned link_downs(const Sim& s) { return s.count(1, Event::link_down) + s.count(2, Event::link_down); }
 
+std::string rehandshake_frame() {
+    rl::Msg m;
+    m.type = rl::Type::rehandshake;
+    m.code = 1;
+    std::string out;
+    rl::encode(m, out);
+    return out;
+}
+
 void brief() {
     if (wanted("refresh_under_load")) {   // refresh under load: no state change, no round, no failed write, writes made in the gap delivered
         SimOptions o; o.timing.refresh = 2000; o.timing.refresh_stagger = 100;
@@ -71,6 +80,20 @@ void directed() {
         s.engine(1).request_rehandshake(2, 1, now_of(s, 1)); CHECK(s.remove(1, "c", "k").result == rl::Result::ok && s.kept(1) == 1);
         CHECK(s.settle() && s.count(1, Event::rehandshake_end) == 1 && link_downs(s) == 0);
         CHECK(s.kept(1) == 0 && s.read(2, "c", "k").result == rl::Result::missing && same(s, 1, 2));
+    }
+    if (wanted("go_after_not_now")) {   // a go that follows a not now still queued goes behind every write sealed before it
+        SimOptions o; o.timing.refresh_stagger = 1; Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+        s.cut(1, 2); s.hold_type(1, 2, rl::Type::xend, true); s.heal(1, 2); s.run(200);   // node 2's round stays open
+        const unsigned before = link_downs(s);
+        s.stall(2, 1, true);
+        for (int i = 0; i < 3; ++i) { CHECK(s.create(2, "c", "a" + std::to_string(i), "v").result == rl::Result::ok); s.run(150); }
+        s.engine(1).request_rehandshake(2, 1, now_of(s, 1));   // its rehandshake waits behind the held xend
+        s.inject(1, 2, rehandshake_frame()); s.run(5);         // an earlier ask, answered not now behind node 2's writes
+        CHECK(s.create(2, "c", "b", "v").result == rl::Result::ok);   // still open when the go seals it
+        s.run(1); s.hold_type(1, 2, rl::Type::xend, false); s.run(10); s.stall(2, 1, false);
+        CHECK(s.settle() && s.count(1, Event::rehandshake_end) == 1);
+        CHECK(s.create(2, "c", "d", "v").result == rl::Result::ok && s.settle());   // the seq after the gap
+        CHECK(link_downs(s) == before && downs(s, 1, Cause::bad_frame) == 0 && same(s, 1, 2));
     }
     if (wanted("waits_for_round")) {   // a due start waits while a round with the peer is open
         Sim s(1, {}); s.start(1); s.start(2); s.hold_type(1, 2, rl::Type::xend, true); s.run(200);

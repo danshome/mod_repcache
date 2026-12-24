@@ -266,14 +266,21 @@ bool Impl::charge(Hosted& s, uint64_t bytes) {
 void Impl::release(Hosted& s, uint64_t bytes) { s.usage.used -= std::min(bytes, s.usage.used); }
 
 void Impl::send_link(Peer& p, const Msg& m, Now now) {
-    // What is written before one of these goes out before it.
-    if (m.type == Type::rehandshake || m.type == Type::rehandshake_ack || m.type == Type::bye) seal_all(p, now);
+    // What is written before one of these goes out before it, so one still
+    // queued is taken out and the new one goes after the batches sealed now;
+    // any other link frame takes the place of the one still waiting.
+    const bool ordered = m.type == Type::rehandshake || m.type == Type::rehandshake_ack || m.type == Type::bye;
+    if (ordered) seal_all(p, now);
     std::string bytes;
     encode(m, bytes);
     p.sent_at = now.mono_ms;
-    for (Frame& queued : p.queue) {
-        if (queued.type != m.type) continue;
-        queued.bytes = std::move(bytes);
+    for (auto queued = p.queue.begin(); queued != p.queue.end(); ++queued) {
+        if (queued->type != m.type) continue;
+        if (ordered) {
+            p.queue.erase(queued);
+            break;
+        }
+        queued->bytes = std::move(bytes);
         host.ready(p.node);
         return;
     }
