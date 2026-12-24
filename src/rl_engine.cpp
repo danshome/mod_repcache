@@ -285,6 +285,11 @@ void Impl::send_link(Peer& p, const Msg& m, Now now) {
 }
 
 void Impl::send(Peer& p, Frame f, Now now) {
+    // A link in re-handshake is quiet: a store's frames wait, in order.
+    if (p.upkeep != Upkeep::none) {
+        p.held.push_back(std::move(f));
+        return;
+    }
     if (f.counted) ++p.answers;
     p.queue.push_back(std::move(f));
     p.sent_at = now.mono_ms;
@@ -300,35 +305,53 @@ Msg Impl::hello(Now now) const {
     m.wall_ms = now.wall_ms;
     m.tolerance_s = tolerance_s;
     m.chunk_bytes = spec.chunk_bytes;
-    m.flags = spec.strict ? 0x01 : 0x00;
+    m.flags = spec.strict ? hello_strict : 0x00;
     m.members = members;
     m.stores = static_cast<uint16_t>(by_wire.size());
     return m;
 }
 
 void Impl::lose(Peer& p, bool farewell) {
-    for (int i : by_wire) {
-        Hosted& s = stores[static_cast<size_t>(i)];
-        // From here on the two stores are no longer in step. What was to be
-        // sent goes with the link, and the next round carries it; the
-        // deletion entries stay until a later link acknowledges them.
-        if (s.links[slot(p)].synced) s.synced_at[slot(p)] = at.mono_ms;
-        give_up(static_cast<size_t>(i), p);
-        s.links[slot(p)] = StoreLink{};
+    const bool gap = p.upkeep == Upkeep::gap;
+    if (!gap) {
+        for (int i : by_wire) {
+            Hosted& s = stores[static_cast<size_t>(i)];
+            // From here on the two stores are no longer in step. What was to
+            // be sent goes with the link, and the next round carries it; the
+            // deletion entries stay until a later link acknowledges them.
+            if (s.links[slot(p)].synced) s.synced_at[slot(p)] = at.mono_ms;
+            give_up(static_cast<size_t>(i), p);
+            s.links[slot(p)] = StoreLink{};
+        }
+        p.owed = 0;
+        p.announced = 0;
+        p.tolerance_s = 0;
+        p.members = 0;
+        std::vector<int>().swap(p.theirs);
+        // A re-handshake under way ends with the link.
+        p.upkeep = Upkeep::none;
+        for (Frame& f : p.held)
+            if (f.charged) release(stores[static_cast<size_t>(f.store)], f.charged);
+        p.held.clear();
     }
-    p.owed = 0;
-    p.announced = 0;
-    p.tolerance_s = 0;
-    p.members = 0;
-    std::vector<int>().swap(p.theirs);
-    std::deque<Frame> kept;
+    p.asked = false;   // an answer comes on the connection that was asked
+    std::deque<Frame> kept, held;
     for (Frame& f : p.queue) {
+        // Through a planned gap a store's frames wait for the resume.
+        if (gap && f.type >= Type::store_hello) {
+            held.push_back(std::move(f));
+            continue;
+        }
         if (f.charged) release(stores[static_cast<size_t>(f.store)], f.charged);
         if (farewell && (f.type == Type::hello || f.type == Type::refuse || f.type == Type::bye)) {
             f.charged = 0;
             f.counted = false;
             kept.push_back(std::move(f));
         }
+    }
+    if (gap) {
+        for (Frame& f : p.held) held.push_back(std::move(f));
+        p.held.swap(held);
     }
     p.queue.swap(kept);
     p.answers = 0;
@@ -400,11 +423,17 @@ void Impl::on_hello(Peer& p, const Msg& m, Now now) {
         }
     }
     if (apart > 1) return refuse_link(p, Cause::members, now);
-    if (((m.flags & 0x01) != 0) != spec.strict || m.chunk_bytes != spec.chunk_bytes)
+    if (((m.flags & hello_strict) != 0) != spec.strict || m.chunk_bytes != spec.chunk_bytes)
         return refuse_link(p, Cause::setting, now);
     p.tolerance_s = m.tolerance_s;
     if (!clock_ok(p, m.wall_ms, now, true)) return refuse_link(p, Cause::clock, now);
 
+    // After a planned gap: the link resumes, or this hello begins a new one.
+    if (p.upkeep == Upkeep::gap && resume(p, m, now)) return;
+    p.generation = m.generation;
+    // The lower node refreshes the link; the higher starts one only when asked.
+    p.due_at = spec.node < p.node ? now.mono_ms + spec.timing.refresh : never;
+    p.due_reason = reason_refresh;
     p.refusal = Cause::none;
     p.announced = m.stores;
     p.members = m.members.size();
@@ -508,9 +537,10 @@ void Engine::link_up(uint16_t peer, Now now) {
         return;
     }
     // The carrier brings a link up only when the one before is closed.
-    if (live(p->phase)) link_down(peer, Cause::lost, now);
+    if (live(p->phase) && !e.planned_gap(*p, Cause::lost, now)) link_down(peer, Cause::lost, now);
     if (e.leaving) {
-        // A link made now would end without a bye.
+        // A link made now would end without a bye; nor is one resumed.
+        if (p->upkeep == Upkeep::gap) p->upkeep = Upkeep::none;
         e.lose(*p, false);
         p->phase = Phase::dropped;
         e.host.event(Event::link_down, 0, peer, static_cast<uint64_t>(Cause::planned), 0);
@@ -524,7 +554,9 @@ void Engine::link_up(uint16_t peer, Now now) {
     p->taken_at = now.mono_ms;
     p->pulled_at = now.mono_ms;
     p->stream_at = now.mono_ms;
-    e.send_link(*p, e.hello(now), now);
+    Msg hello = e.hello(now);
+    if (p->upkeep == Upkeep::gap) hello.flags |= hello_resume;
+    e.send_link(*p, hello, now);
 }
 
 void Engine::link_down(uint16_t peer, Cause cause, Now now) {
@@ -535,6 +567,11 @@ void Engine::link_down(uint16_t peer, Cause cause, Now now) {
     if (cause == Cause::pin) {
         p->refusal = Cause::pin;
         e.host.event(Event::link_refused, 0, peer, static_cast<uint64_t>(cause), 0);
+    }
+    // The close that follows this node's go: no loss, and reconnect at once.
+    if (e.planned_gap(*p, cause, now)) {
+        e.host.drop(peer, Cause::planned, true);
+        return e.review(now);
     }
     if (live(p->phase)) e.host.event(Event::link_down, 0, peer, static_cast<uint64_t>(cause), 0);
     const bool loss = cause != Cause::planned && e.unexplained(*p);
@@ -628,6 +665,12 @@ void Engine::received(uint16_t peer, const unsigned char* frame, size_t length, 
             case Type::bye_ack:
                 allowed = e.on_bye_ack(*p, now);
                 break;
+            case Type::rehandshake:
+                allowed = e.on_rehandshake(*p, m, now);
+                break;
+            case Type::rehandshake_ack:
+                allowed = e.on_rehandshake_ack(*p, m, now);
+                break;
             default:   // view among them: kept in the codec for later, never sent
                 break;
         }
@@ -656,8 +699,9 @@ bool Engine::next_frame(uint16_t peer, std::string& out, Now now) {
     }
     // What is owed to the peer, and the streams, are built only now that
     // nothing queued is ahead of them: the store refusals first, then for
-    // each store its state and the next frame of its round.
-    if (!live(p->phase)) return false;
+    // each store its state and the next frame of its round. A link in
+    // re-handshake builds none of them.
+    if (!live(p->phase) || p->upkeep != Upkeep::none) return false;
     if (p->owed != 0) {
         for (int i : e.by_wire) {
             Hosted& s = e.stores[static_cast<size_t>(i)];
@@ -700,7 +744,8 @@ void Engine::tick(Now now) {
     for (Peer& p : e.peers) {
         if (p.phase == Phase::hello || p.phase == Phase::stores) {
             if (now.mono_ms >= p.deadline) e.drop(p, Cause::hello_timeout, now);
-        } else if (p.phase == Phase::up) {
+        } else if (p.phase == Phase::up && p.upkeep != Upkeep::answered) {
+            // From a go to the resume the keepalive stands still.
             if (since(now, p.taken_at) >= 2 * uint64_t{t.keepalive}) {
                 e.drop(p, Cause::keepalive, now);
             } else if (since(now, p.sent_at) >= t.keepalive) {
@@ -713,6 +758,7 @@ void Engine::tick(Now now) {
     }
     e.join_tick(now);
     e.write_tick(now);
+    e.upkeep_tick(now);
     e.review(now);
 }
 
@@ -723,12 +769,12 @@ uint64_t Engine::next_deadline() const {
     for (const Peer& p : e.peers) {
         if (p.phase == Phase::hello || p.phase == Phase::stores) {
             earliest = std::min(earliest, p.deadline);
-        } else if (p.phase == Phase::up) {
+        } else if (p.phase == Phase::up && p.upkeep != Upkeep::answered) {
             earliest = std::min(earliest, p.taken_at + 2 * uint64_t{t.keepalive});
             earliest = std::min(earliest, p.sent_at + t.keepalive);
         }
     }
-    return std::min({earliest, e.join_deadline(), e.write_deadline(), e.leave_deadline()});
+    return std::min({earliest, e.join_deadline(), e.write_deadline(), e.leave_deadline(), e.upkeep_deadline()});
 }
 
 Written Engine::submit(unsigned store, rs::Op op, Now now) {
@@ -763,8 +809,6 @@ void Engine::leave(Now now) {
 
 bool Engine::left() const { return impl_->left; }
 
-void Engine::request_rehandshake(uint16_t, uint8_t, Now) {}
-
 State Engine::state(unsigned store) const {
     return store < impl_->stores.size() ? impl_->stores[store].state : State::failed;
 }
@@ -792,6 +836,8 @@ size_t Engine::frame_limit() const { return static_cast<size_t>(impl_->frame_lim
 
 bool Engine::idle() const {
     for (const Peer& p : impl_->peers) {
+        // A re-handshake under way; a start that is only due does not count.
+        if (p.upkeep != Upkeep::none) return false;
         if (p.phase == Phase::hello || p.phase == Phase::stores) return false;
         // What still waits for a peer whose link is down or dropped can go
         // nowhere without a new link, so only a link that is up counts.

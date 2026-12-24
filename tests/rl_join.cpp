@@ -26,13 +26,6 @@ std::vector<State> states_of(const Sim& sim, unsigned node) {
     return states;
 }
 
-unsigned count_states(const Sim& sim, unsigned node, State state) {
-    unsigned total = 0;
-    for (State seen : states_of(sim, node))
-        if (seen == state) ++total;
-    return total;
-}
-
 uint64_t recovered_records(const Sim& sim, unsigned node) { return last_of(sim, node, Event::recovered).a; }
 
 // What the latest sweep was told of its peers, or 2 when there was none.

@@ -190,6 +190,19 @@ public:
         if (!p.up && can_link(a, b)) p.relink_at = now_ + 1;
     }
 
+    // Right after the next frame of that type is delivered between the two,
+    // in either direction, the pair is cut as cut() does.
+    void cut_after_next(unsigned a, unsigned b, rl::Type type) {
+        CHECK(peer_of(a, b));
+        triggers_.push_back(Trigger{false, a, b, static_cast<uint8_t>(type)});
+    }
+    // Right after the next frame of that type is delivered to or from the
+    // node, it is killed and started again.
+    void restart_after_next(unsigned node, rl::Type type) {
+        CHECK(node >= 1 && node <= options_.nodes);
+        triggers_.push_back(Trigger{true, node, 0, static_cast<uint8_t>(type)});
+    }
+
     // Frames from one node to the other are held, in order, and not lost.
     void stall(unsigned from, unsigned to, bool on) { dir(from, to).stalled = on; }
 
@@ -488,6 +501,14 @@ private:
         uint32_t delay_min = 1, delay_max = 1;
     };
 
+    // What cut_after_next and restart_after_next wait for: a pair to cut, or
+    // with `restart` node a to restart.
+    struct Trigger {
+        bool restart;
+        unsigned a, b;
+        uint8_t type;
+    };
+
     Node& at(unsigned node) {
         CHECK(node >= 1 && node <= options_.nodes);
         return nodes_[node];
@@ -640,6 +661,7 @@ private:
                 nodes_[to].engine->received(static_cast<uint16_t>(from), bytes(frame), frame.size(),
                                             now_of(to));
                 progress = true;
+                fire(from, to, static_cast<uint8_t>(frame[0]));
             }
         }
         if (p.up && !d.flying && d.want) {
@@ -652,6 +674,24 @@ private:
             }
         }
         return progress;
+    }
+
+    // The first trigger the delivered frame meets, if any, is spent and done.
+    void fire(unsigned from, unsigned to, uint8_t type) {
+        for (size_t i = 0; i < triggers_.size(); ++i) {
+            const Trigger t = triggers_[i];
+            const bool hit = t.restart ? (t.a == from || t.a == to)
+                                       : pair_index(t.a, t.b) == pair_index(from, to);
+            if (t.type != type || !hit) continue;
+            triggers_.erase(triggers_.begin() + static_cast<std::ptrdiff_t>(i));
+            if (t.restart) {
+                kill(t.a);
+                start(t.a);
+            } else {
+                cut(t.a, t.b);
+            }
+            return;
+        }
     }
 
     void launch(Pair& p, Dir& d, std::string frame) {
@@ -795,6 +835,7 @@ private:
     uint64_t unannounced_ = 0;
     std::vector<Node> nodes_;
     std::vector<Pair> pairs_;
+    std::vector<Trigger> triggers_;
 };
 
 // Helpers the engine tests share.
@@ -833,6 +874,15 @@ inline Sim::Seen last_of(const Sim& sim, unsigned node, rl::Event event, unsigne
     for (const Sim::Seen& s : sim.seen(node))
         if (!s.is_state && s.event == event && s.store == store) found = s;
     return found;
+}
+
+// How many times the node's store entered that state since the node was last
+// started.
+inline unsigned count_states(const Sim& sim, unsigned node, rl::State state, unsigned store = 0) {
+    unsigned total = 0;
+    for (const Sim::Seen& s : sim.seen(node))
+        if (s.is_state && s.store == store && s.state == state) ++total;
+    return total;
 }
 
 // The cause of the latest state change of the node's store.

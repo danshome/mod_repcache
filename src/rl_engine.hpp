@@ -101,6 +101,10 @@ struct Written { Result result = Result::unavailable; int32_t version = 0; };
 //   peer_left        the peer, named, said bye: the loss of its link that follows changes nothing
 //   left             the planned leave is over; a: bye_ack received, b: bye sent
 //   by_operator      serve_alone was called
+//   rehandshake_begin  a planned re-handshake closes the link; a: its reason,
+//                    1 refresh, 2 key rotation
+//   rehandshake_end  the link resumed after it; a: its reason. A resumed link
+//                    reports link_up again, and its gap reports no link_down
 // An event of a link, of the leave or of serve_alone names store 0.
 //
 // Deletion entries. On a node with two members, linked or not, every remove
@@ -131,7 +135,10 @@ struct Host {
 // Dropping a link. The engine and whatever carries its frames keep one
 // contract:
 // - When the engine calls Host::drop it has already taken the link down
-//   itself and reported Event::link_down once, with the cause in a.
+//   itself and reported Event::link_down once, with the cause in a. A planned
+//   re-handshake is the exception: its drop, cause planned with
+//   reconnect_now, reports no link_down, and the side that answered it calls
+//   drop for a connection already closed, only to reconnect at once.
 // - After that it ignores `received` for the peer until the next link_up.
 //   next_frame gives only what was queued for the far end to read before it
 //   is closed, such as a refuse, and then false.
@@ -178,7 +185,8 @@ struct EngineTestAccess;
 
 // Losing the peer. A link that was accepted and ends without a bye from the
 // peer on it, for any cause but planned and while this node is not leaving,
-// is an unexplained loss: every Serving store
+// is an unexplained loss; the gap of a planned re-handshake is none, but one
+// that does not resume is, with cause resume_failed: every Serving store
 // reports peer_lost and stays Serving, or in the strict setting becomes
 // Frozen with cause peer_lost. A Joining store stays Joining. A Frozen store
 // answers reads, writes and touches unavailable and sends nothing; it never
@@ -226,6 +234,11 @@ public:
     // True at once when no link existed. Event::left is reported once, when
     // this first holds.
     bool left() const;
+    // Makes a planned re-handshake with the peer due at once: reason 1
+    // refresh, 2 key rotation. The link is closed and made again without
+    // counting as a loss, and what it held of its stores is sent once it
+    // resumes (rl_upkeep.cpp). The lower node also refreshes every link on
+    // its own, Timing::refresh after the peer's hello was accepted.
     void request_rehandshake(uint16_t peer, uint8_t reason, Now);
     State state(unsigned store) const;
     Cause reason(unsigned store) const;                     // why it is in that state or cannot leave it
@@ -233,9 +246,10 @@ public:
     size_t frame_limit() const;
     // Nothing is in progress that will finish without a new outside event: no
     // link is waiting for a hello or a store hello, and nothing is waiting to
-    // be sent on a link that is up. Keepalive timers do not count, and nor
-    // does what a dropped link still holds for its far end: if the carrier
-    // closes without taking it, it goes when the next link comes up.
+    // be sent on a link that is up, and no planned re-handshake is under way
+    // (one that is only due does not count). Keepalive timers do not count,
+    // and nor does what a dropped link still holds for its far end: if the
+    // carrier closes without taking it, it goes when the next link comes up.
     bool idle() const;
 
 private:

@@ -100,7 +100,7 @@ Result Impl::touch(size_t store, std::string_view context, int64_t expires, Now 
 void Impl::queue_item(size_t store, const std::string& item, Now now) {
     Hosted& s = stores[store];
     for (Peer& p : peers) {
-        if (!accepted(s, p)) continue;
+        if (!carries(s, p)) continue;
         StoreLink& l = s.links[slot(p)];
         if (l.peer_state == frozen) continue;
         // The chunk rule, and the most items a write frame can count.
@@ -122,7 +122,7 @@ void Impl::queue_item(size_t store, const std::string& item, Now now) {
 void Impl::queue_delete(size_t store, const std::string& item, uint64_t entry, Now now) {
     Hosted& s = stores[store];
     for (Peer& p : peers) {
-        if (!accepted(s, p)) continue;
+        if (!carries(s, p)) continue;
         StoreLink& l = s.links[slot(p)];
         if (l.peer_state == frozen) continue;
         // In order with the writes before it.
@@ -150,7 +150,7 @@ void Impl::queue_delete(size_t store, const std::string& item, uint64_t entry, N
 void Impl::queue_touch(size_t store, const rs::Item& touch, Now now) {
     Hosted& s = stores[store];
     for (Peer& p : peers) {
-        if (!accepted(s, p)) continue;
+        if (!carries(s, p)) continue;
         StoreLink& l = s.links[slot(p)];
         auto found = l.dirty.find(touch.context);
         if (found == l.dirty.end()) {
@@ -305,7 +305,8 @@ void Impl::acknowledge_through(size_t store, uint64_t through) {
 void Impl::write_tick(Now now) {
     const uint64_t interval = spec.timing.send_interval;
     for (Peer& p : peers) {
-        if (p.phase != Phase::up) continue;
+        // A link in re-handshake seals nothing until it resumes.
+        if (p.phase != Phase::up || p.upkeep != Upkeep::none) continue;
         for (int i : by_wire) {
             const size_t store = static_cast<size_t>(i);
             StoreLink& l = stores[store].links[slot(p)];
@@ -324,7 +325,7 @@ uint64_t Impl::write_deadline() const {
     const uint64_t interval = spec.timing.send_interval;
     uint64_t earliest = never;
     for (const Peer& p : peers) {
-        if (p.phase != Phase::up) continue;
+        if (p.phase != Phase::up || p.upkeep != Upkeep::none) continue;
         for (int i : by_wire) {
             const StoreLink& l = stores[static_cast<size_t>(i)].links[slot(p)];
             if (l.batch_count != 0) earliest = std::min(earliest, l.batch_at + interval);

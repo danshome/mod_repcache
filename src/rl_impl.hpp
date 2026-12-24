@@ -39,6 +39,22 @@ constexpr uint64_t dirty_cost = 16;
 // Serving since its rs::Store was last made. Fresh: it has been out of step
 // with the peer for no longer than half the tombstone retention.
 constexpr uint8_t flag_seeded = 0x01, flag_fresh = 0x02;
+// The flags of a hello: the strict setting, and a link that resumes after a
+// planned re-handshake.
+constexpr uint8_t hello_strict = 0x01, hello_resume = 0x02;
+// The reasons of a rehandshake.
+constexpr uint8_t reason_refresh = 1, reason_rotation = 2;
+
+// Where a planned re-handshake with one peer stands: rl_upkeep.cpp. In every
+// state but none the link is quiet: store frames queued for the peer wait in
+// Peer::held, batches are not sealed on their interval, and nothing else of
+// a store is sent.
+enum class Upkeep : uint8_t {
+    none,
+    asking,     // this node queued rehandshake and waits for the answer
+    answered,   // this node queued go and waits for the connection to close
+    gap         // the connection is gone; what the link held is kept for the resume
+};
 
 // Where the link to one peer stands.
 enum class Phase : uint8_t {
@@ -98,6 +114,16 @@ struct Peer {
     bool bye_owed = false;        // this node leaves: its bye goes once nothing else is left to send
     bool bye_sent = false;
     bool bye_acked = false;       // the peer answered it
+    // The planned re-handshake, on this link: rl_upkeep.cpp.
+    Upkeep upkeep = Upkeep::none;
+    bool asked = false;           // this node's rehandshake on this connection has had no answer
+    uint8_t due_reason = reason_refresh;   // the reason of the start that is due
+    uint8_t reason = 0;           // the reason of the re-handshake under way
+    uint64_t due_at = never;      // mono_ms this node's next start is due
+    uint64_t asked_at = 0;        // mono_ms this node queued its rehandshake
+    uint64_t gap_at = 0;          // mono_ms of the go, sent or received
+    uint64_t generation = 0;      // from the peer's hello last accepted
+    std::deque<Frame> held;       // store frames queued while the link is quiet, in order
 };
 
 // How a round is run, which its two store hellos decide.
@@ -243,7 +269,9 @@ struct Impl {
     void bad_frame(Peer&, const unsigned char* frame, size_t length, Now);
     // Forgets everything that lasted only as long as the link, and gives back
     // what its queued frames were charged. With `farewell` the hello, refuse
-    // and bye still queued are kept for the far end.
+    // and bye still queued are kept for the far end. In a planned gap only
+    // the connection is forgotten: what the link holds of its stores is
+    // kept, its queued store frames are held, and its link frames go.
     void lose(Peer&, bool farewell);
     // Refuses the peer's hello: tells it why, remembers the cause and drops.
     void refuse_link(Peer&, Cause, Now);
@@ -391,6 +419,36 @@ struct Impl {
     // Sets `left` once the leave is over, and reports it.
     void check_left(Now);
     uint64_t leave_deadline() const;
+
+    // The planned re-handshake: rl_upkeep.cpp.
+
+    // A round with the peer is open, or one is to be opened.
+    bool round_open(const Peer&) const;
+    // The store's changes go to the peer: it is exchanged on the link, or
+    // was when a planned gap began, which keeps it.
+    bool carries(const Hosted&, const Peer&) const;
+    // A start that is due may be made now.
+    bool can_start(const Peer&) const;
+    void start_rehandshake(Peer&, Now);
+    // No answer, or not now: the start is given up and is due again later.
+    void give_up_start(Peer&, Now);
+    // Ends the quiet: what was held goes to the queue, in order.
+    void release_held(Peer&);
+    // These return false for a frame that is not allowed where it came.
+    bool on_rehandshake(Peer&, const Msg&, Now);
+    bool on_rehandshake_ack(Peer&, const Msg&, Now);
+    // The connection of a link whose go this node sent ended as the starter
+    // closed it. True when that is the planned gap, which it then begins;
+    // the caller asks the carrier to reconnect at once.
+    bool planned_gap(Peer&, Cause, Now);
+    // A hello came on a link in the gap. True when it resumes the link;
+    // otherwise what was kept is given up as for a loss, and the hello is
+    // the first of a new link.
+    bool resume(Peer&, const Msg&, Now);
+    // No resume within resume_wait of the go.
+    void resume_failed(Peer&, Now);
+    void upkeep_tick(Now);
+    uint64_t upkeep_deadline() const;
 };
 
 }  // namespace rl

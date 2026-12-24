@@ -170,6 +170,7 @@ if(BUILD_TESTING)
   rl_test(join)
   rl_test(write)
   rl_test(loss)
+  rl_test(upkeep)
   # In-engine read and touch figure; built with the tests, not run by CTest.
   add_executable(rs_bench tests/rs_bench.cpp)
   target_link_libraries(rs_bench PRIVATE rstore)
