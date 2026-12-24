@@ -32,7 +32,8 @@ struct NodeConfig {
 
 // linked: the link is up now. left: the peer's last link ended with its bye.
 // last_down: the cause of the last link_down. links: how many links came up;
-// losses: how many ended as unexplained losses.
+// losses: how many ended as unexplained losses (Event::link_down with b set),
+// whatever state the stores were in.
 struct PeerReport {
     uint16_t node = 0;
     bool linked = false, left = false;
@@ -62,8 +63,11 @@ struct StoreReport {
 };
 struct Report { std::vector<StoreReport> stores; std::vector<PeerReport> peers; };
 
-// Threads. read, state and state_word take no lock and make no network or
-// disk call. write, touch, serve_alone, report and stop take the one mutex
+// Threads. state and state_word are one atomic load. read takes no engine
+// mutex and makes no network or disk call: it loads the store with
+// std::atomic_load of its shared_ptr, which a standard library may serve with
+// a small lock of its own, and reads it under the shared lock of the context's
+// stripe (rs::Store::read). write, touch, serve_alone, report and stop take the one mutex
 // that guards every call into the engine, the transport's included; nothing
 // waits on the network while holding it. A delete is flushed to its file
 // while it is held. start and stop are calls of one thread: the one that

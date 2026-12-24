@@ -50,12 +50,14 @@ std::string key_message(Type type, const peer::Pin& pin) {
 
 }  // namespace
 
-Now clock_now(int64_t offset_ms) {
+uint64_t wall_now(int64_t offset_ms) {
     const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     const int64_t shifted = static_cast<int64_t>(wall) + offset_ms;
-    return Now{shifted > 0 ? static_cast<uint64_t>(shifted) : 1, steady_ms()};
+    return shifted > 0 ? static_cast<uint64_t>(shifted) : 1;
 }
+
+Now clock_now(int64_t offset_ms) { return Now{wall_now(offset_ms), steady_ms()}; }
 
 struct Net::Impl {
     // One connection to a peer, from the first byte to the close.
@@ -146,6 +148,18 @@ struct Net::Impl {
         if (std::this_thread::get_id() != loop_id.load()) wake.signal();
     }
 
+    // The connection is to close: nothing more is taken from it, only the
+    // engine's last frames go out, and with `planned` not even those; it is
+    // closed by peer_wait at the latest.
+    void shut(Conn& conn, bool planned) {
+        conn.dropping = true;
+        conn.planned = planned;
+        conn.close_at = steady_ms() + timing.peer_wait;
+        conn.holding = false;
+        conn.held.clear();
+        conn.own.clear();
+    }
+
     // Moves what Host::drop and Host::ready left for this peer onto its connection.
     void apply_control(Peer& p) {
         Control c;
@@ -160,15 +174,7 @@ struct Net::Impl {
         if (!c.drop) return;
         if (c.reconnect_now) p.reconnect_now = true;
         if (p.conn && p.conn->up) {
-            Conn& conn = *p.conn;
-            if (!conn.dropping) {
-                conn.dropping = true;
-                conn.planned = c.cause == Cause::planned;
-                conn.close_at = steady_ms() + timing.peer_wait;
-                conn.holding = false;
-                conn.held.clear();
-                conn.own.clear();
-            }
+            if (!p.conn->dropping) shut(*p.conn, c.cause == Cause::planned);
         } else if (!p.listens && p.reconnect_now) {
             // No connection is open: the next attempt is made at once.
             p.next_dial = std::min(p.next_dial, steady_ms());
@@ -359,12 +365,7 @@ struct Net::Impl {
             engine->link_down(p.spec.node, Cause::rotation_conflict, now());
         }
         // The link is down for the engine already; close without another report.
-        Conn& c = *p.conn;
-        c.dropping = true;
-        c.planned = true;
-        c.close_at = steady_ms() + timing.peer_wait;
-        c.holding = false;
-        c.own.clear();
+        shut(*p.conn, true);
     }
 
     void on_key(Peer& p, const peer::Bytes& frame) {
@@ -528,6 +529,11 @@ struct Net::Impl {
         if (!c.stream) return true;
         for (;;) {
             if (c.out_pos == c.out.size()) {
+                if (c.stream->pending_out() == 0) {
+                    c.out.clear();
+                    c.out_pos = 0;
+                    return true;
+                }
                 c.out.resize(65536);
                 c.out.resize(c.stream->take_out(c.out.data(), c.out.size()));
                 c.out_pos = 0;
@@ -566,10 +572,10 @@ struct Net::Impl {
             if (c.up && !c.dropping) deliver(p);
             send_out(p);
             const bool empty = flush(p);
-            // A stream that faulted behind a frame it handed out says so only
-            // by refusing to send.
-            if (c.up && !c.dropping && c.holding && !c.stream->can_send() && !c.stream->closed() &&
-                c.stream->pending_out() == 0 && empty)
+            // A stream that faulted behind the frame held here is given up
+            // once its last output, such as an alert, is written. A closed
+            // one ends as an end of stream, below.
+            if (c.up && !c.dropping && c.holding && c.stream->failed() && !c.stream->closed() && empty)
                 throw peer::Error("stream failed");
             if (c.dropping) {
                 if (((c.planned || c.drained) && empty) || t >= c.close_at) finish(p, 0);

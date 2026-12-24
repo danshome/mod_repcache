@@ -153,7 +153,7 @@ bool Impl::resume(Peer& p, const Msg& m, Now now) {
     if ((m.flags & hello_resume) == 0 || m.generation != p.generation || m.stores != p.announced) {
         // The peer restarted. What was kept is given up, as for a loss; the
         // hello of this node that may still wait for the far end stays.
-        host.event(Event::link_down, 0, p.node, static_cast<uint64_t>(Cause::resume_failed), 0);
+        host.event(Event::link_down, 0, p.node, static_cast<uint64_t>(Cause::resume_failed), 1);
         lose(p, true);
         peer_lost(p, now);
         return false;
@@ -174,7 +174,7 @@ bool Impl::resume(Peer& p, const Msg& m, Now now) {
 void Impl::resume_failed(Peer& p, Now now) {
     const bool connected = live(p.phase);
     p.upkeep = Upkeep::none;
-    host.event(Event::link_down, 0, p.node, static_cast<uint64_t>(Cause::resume_failed), 0);
+    host.event(Event::link_down, 0, p.node, static_cast<uint64_t>(Cause::resume_failed), !leaving);
     lose(p, connected);
     if (connected) {
         // The connection still open is the old one, or a new one whose hello

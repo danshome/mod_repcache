@@ -59,7 +59,6 @@ struct Node::Impl : Host {
     };
     struct PeerCount {
         PeerReport report;
-        bool lost_counted = false;   // the loss of this link is counted already
     };
 
     NodeConfig config;
@@ -130,7 +129,6 @@ struct Node::Impl : Host {
             if (p) {
                 p->report.linked = true;
                 p->report.left = false;
-                p->lost_counted = false;
                 ++p->report.links;
             }
             break;
@@ -138,13 +136,7 @@ struct Node::Impl : Host {
             if (p) {
                 p->report.linked = false;
                 p->report.last_down = static_cast<Cause>(a);
-            }
-            break;
-        case Event::peer_lost:
-            // Said by every Serving store; one loss of the link.
-            if (p && !p->lost_counted) {
-                p->lost_counted = true;
-                ++p->report.losses;
+                if (b != 0) ++p->report.losses;   // whatever state the stores are in
             }
             break;
         case Event::peer_left:
@@ -316,7 +308,8 @@ Read Node::read(unsigned store, std::string_view context, std::string_view key) 
     const State s = state(store);
     if (s != State::serving) return Read{};
     const std::shared_ptr<rs::Store> held = std::atomic_load(&n.hosted[store]->store);
-    return read_gated(s, held.get(), context, key, static_cast<int64_t>(n.now().wall_ms / 1000));
+    // Only the wall clock: the same one Net::now reads, with the same offset.
+    return read_gated(s, held.get(), context, key, static_cast<int64_t>(wall_now(n.wall_offset_ms) / 1000));
 }
 
 Written Node::write(unsigned store, rs::Op op) {

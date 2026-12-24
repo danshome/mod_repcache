@@ -39,5 +39,8 @@ public:
     void send(const Byte* frame, size_t n); // Requires can_send().
     bool receive(Bytes& frame);
     bool closed() const;
+    // An exception has been met, thrown or, behind a frame receive() handed
+    // out, kept for the next call: the stream is of no more use.
+    bool failed() const;
 };
 } // namespace peer

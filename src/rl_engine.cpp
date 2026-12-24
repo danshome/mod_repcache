@@ -479,8 +479,8 @@ void Impl::lose(Peer& p, bool farewell) {
 }
 
 void Impl::drop(Peer& p, Cause cause, Now now, bool reconnect_now) {
-    host.event(Event::link_down, 0, p.node, static_cast<uint64_t>(cause), 0);
     const bool loss = unexplained(p);
+    host.event(Event::link_down, 0, p.node, static_cast<uint64_t>(cause), loss);
     lose(p, true);
     p.phase = Phase::dropped;
     if (loss) peer_lost(p, now);
@@ -696,8 +696,8 @@ void Engine::link_down(uint16_t peer, Cause cause, Now now) {
         e.host.drop(peer, Cause::planned, true);
         return e.review(now);
     }
-    if (live(p->phase)) e.host.event(Event::link_down, 0, peer, static_cast<uint64_t>(cause), 0);
     const bool loss = cause != Cause::planned && e.unexplained(*p);
+    if (live(p->phase)) e.host.event(Event::link_down, 0, peer, static_cast<uint64_t>(cause), loss);
     e.lose(*p, false);
     p->phase = Phase::down;
     if (loss) e.peer_lost(*p, now);

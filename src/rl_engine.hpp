@@ -91,7 +91,8 @@ struct Written { Result result = Result::unavailable; int32_t version = 0; };
 //
 // What an event carries in a and b:
 //   link_up          a: how many stores the peer announced
-//   link_down        a: the Cause
+//   link_down        a: the Cause; b: 1 when the end is an unexplained loss, which
+//                    each Serving store then reports as peer_lost, else 0
 //   link_refused     a: the Cause
 //   store_refused    a: the Cause
 //   dropped_frame    a: the first byte of the frame, 0 when it was empty; b: its length

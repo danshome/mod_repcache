@@ -151,6 +151,7 @@ size_t Stream::take_out(Byte* into, size_t max) {
 bool Stream::established() const { return impl->fingerprint != Pin{}; }
 const Pin& Stream::remote() const { return impl->fingerprint; }
 bool Stream::closed() const { return impl->eof; }
+bool Stream::failed() const { return impl->failed; }
 bool Stream::can_send() const {
     return !impl->failed && established() && !closed() && pending_out() < Impl::output_mark;
 }
