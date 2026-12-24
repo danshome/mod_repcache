@@ -396,6 +396,15 @@ public:
     // told would have left them unsent.
     uint64_t unannounced() const { return unannounced_; }
 
+    // Read-only taps for a test that follows what each frame carried. Neither
+    // may call back into the Sim. on_frame is called with every frame an
+    // engine gives, as it is put on its way (delivered false, after any
+    // damage asked for), and with every frame handed to an engine, just
+    // before it is (delivered true). Injected frames are not shown. on_seen
+    // is called with each entry as seen() records it.
+    std::function<void(unsigned from, unsigned to, const std::string& frame, bool delivered)> on_frame;
+    std::function<void(unsigned node, const Seen&)> on_seen;
+
     // The node's deletion file, in memory. It lasts across kill and start.
     // How many entries it holds for the store.
     size_t kept(unsigned node, unsigned store = 0) const {
@@ -426,6 +435,7 @@ private:
             if (n.states.size() <= store) n.states.resize(store + 1, rl::State::failed);
             n.states[store] = state;
             n.seen.push_back(Seen{sim->now_, true, rl::Event{}, state, cause, store, 0, records, 0});
+            if (sim->on_seen) sim->on_seen(node, n.seen.back());
         }
         void store(unsigned store, std::shared_ptr<rs::Store> held) override {
             Node& n = sim->nodes_[node];
@@ -439,6 +449,7 @@ private:
                 event == rl::Event::store_refused)
                 cause = static_cast<rl::Cause>(a);
             n.seen.push_back(Seen{sim->now_, false, event, rl::State{}, cause, store, peer, a, b});
+            if (sim->on_seen) sim->on_seen(node, n.seen.back());
             if (event == rl::Event::link_up && sim->peer_of(node, peer)) {
                 Pair& p = sim->pair(node, peer);
                 if (p.up) p.accepted[side(node, peer)] = true;
@@ -658,6 +669,7 @@ private:
                 d.flying = false;
                 d.frame.clear();
                 ++d.delivered[static_cast<uint8_t>(frame[0])];
+                if (on_frame) on_frame(from, to, frame, true);
                 nodes_[to].engine->received(static_cast<uint16_t>(from), bytes(frame), frame.size(),
                                             now_of(to));
                 progress = true;
@@ -667,7 +679,7 @@ private:
         if (p.up && !d.flying && d.want) {
             std::string frame;
             if (nodes_[from].engine->next_frame(static_cast<uint16_t>(to), frame, now_of(from))) {
-                launch(p, d, std::move(frame));
+                launch(from, to, p, d, std::move(frame));
                 progress = true;
             } else {
                 d.want = false;
@@ -694,7 +706,7 @@ private:
         }
     }
 
-    void launch(Pair& p, Dir& d, std::string frame) {
+    void launch(unsigned from, unsigned to, Pair& p, Dir& d, std::string frame) {
         CHECK(!frame.empty());
         const auto damaged = d.corrupt.find(static_cast<uint8_t>(frame[0]));
         if (damaged != d.corrupt.end()) {
@@ -713,6 +725,7 @@ private:
         }
         uint64_t delay = p.delay_min;
         if (p.delay_max > p.delay_min) delay += generator_.below(uint64_t{p.delay_max} - p.delay_min + 1);
+        if (on_frame) on_frame(from, to, frame, false);
         d.frame = std::move(frame);
         d.flying = true;
         d.due = now_ + delay;
@@ -818,7 +831,7 @@ private:
                     const unsigned from = ends[s], to = ends[1 - s];
                     if (nodes_[from].engine->next_frame(static_cast<uint16_t>(to), frame, now_of(from))) {
                         ++unannounced_;
-                        launch(p, d, std::move(frame));
+                        launch(from, to, p, d, std::move(frame));
                         calm = false;
                     }
                 }

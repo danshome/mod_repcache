@@ -171,6 +171,10 @@ if(BUILD_TESTING)
   rl_test(write)
   rl_test(loss)
   rl_test(upkeep)
+  # The link simulation takes its seed count: 20 in a Debug build, else 200.
+  add_executable(check_rl_sim tests/rl_sim.cpp)
+  target_link_libraries(check_rl_sim PRIVATE rlink)
+  add_test(NAME rs_link_sim COMMAND check_rl_sim $<IF:$<CONFIG:Debug>,20,200>)
   # In-engine read and touch figure; built with the tests, not run by CTest.
   add_executable(rs_bench tests/rs_bench.cpp)
   target_link_libraries(rs_bench PRIVATE rstore)
