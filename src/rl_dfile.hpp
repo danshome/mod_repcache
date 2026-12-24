@@ -53,8 +53,10 @@ public:
     // Unix the directory is then synced. What this object holds always
     // follows the file: once the rename or the removal is done it takes the
     // new state, even when the directory sync after it fails, and when it is
-    // not done both stay as they were.
-    void drop_through(uint64_t id);
+    // not done both stay as they were. False when it is not done for an error
+    // (the new file, the rename or the removal); true otherwise, also when
+    // there was nothing to drop or the file has failed.
+    bool drop_through(uint64_t id);
     uint64_t bytes() const { return bytes_; }      // the file's size; 0 when there is no file
     uint64_t entries() const { return records_.size(); }
     uint64_t torn() const { return torn_; }        // 1 when open cut off a torn last record

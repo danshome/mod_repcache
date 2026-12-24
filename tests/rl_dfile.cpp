@@ -16,6 +16,7 @@
 #include "rl_dfile.hpp"
 #include "rl_test_access.hpp"
 #include "rs_check.hpp"
+#include "rs_wire.hpp"
 
 namespace {
 
@@ -81,7 +82,7 @@ std::unique_ptr<rl::DeleteFile> with_entries(const std::string& path, int n, uin
 const uint64_t header = 8;
 uint64_t record_size(int n) {
     const rs::Item t = tombstone(n);
-    return 8 + 4 + 65 + t.context.size() + t.key.size();
+    return 8 + 4 + rs::item_head + rs::item_tag_size + t.context.size() + t.key.size();
 }
 
 }  // namespace
@@ -116,7 +117,7 @@ int main() {
     {   // drop: drop_through(2) leaves entry 3; drop_through(3) removes the file
         Dir d;
         auto f = with_entries(d.file(), 3);
-        f->drop_through(2);
+        CHECK(f->drop_through(2));
         CHECK(f->entries() == 1 && f->bytes() == header + record_size(3));
         {
             std::unique_ptr<rl::DeleteFile> again;
@@ -176,7 +177,7 @@ int main() {
         std::unique_ptr<rl::DeleteFile> f;
         Entries read;
         std::string flipped = whole;
-        flipped[header + record_size(1) + 12 + 60] ^= 0x01;   // the first byte of the second item's key
+        flipped[header + record_size(1) + 12 + rs::item_head + tombstone(2).context.size()] ^= 0x01;   // the first byte of the second item's key
         overwrite(d.file(), flipped);
         CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged);
         CHECK(!f);
@@ -238,6 +239,15 @@ int main() {
         CHECK(!f->append(2, tombstone(2)) && !fs::exists(d.file()));
         f->drop_through(2);
         CHECK(f->failed() && f->entries() == 0);
+    }
+    {   // a drop that cannot be done says so, and the file and the object stay as they were
+        Dir d;
+        auto f = with_entries(d.file(), 3);
+        const std::string before = contents(d.file());
+        fs::create_directories(d.file() + ".new/x");   // the rewrite cannot make its new file
+        CHECK(!f->drop_through(2) && f->entries() == 3 && !f->failed() && contents(d.file()) == before);
+        fs::remove_all(d.file() + ".new");
+        CHECK(f->drop_through(2) && f->entries() == 1);
     }
     {   // a failed directory sync after the rewrite's rename: the object takes
         // the rewritten file, and the next append follows its new end

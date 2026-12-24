@@ -68,7 +68,7 @@ struct Node::Impl : Host {
         // own state line for it, which repeats that one, is not written.
         bool file_failed = false;
         uint64_t damaged_dropped = 0, no_room_dropped = 0, deletes_kept = 0, deletes_unsaved = 0,
-                 deletes_acked = 0, torn = 0;
+                 deletes_acked = 0, torn = 0, drops_failed = 0;
     };
     struct PeerCount {
         PeerReport report;
@@ -197,7 +197,8 @@ struct Node::Impl : Host {
         return true;
     }
     void drop_deletes(unsigned store, uint64_t through) override {
-        if (store < hosted.size() && hosted[store]->file) hosted[store]->file->drop_through(through);
+        if (store < hosted.size() && hosted[store]->file && !hosted[store]->file->drop_through(through))
+            ++hosted[store]->drops_failed;
     }
 };
 
@@ -399,6 +400,7 @@ Report Node::report() const {
         s.deletes_unsaved = h.deletes_unsaved;
         s.deletes_acked = h.deletes_acked;
         s.torn = h.torn;
+        s.drops_failed = h.drops_failed;
         r.stores.push_back(std::move(s));
     }
     for (const Impl::PeerCount& p : n.peers) r.peers.push_back(p.report);

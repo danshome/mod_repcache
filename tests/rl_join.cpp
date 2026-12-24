@@ -216,8 +216,8 @@ void starting() {
         Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle());
         CHECK(s.state(1) == State::serving && s.state(2) == State::serving);
         CHECK(s.count(1, Event::started_empty) == 1 && s.count(2, Event::started_empty) == 1 && s.now() < 1000);
-        CHECK(last_cause(s, 1) == Cause::quorum && last_cause(s, 2) == Cause::quorum && s.unannounced() == 0);
-        CHECK(s.engine(1).reason(0) == Cause::quorum && s.count(1, Event::recovered) == 0);
+        CHECK(last_cause(s, 1) == Cause::both_joining && last_cause(s, 2) == Cause::both_joining && s.unannounced() == 0);
+        CHECK(s.engine(1).reason(0) == Cause::both_joining && s.count(1, Event::recovered) == 0);
         CHECK(s.count(1, Event::exchange_begin) == 1 && s.count(1, Event::exchange_end) == 1);
         CHECK(last_of(s, 1, Event::exchange_begin).a == 1 && last_of(s, 1, Event::exchange_begin).b == 1);
         CHECK(last_of(s, 1, Event::exchange_end).a == 0 && last_of(s, 1, Event::exchange_end).b == 1);
@@ -242,10 +242,14 @@ void starting() {
     {   // a peer that answers and refuses is not "no peer"
         Sim s(1, {}); s.skew(2, 9000); s.start(1); s.start(2); s.run(120000);
         CHECK(s.state(1) == State::joining && s.engine(1).reason(0) == Cause::clock);
-        Sim gone(1, {}); gone.start(1); gone.start(2);                     // nor is one whose hello was taken and went
+        Sim gone(1, {}); gone.start(1); gone.start(2);   // one whose hello was taken and went: the wait starts again from the loss
         CHECK(gone.run_until([&] { return gone.count(1, Event::link_up) == 1; }) && gone.state(1) == State::joining);
-        gone.kill(2); gone.run(120000);
-        CHECK(gone.state(1) == State::joining);
+        gone.kill(2); gone.run(29999); CHECK(gone.state(1) == State::joining);
+        gone.run(1); CHECK(gone.state(1) == State::serving && last_cause(gone, 1) == Cause::alone);
+        SimOptions st; st.strict = true;                  // Strict stays Joining
+        Sim held(1, st); held.start(1); held.start(2);
+        CHECK(held.run_until([&] { return held.count(1, Event::link_up) == 1; }));
+        held.kill(2); held.run(120000); CHECK(held.state(1) == State::joining);
         Sim mute(1, {}); mute.start(1); mute.start(2); mute.run(0); mute.kill(2); mute.run(31000);
         CHECK(mute.count(1, Event::link_up) == 0 && mute.state(1) == State::serving);   // gone before its hello: no answer
     }

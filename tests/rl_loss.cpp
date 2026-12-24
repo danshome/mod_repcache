@@ -98,6 +98,37 @@ void leaving() {
         Sim s(1, {}); s.start(1); s.engine(1).link_down(2, Cause::pin, s.now_of(1)); s.run(31000);
         CHECK(s.state(1) == State::joining && s.engine(1).reason(0) == Cause::pin);
     }
+    // A node that has never served takes its copy from node 2, which is lost after its covers and part of its
+    // records and stays down. Available: the wait starts again from the loss, and the node then serves with
+    // what it took; nothing deleted comes back. Strict: it stays Joining.
+    for (const bool strict : {false, true}) {
+        if (!wanted(strict ? "merge_lost_strict" : "merge_lost")) continue;
+        SimOptions o; o.strict = strict; o.chunk_bytes = 1024;
+        Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+        s.kill(1); s.run(100); s.engine(2).serve_alone(s.now_of(2)); CHECK(s.state(2) == State::serving);
+        fill(s, 2, 100);
+        for (int i = 0; i < 10; ++i) CHECK(s.remove(2, "c", "k" + std::to_string(i)).result == rl::Result::ok);
+        s.start(1);
+        CHECK(s.run_until([&] { return s.frames(2, 1, rl::Type::xchunk) >= 3; }));   // the covers, then records
+        s.kill(2);
+        const uint64_t lost_at = s.now();
+        CHECK(s.state(1) == State::joining && s.store(1).records() > 0 && s.store(1).records() < 90);
+        s.run(29000); CHECK(s.state(1) == State::joining);
+        s.run(2000);
+        if (strict) {
+            CHECK(s.state(1) == State::joining);
+            continue;
+        }
+        CHECK(s.state(1) == State::serving && last_cause(s, 1) == Cause::alone && s.now() - lost_at >= 30000);
+        CHECK(s.count(1, Event::started_empty) == 0 && s.count(1, Event::recovered) == 1);
+        unsigned present = 0;
+        for (int i = 0; i < 100; ++i) {
+            const rl::Read r = s.read(1, "c", "k" + std::to_string(i));
+            if (i < 10) CHECK(r.result == rl::Result::missing);   // covered: deleted on node 2, absent here
+            if (r.result == rl::Result::ok) { CHECK(r.value == "v" + std::to_string(i)); ++present; }
+        }
+        CHECK(present == s.store(1).records() && present > 0 && present < 90);   // what was taken, and only that
+    }
     if (wanted("sim_leave")) {   // Sim::leave waits for the engine to have left; the peer keeps serving, Available
         Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle()); fill(s, 1, 3); s.touch(1, "c", 600);
         const int64_t expires = s.read(1, "c", "k0").expires;

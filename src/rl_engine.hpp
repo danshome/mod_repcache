@@ -26,7 +26,7 @@ struct Now { uint64_t wall_ms = 0, mono_ms = 0; };
 enum class State : uint8_t { failed = 0, joining = 1, serving = 2, frozen = 3 };
 enum class Result : uint8_t { ok, missing, exists, conflict, no_room, too_large, invalid, unavailable };
 enum class Cause : uint8_t {
-    none, start, config, too_many_members, link_allowance, deletion_file, merged, quorum, alone, by_operator,
+    none, start, config, too_many_members, link_allowance, deletion_file, merged, both_joining, alone, by_operator,
     peer_lost, relinked, stale_copy,                                             // state changes
     lost, closed, planned, version, node, members, clock, setting, pin, hello_timeout, exchange_stalled,
     keepalive, bad_frame, bad_item, resume_failed, rotation_conflict, queue_full,   // link down or refused
@@ -55,8 +55,11 @@ struct Timing {
 // kept_deletes are the deletion entries the host read back at start, with
 // their ids, ascending. Each is merged into the new store before the store
 // first reports its state, and the ids given to new entries continue after
-// the largest. deletes_damaged says the host could not read them all: the
-// store is then Failed with cause deletion_file and serves and links nothing.
+// the largest. A store is Failed with cause deletion_file, and serves and
+// links nothing, in three ways: deletes_damaged says the host could not read
+// the entries back; a kept entry is refused when it is merged (a stamp the
+// clock does not take, or a merge that is not ok); or the host calls
+// Engine::fail while the store runs.
 struct StoreSpec {
     std::string name;
     rs::Config config;
@@ -157,8 +160,13 @@ struct Host {
 //   back-off.
 //
 // Holding a peer back. While can_receive(peer) is false the carrier does not
-// call `received` for that peer, and asks again after each next_frame. That
-// bounds the answers a peer that sends and never reads can make a node hold.
+// call `received` for that peer, and asks again after each next_frame. In
+// this release can_receive is always true outside the tests: every answer a
+// peer can drive is bounded by its type (one link frame of each type waits at
+// a time, a newer one taking its place) or by a flag (a store's state,
+// refusal, ack or xdone, owed once and built when taken), so a peer that sends and never reads cannot make a
+// node hold more. Only the tests queue answers bounded by count, to exercise
+// the hold; the carrier keeps the contract for any that a later release adds.
 //
 // A link is refused when the two nodes cannot work together at all: a
 // different protocol version, a node number other than the one the connection

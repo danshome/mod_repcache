@@ -220,7 +220,7 @@ std::string report_line(const rl::Report& r) {
             << " link_fixed=" << s.link.fixed << " link_used=" << s.link.used << " link_peak=" << s.link.peak
             << " damaged_dropped=" << s.damaged_dropped << " no_room_dropped=" << s.no_room_dropped
             << " deletes_kept=" << s.deletes_kept << " deletes_unsaved=" << s.deletes_unsaved
-            << " deletes_acked=" << s.deletes_acked << " torn=" << s.torn;
+            << " deletes_acked=" << s.deletes_acked << " torn=" << s.torn << " drops_failed=" << s.drops_failed;
         between = " ; ";
     }
     for (const rl::PeerReport& p : r.peers) {

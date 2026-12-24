@@ -51,7 +51,7 @@ All in milliseconds. None may be 0.
 | Setting | Default | What it bounds |
 | --- | --- | --- |
 | `peer_wait` | 800 | How long a hello is waited for, and how long a closing connection may take to send what was queued for it |
-| `startup_wait` | 30000 | How long an Available server that has never had an answer from its peer (its hello accepted, or a refusal) waits before it serves alone |
+| `startup_wait` | 30000 | How long an Available server that has never had an answer from its peer (its hello accepted, or a refusal) waits before it serves alone. One that has never served and loses its peer before a merge completes waits this long again from the loss, then serves with what it has taken |
 | `backoff_min` | 200 | The first wait before a new connection attempt |
 | `backoff_max` | 5000 | The longest wait between attempts |
 | `send_interval` | 100 | The longest a write or a touch waits before it goes to the peer |
@@ -200,8 +200,8 @@ Why a store is in its state:
 | `link_allowance` | Failed: the link allowance is too small for the link's fixed part and two items |
 | `deletion_file` | Failed: the deletion file cannot be read, a kept entry cannot be put back, the directory does not allow files, or a write to the file could not be undone |
 | `merged` | Serving: a merge with a serving peer finished |
-| `quorum` | Serving: a merge finished with a peer that was joining too |
-| `alone` | Serving without a peer: the server is its own only member, or it never reached its peer within `startup_wait` (Available) |
+| `both_joining` | Serving: a merge finished with a peer that was joining too |
+| `alone` | Serving without a peer: the server is its own only member, or it had no answer from its peer within `startup_wait` (Available), counted again from the loss of a peer whose merge had begun |
 | `by_operator` | Serving: the operator told the server to serve alone |
 | `peer_lost` | Frozen: the peer was lost without a goodbye (Strict) |
 | `relinked` | Joining: the link to the peer was accepted again, and a merge decides how the store rejoins |
@@ -237,8 +237,9 @@ Why a link went down or was refused, or why one store was refused on it:
 - **A long split gives up one side's writes.** After a split longer than half
   the tombstone retention the two copies are not merged item by item: the
   higher-numbered server gives up the creates and updates it made alone and
-  takes the other's copy. It keeps its deletes, which come back from its
-  deletion file.
+  takes the other's copy. It keeps its deletes: the tombstones still in force
+  are kept in memory when its copy is given up, and sent to the other server,
+  so nothing it deleted returns.
 - **A crash loses what was not yet sent.** Creates and updates are sent to the
   peer in the background, within `send_interval`; those not yet sent when a
   server crashes are lost with it. Deletes are not: they are in the deletion

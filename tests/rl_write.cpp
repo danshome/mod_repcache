@@ -200,10 +200,20 @@ void lies() {
 
 void memory() {
     if (wanted("silent_peer")) {   // a peer that reads nothing: memory stays inside the allowance, and a round carries what could not wait
-        Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle()); s.stall(1, 2, true);
-        for (int i = 0; i < 5000; ++i) { CHECK(s.create(1, "c", "k" + std::to_string(i), std::string(200, 'v')).result != rl::Result::unavailable);
-                                         auto u = s.engine(1).link_usage(0); CHECK(u.fixed + u.used <= u.allowance); s.run(1); }
+        // A budget of 4 MiB holds every write, so the link allowance (1 MiB) is what runs out. A write
+        // is refused before it is made when its charge does not fit; a touch is made, and when what it
+        // owes the peer does not fit, that is given up and a round carries it (cannot_queue).
+        SimOptions o; o.stores[0].config.budget = uint64_t{4} << 20;
+        Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle()); s.stall(1, 2, true);
+        const unsigned rounds = s.count(1, Event::exchange_begin);
+        const auto fits = [&] { auto u = s.engine(1).link_usage(0); return u.fixed + u.used <= u.allowance; };
+        for (int i = 0; i < 5000; ++i) { CHECK(s.create(1, "c" + std::to_string(i), "k", std::string(200, 'v')).result != rl::Result::unavailable);
+                                         CHECK(fits()); s.run(1); }
+        CHECK(s.engine(1).link_usage(0).refused > 0);   // the allowance ran out
+        for (int i = 0; i < 200; ++i) { CHECK(s.touch(1, "c" + std::to_string(i), 600) == rl::Result::ok); CHECK(fits()); }
         s.stall(1, 2, false); CHECK(s.settle() && same(s, 1, 2));
+        CHECK(s.count(1, Event::exchange_begin) > rounds);   // the overflow path ran: a round carried what was given up
+        CHECK(s.read(2, "c0", "k").expires == s.read(1, "c0", "k").expires);
     }
 }
 

@@ -43,7 +43,10 @@ struct PeerReport {
 // a failed integrity check or for want of room. deletes_kept counts the
 // entries written to the deletion file, deletes_unsaved the deletes refused
 // because one could not be, deletes_acked the times the peer's hold grew.
-// torn is 1 when the file's torn last record was cut off at start. A store
+// torn is 1 when the file's torn last record was cut off at start.
+// drops_failed counts the times acknowledged entries could not be dropped
+// from the file (DeleteFile::drop_through); they stay, and go with a later
+// drop. A store
 // whose deletion file failed while running (DeleteFile::failed) is Failed with
 // reason deletion_file from then on (Engine::fail): its reads, writes and
 // touches answer unavailable and it links nothing until the process restarts.
@@ -55,7 +58,7 @@ struct StoreReport {
     rs::Usage usage;
     LinkUsage link;
     uint64_t damaged_dropped = 0, no_room_dropped = 0, deletes_kept = 0, deletes_unsaved = 0, deletes_acked = 0;
-    uint64_t torn = 0;
+    uint64_t torn = 0, drops_failed = 0;
 };
 struct Report { std::vector<StoreReport> stores; std::vector<PeerReport> peers; };
 

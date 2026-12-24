@@ -15,6 +15,7 @@
 // this file alone; the Windows call is written DeleteFileW below.
 #undef DeleteFile
 #else
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -28,9 +29,6 @@ namespace fs = std::filesystem;
 const char magic[8] = {'R', 'C', 'D', 'E', 'L', 0, 0, 1};
 constexpr size_t header_size = sizeof(magic);
 constexpr size_t record_head = 8 + 4;   // id and length
-// The fixed part of an encoded item, before its context, key and value
-// (src/rs_wire.cpp), and the tag after them.
-constexpr size_t item_head = 57, item_tag = 8;
 
 void put(std::string& out, uint64_t v, int bytes) {
     for (int i = bytes - 1; i >= 0; --i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
@@ -96,11 +94,21 @@ bool unlink_file(const std::string& path) { return DeleteFileW(fs::path(path).c_
 // MOVEFILE_WRITE_THROUGH and DeleteFileW need no directory sync after them.
 bool sync_parent(const std::string&) { return true; }
 #else
+// Flushed to the disk (spec 4.5a). On Apple fsync leaves the bytes in the
+// drive's cache and F_FULLFSYNC flushes it; fsync stands in only where the
+// file system does not support that.
+bool flush(int fd) {
+#ifdef __APPLE__
+    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+    if (errno != ENOTSUP && errno != EINVAL && errno != ENOTTY) return false;
+#endif
+    return fsync(fd) == 0;
+}
 bool sync_parent(const std::string& path) {
     const std::string dir = fs::path(path).parent_path().string();
     const int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return false;
-    const bool ok = fsync(fd) == 0;
+    const bool ok = flush(fd);
     return ::close(fd) == 0 && ok;
 }
 bool write_all(int fd, uint64_t offset, const std::string& data) {
@@ -112,12 +120,12 @@ bool write_all(int fd, uint64_t offset, const std::string& data) {
     }
     return true;
 }
-// Once fsync has succeeded the bytes are on the disk, so the result of the
+// Once the flush has succeeded the bytes are on the disk, so the result of the
 // close after it does not change what the file holds and is not an error.
 Made create(const std::string& path, const std::string& data) {
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return Made::absent;
-    const bool ok = write_all(fd, 0, data) && fsync(fd) == 0;
+    const bool ok = write_all(fd, 0, data) && flush(fd);
     ::close(fd);
     return ok ? Made::ok : Made::partial;
 }
@@ -125,8 +133,8 @@ Wrote write_at(const std::string& path, uint64_t offset, const std::string& data
     const int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return Wrote::back;
     const bool ok = write_all(fd, offset, data) &&
-                    ftruncate(fd, static_cast<off_t>(offset + data.size())) == 0 && fsync(fd) == 0;
-    const bool cut = ok || (ftruncate(fd, static_cast<off_t>(offset)) == 0 && fsync(fd) == 0);
+                    ftruncate(fd, static_cast<off_t>(offset + data.size())) == 0 && flush(fd);
+    const bool cut = ok || (ftruncate(fd, static_cast<off_t>(offset)) == 0 && flush(fd));
     ::close(fd);
     return ok ? Wrote::ok : cut ? Wrote::back : Wrote::left;
 }
@@ -201,9 +209,10 @@ DeleteFile::Opened DeleteFile::open(const std::string& path, uint64_t max_bytes,
         if (length > left - record_head) {
             // Torn only when what is there agrees with the length: a length
             // that grew would otherwise hide the records after it.
-            if (left - record_head >= item_head) {
+            if (left - record_head >= rs::item_head) {
                 const unsigned char* item = bytes + at + record_head;
-                const uint64_t own = item_head + get(item + 1, 2) + get(item + 3, 2) + get(item + 5, 4) + item_tag;
+                const uint64_t own =
+                    rs::item_head + get(item + 1, 2) + get(item + 3, 2) + get(item + 5, 4) + rs::item_tag_size;
                 if (own != length) return Opened::damaged;
             }
             torn = true;
@@ -270,19 +279,19 @@ bool DeleteFile::append(uint64_t id, const rs::Item& item) {
     return true;
 }
 
-void DeleteFile::drop_through(uint64_t id) {
+bool DeleteFile::drop_through(uint64_t id) {
     size_t keep = 0;
     while (keep < records_.size() && records_[keep].first <= id) ++keep;
-    if (failed_ || keep == 0) return;
+    if (failed_ || keep == 0) return true;
     // A directory sync that fails after the removal or the rename leaves the
     // state taken: the file is gone or rewritten, and at worst a crash brings
     // back entries already acknowledged, which are dropped again later.
     if (keep == records_.size()) {
-        if (!unlink_file(path_)) return;
+        if (!unlink_file(path_)) return false;
         records_.clear();
         bytes_ = 0;
         sync_dir(path_);
-        return;
+        return true;
     }
     std::string data(magic, header_size);
     for (size_t i = keep; i < records_.size(); ++i) data += records_[i].second;
@@ -291,14 +300,15 @@ void DeleteFile::drop_through(uint64_t id) {
     fs::remove(temp, error);   // left by a stop in the middle of an earlier rewrite
     const Made made = create(temp, data);
     if (made == Made::partial) unlink_file(temp);
-    if (made != Made::ok) return;
+    if (made != Made::ok) return false;
     if (!rename_over(temp, path_)) {
         unlink_file(temp);
-        return;
+        return false;
     }
     records_.erase(records_.begin(), records_.begin() + static_cast<std::ptrdiff_t>(keep));
     bytes_ = data.size();
     sync_dir(path_);
+    return true;
 }
 
 }  // namespace rl

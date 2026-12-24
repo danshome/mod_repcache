@@ -106,7 +106,7 @@ const char* name(Cause c) {
     case Cause::link_allowance: return "link_allowance";
     case Cause::deletion_file: return "deletion_file";
     case Cause::merged: return "merged";
-    case Cause::quorum: return "quorum";
+    case Cause::both_joining: return "both_joining";
     case Cause::alone: return "alone";
     case Cause::by_operator: return "by_operator";
     case Cause::peer_lost: return "peer_lost";
@@ -419,6 +419,19 @@ Msg Impl::hello(Now now) const {
 
 void Impl::lose(Peer& p, bool farewell) {
     const bool gap = p.upkeep == Upkeep::gap;
+    // Available, never served: a link whose hello was accepted ends before a
+    // merge completed. The startup wait starts again from now; with no first
+    // contact by its end the node serves alone with what it has taken, every
+    // cover first, so nothing deleted comes back (spec 4.6). Strict stays
+    // Joining.
+    if (!gap && !spec.strict && !served_once && linked_once && (p.phase == Phase::stores || p.phase == Phase::up)) {
+        linked_once = false;
+        started = at.mono_ms;
+        for (int i : by_wire) {
+            Hosted& s = stores[static_cast<size_t>(i)];
+            if (s.state == State::joining) s.wait_until = at.mono_ms + spec.timing.startup_wait;
+        }
+    }
     if (!gap) {
         for (int i : by_wire) {
             Hosted& s = stores[static_cast<size_t>(i)];
@@ -903,7 +916,9 @@ Result Engine::touch(unsigned store, std::string_view context, int64_t expires, 
     Impl& e = *impl_;
     e.at = now;
     if (e.leaving || store >= e.stores.size() || e.stores[store].state != State::serving) return Result::unavailable;
-    return e.touch(store, context, expires, now);
+    const Result result = e.touch(store, context, expires, now);
+    e.review(now);
+    return result;
 }
 
 void Engine::serve_alone(Now now) {

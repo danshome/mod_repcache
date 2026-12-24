@@ -211,7 +211,7 @@ void clean_pair() {
         Sim s(1, {}); s.start(1); s.start(2); s.run(100);
         CHECK(s.count(1, Event::link_up) == 1 && s.count(1, Event::link_refused) == 0 && s.count(2, Event::store_refused) == 0);
         CHECK(s.frames(1, 2, rl::Type::hello) == 1 && s.frames(1, 2, rl::Type::store_hello) == 1);
-        CHECK(s.linked(1, 2) && s.state(1) == State::serving && s.engine(1).reason(0) == Cause::quorum);
+        CHECK(s.linked(1, 2) && s.state(1) == State::serving && s.engine(1).reason(0) == Cause::both_joining);
         CHECK(s.engine(1).idle() && s.engine(2).idle() && s.engine(1).link_usage(0).used == 0);
         Sim lone(1, {}); lone.start(1); lone.run(100);                     // a store that is Joining answers nothing
         CHECK(lone.state(1) == State::joining && lone.engine(1).reason(0) == Cause::start);
@@ -231,7 +231,7 @@ void clean_pair() {
         CHECK(s.frames(1, 2, rl::Type::ping) >= 10 && s.frames(2, 1, rl::Type::pong) >= 10);
         CHECK(s.frames(1, 2, rl::Type::ping) <= 13 && s.unannounced() == 0);
         s.kill(2);                                  // the survivor is told, and settles alone
-        CHECK(last_down(s, 1) == Cause::lost && s.settle() && s.engine(1).reason(0) == Cause::quorum);
+        CHECK(last_down(s, 1) == Cause::lost && s.settle() && s.engine(1).reason(0) == Cause::both_joining);
         s.start(2);
         CHECK(s.settle() && s.linked(1, 2) && s.count(1, Event::link_up) == 2);
         s.cut(1, 2);
@@ -260,7 +260,7 @@ void link_refusals() {
         SimOptions both; both.strict = true;                               // the setting is told, so two nodes that share it link
         Sim p(1, both); p.start(1); p.start(2);
         CHECK(p.settle() && p.linked(1, 2) && p.count(1, Event::link_refused) == 0 && p.count(2, Event::link_refused) == 0);
-        CHECK(p.engine(1).reason(0) == Cause::quorum && p.engine(2).reason(0) == Cause::quorum);
+        CHECK(p.engine(1).reason(0) == Cause::both_joining && p.engine(2).reason(0) == Cause::both_joining);
     }
     {   // a refusal that only one side makes is remembered by the other, under the same cause
         Sim s(1, {}); s.start(1); s.start(2); s.run(0);                    // linked, both hellos still on their way
@@ -272,7 +272,7 @@ void link_refusals() {
         CHECK(s.frames(1, 2, rl::Type::refuse) == 1 && s.frames(2, 1, rl::Type::refuse) == 0);
         CHECK(s.count(1, Event::dropped_frame) == 0);
         s.run(2000);                                                       // the next hello is accepted and clears it
-        CHECK(s.linked(1, 2) && s.engine(1).reason(0) == Cause::quorum && s.engine(2).reason(0) == Cause::quorum);
+        CHECK(s.linked(1, 2) && s.engine(1).reason(0) == Cause::both_joining && s.engine(2).reason(0) == Cause::both_joining);
     }
     {   // a key the transport refused is remembered the same way
         Sim s(1, {}); s.start(1);
@@ -317,10 +317,10 @@ void clocks() {
         CHECK(s.settle() && s.linked(1, 2) && s.count(1, Event::link_refused) == 0 && s.count(2, Event::link_refused) == 0);
         s.run(60000);                               // the tolerance of the stores that are left is the node's
         CHECK(s.linked(1, 2) && s.count(1, Event::link_down) == 0 && s.count(2, Event::link_down) == 0);
-        CHECK(s.frames(1, 2, rl::Type::store_hello) == 1 && s.state(1, 0) == State::failed && s.engine(1).reason(1) == Cause::quorum);
+        CHECK(s.frames(1, 2, rl::Type::store_hello) == 1 && s.state(1, 0) == State::failed && s.engine(1).reason(1) == Cause::both_joining);
         Sim half(1, o); half.edit(1, exact); half.start(1); half.start(2); half.run(2000);   // the peer finds it absent
         CHECK(half.state(1, 0) == State::failed && half.state(2, 0) == State::joining && half.linked(1, 2));
-        CHECK(half.engine(2).reason(0) == Cause::absent && half.engine(2).reason(1) == Cause::quorum);
+        CHECK(half.engine(2).reason(0) == Cause::absent && half.engine(2).reason(1) == Cause::both_joining);
         Sim spent(1, o);                            // nor does any other Failed store count towards the node's tolerance
         spent.edit(1, [](rl::NodeSpec& n) { n.stores[0].config.clock_tolerance = 1; n.stores[0].link_allowance = 4096; });
         spent.skew(2, 3000); spent.start(1); spent.start(2); spent.run(2000);
@@ -417,7 +417,7 @@ void dropped_links() {
         CHECK(s.settle() && s.engine(1).idle() && s.engine(1).reason(0) == Cause::clock);
         s.skew(2, 0); s.stall(1, 2, false); s.start(2);                     // the next link starts clean
         CHECK(s.settle() && s.linked(1, 2) && s.frames(1, 2, rl::Type::refuse) == 0 && s.frames(1, 2, rl::Type::hello) == 1);
-        CHECK(s.engine(1).reason(0) == Cause::quorum && s.unannounced() == 0);
+        CHECK(s.engine(1).reason(0) == Cause::both_joining && s.unannounced() == 0);
     }
     {   // the same when the pair is cut instead
         Sim s(1, {}); s.skew(2, 6001); s.stall(1, 2, true); s.start(1); s.start(2); s.run(5);
@@ -787,14 +787,14 @@ void store_refusals() {
         Sim s(1, o); s.edit(2, [](rl::NodeSpec& n) { n.stores[1].config.budget += 1; });
         s.start(1); s.start(2); s.run(2000);
         CHECK(s.engine(1).reason(1) == Cause::shape_budget && s.engine(2).reason(1) == Cause::shape_budget);
-        CHECK(s.engine(1).reason(0) == Cause::quorum && s.count(1, Event::link_refused) == 0);
+        CHECK(s.engine(1).reason(0) == Cause::both_joining && s.count(1, Event::link_refused) == 0);
         CHECK(s.count(1, Event::store_refused, 1) == 1 && s.count(2, Event::store_refused, 1) == 1);
         CHECK(s.count(1, Event::store_refused, 0) == 0 && s.linked(1, 2) && s.settle());
         for (auto field : {0, 1, 2, 3, 4, 5, 6}) CHECK(refusal_for_changed_field(field) == expected_cause(field));
         Sim a(1, o); a.edit(2, [](rl::NodeSpec& n) { n.stores.pop_back(); }); a.start(1); a.start(2); a.run(2000);
         CHECK(a.engine(1).reason(1) == Cause::absent);
         CHECK(a.frames(1, 2, rl::Type::store_refuse) == 1 && a.frames(2, 1, rl::Type::store_refuse) == 0);   // and the peer is told
-        CHECK(a.engine(1).reason(0) == Cause::quorum && a.engine(2).reason(0) == Cause::quorum && a.linked(1, 2));
+        CHECK(a.engine(1).reason(0) == Cause::both_joining && a.engine(2).reason(0) == Cause::both_joining && a.linked(1, 2));
         a.kill(2);                                                         // a store refusal lasts as long as its link
         CHECK(a.engine(1).reason(1) == Cause::start);
     }
@@ -809,8 +809,8 @@ void store_refusals() {
         Sim s(1, o);
         s.edit(2, [](rl::NodeSpec& n) { n.stores = {plain("u"), plain("s"), plain("w")}; n.stores[0].config.max_lifetime = 60; });
         s.start(1); s.start(2); s.run(2000);
-        CHECK(s.engine(1).reason(0) == Cause::quorum && s.engine(1).reason(1) == Cause::absent && s.engine(1).reason(2) == Cause::shape_lifetime);
-        CHECK(s.engine(2).reason(0) == Cause::shape_lifetime && s.engine(2).reason(1) == Cause::quorum && s.engine(2).reason(2) == Cause::absent);
+        CHECK(s.engine(1).reason(0) == Cause::both_joining && s.engine(1).reason(1) == Cause::absent && s.engine(1).reason(2) == Cause::shape_lifetime);
+        CHECK(s.engine(2).reason(0) == Cause::shape_lifetime && s.engine(2).reason(1) == Cause::both_joining && s.engine(2).reason(2) == Cause::absent);
         CHECK(s.linked(1, 2) && s.count(1, Event::dropped_frame) == 0 && s.count(2, Event::dropped_frame) == 0);
     }
     {   // a store is named on a link by its place among the store hellos sent, which a Failed store ahead of it shifts
@@ -822,8 +822,8 @@ void store_refusals() {
         CHECK(s.state(1, 0) == State::failed && s.state(1, 1) == State::serving && s.linked(1, 2) && s.settle());
         CHECK(s.count(1, Event::dropped_frame) == 0 && s.count(2, Event::dropped_frame) == 0);
         CHECK(s.count(1, Event::link_down) == 0 && s.count(2, Event::link_down) == 0);
-        const Cause first[] = {Cause::config, Cause::quorum, Cause::shape_lifetime, Cause::quorum};
-        const Cause second[] = {Cause::absent, Cause::quorum, Cause::shape_lifetime, Cause::quorum};
+        const Cause first[] = {Cause::config, Cause::both_joining, Cause::shape_lifetime, Cause::both_joining};
+        const Cause second[] = {Cause::absent, Cause::both_joining, Cause::shape_lifetime, Cause::both_joining};
         for (unsigned store = 0; store < 4; ++store) {
             CHECK(s.engine(1).reason(store) == first[store] && s.engine(2).reason(store) == second[store]);
             CHECK(s.count(1, Event::store_refused, store) == (store == 2 ? 1u : 0u));

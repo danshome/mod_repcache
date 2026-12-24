@@ -12,8 +12,8 @@
 namespace rs {
 namespace {
 
-constexpr size_t header_size = 1 + 2 + 2 + 4 + 4 + 8 + 14 + 14 + 8;
-constexpr size_t tag_size = 8;
+constexpr size_t header_size = item_head;
+constexpr size_t tag_size = item_tag_size;
 
 void put(std::string& out, uint64_t v, int bytes) {
     for (int i = bytes - 1; i >= 0; --i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xff));

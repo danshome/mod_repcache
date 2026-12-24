@@ -241,6 +241,7 @@ struct Impl {
     Now at;                             // the time of the engine call being served
     uint64_t started = 0;               // mono_ms the engine was made
     bool linked_once = false;           // a peer has answered: its hello accepted, or a refusal
+    bool served_once = false;           // a store of this node has been Serving
     std::string packed;                 // items of the chunk being built
     // The planned leave.
     bool leaving = false, left = false;
