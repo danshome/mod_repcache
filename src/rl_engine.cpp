@@ -537,7 +537,7 @@ void Engine::link_down(uint16_t peer, Cause cause, Now now) {
         e.host.event(Event::link_refused, 0, peer, static_cast<uint64_t>(cause), 0);
     }
     if (live(p->phase)) e.host.event(Event::link_down, 0, peer, static_cast<uint64_t>(cause), 0);
-    const bool loss = e.unexplained(*p);
+    const bool loss = cause != Cause::planned && e.unexplained(*p);
     e.lose(*p, false);
     p->phase = Phase::down;
     if (loss) e.peer_lost(*p, now);

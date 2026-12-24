@@ -177,7 +177,8 @@ struct Impl;   // the engine's state; rl_impl.hpp
 struct EngineTestAccess;
 
 // Losing the peer. A link that was accepted and ends without a bye from the
-// peer on it, for any cause, is an unexplained loss: every Serving store
+// peer on it, for any cause but planned and while this node is not leaving,
+// is an unexplained loss: every Serving store
 // reports peer_lost and stays Serving, or in the strict setting becomes
 // Frozen with cause peer_lost. A Joining store stays Joining. A Frozen store
 // answers reads, writes and touches unavailable and sends nothing; it never
@@ -216,13 +217,13 @@ public:
     // by_operator; a Joining one that holds nothing reports started_empty.
     void serve_alone(Now);
     // The planned leave, called once no client is left. From then on submit
-    // and touch answer unavailable and no new link is taken. On the link that
-    // is up every batch is sealed, the touches go out, and once nothing else
-    // is left to send on it, bye. Stores keep their state.
+    // and touch answer unavailable and no new link is taken. On a link that
+    // exists every batch is sealed, the touches go out, and once the link is
+    // up and nothing else is left to send on it, bye. Stores keep their state.
     void leave(Now);
     // The leave is over: the peer answered bye_ack, its link is down, or
     // Timing::leave has passed since leave, which next_deadline includes.
-    // True at once when no link was up. Event::left is reported once, when
+    // True at once when no link existed. Event::left is reported once, when
     // this first holds.
     bool left() const;
     void request_rehandshake(uint16_t peer, uint8_t reason, Now);

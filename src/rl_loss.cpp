@@ -13,7 +13,8 @@ constexpr uint8_t bye_planned = 1;
 }  // namespace
 
 bool Impl::unexplained(const Peer& p) const {
-    return (p.phase == Phase::stores || p.phase == Phase::up) && !p.bye_got;
+    // A node that leaves expects its links to end.
+    return !leaving && (p.phase == Phase::stores || p.phase == Phase::up) && !p.bye_got;
 }
 
 void Impl::peer_lost(Peer& p, Now now) {
@@ -55,7 +56,9 @@ void Impl::leave(Now now) {
     leaving = true;
     leave_at = now.mono_ms;
     for (Peer& p : peers) {
-        if (p.phase != Phase::up) continue;
+        // A link still being made may be accepted by the peer already: it is
+        // owed a bye too, which goes once the link is up.
+        if (!live(p.phase)) continue;
         // The batches go first, then the touches, then the bye.
         seal_all(p, now);
         for (int i : by_wire) {

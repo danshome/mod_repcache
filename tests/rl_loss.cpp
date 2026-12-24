@@ -94,6 +94,22 @@ void leaving() {
         CHECK(s.state(2) == State::serving && s.count(2, Event::peer_left) == 1 && s.count(2, Event::peer_lost) == 0);
         CHECK(s.read(2, "c", "k0").expires == expires && s.store(2).records() == 3);
     }
+    if (wanted("planned_close")) {   // the close that follows a leave, reported as planned, is no loss: Strict stays Serving
+        SimOptions o; o.strict = true; Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+        s.engine(1).leave(s.now_of(1)); CHECK(s.run_until([&] { return s.engine(1).left(); }));
+        s.engine(1).link_down(2, Cause::planned, s.now_of(1));
+        CHECK(s.state(1) == State::serving && s.count(1, Event::peer_lost) == 0);
+    }
+    if (wanted("leave_in_handshake")) {   // a leave while the link is still being made waits for it, and the peer sees a planned leave
+        SimOptions o; o.strict = true; Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+        s.cut(1, 2); s.run(100); s.engine(2).serve_alone(s.now_of(2)); CHECK(s.state(2) == State::serving);
+        s.hold_type(2, 1, rl::Type::store_hello, true); s.heal(1, 2); s.run(5);   // node 1 is in the middle of the store hellos
+        const unsigned lost = s.count(2, Event::peer_lost);                          // the cut's
+        s.engine(1).leave(s.now_of(1)); CHECK(!s.engine(1).left());
+        s.hold_type(2, 1, rl::Type::store_hello, false); CHECK(s.run_until([&] { return s.engine(1).left(); }));
+        CHECK(last_of(s, 1, Event::left).a == 1 && s.count(2, Event::peer_left) == 1);
+        s.kill(1); s.run(12000); CHECK(s.state(2) == State::serving && s.count(2, Event::peer_lost) == lost);
+    }
     if (wanted("bye_ack_unasked")) {   // a bye_ack with no bye sent drops the link with bad_frame and acknowledges nothing
         Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle()); s.create(1, "c", "k", "v"); CHECK(s.settle());
         s.hold_type(1, 2, rl::Type::write, true); s.remove(1, "c", "k"); s.run(10);
