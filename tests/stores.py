@@ -34,6 +34,10 @@ def ensure(check, message):
         raise RuntimeError(message)
 
 
+class Skipped(Exception):
+    """A case that cannot run here; reported as skipped, never as ok."""
+
+
 def h(text):
     return text.encode().hex() if text else "-"
 
@@ -848,15 +852,28 @@ def isolation(exe, base):
 def downgrade(exe, base):
     openssl = shutil.which("openssl")
     if not openssl:
-        print("downgrade: skipped, no openssl program", flush=True)
-        return
+        raise Skipped("no openssl program")
     p = Pair(exe, base, relay=False)
     try:
+        # s_client stands in for the dialer, node 2, with its enrolled key and a
+        # certificate made from it, so that only the protocol or the cipher can
+        # be what the listener refuses.
+        fields = (p.enrollment[2] / "peer.conf").read_text().split()
+        key = p.enrollment[2] / (fields[6] + ".key")   # rcp2 role local remote created cluster key_name ...
+        cert = p.root / "dialer.pem"
+        made = subprocess.run([openssl, "req", "-new", "-x509", "-key", str(key), "-subj", "/CN=cache-peer.invalid",
+                               "-days", "1", "-out", str(cert)], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=20)
+        if made.returncode != 0:
+            raise Skipped("the dialer's key cannot be read by openssl here")
         p.start(1)   # the listener alone, so the handshake is not held behind a link
         time.sleep(0.3)
+        client = [openssl, "s_client", "-connect", p.address[1], "-cert", str(cert), "-key", str(key)]
+        done = subprocess.run(client + ["-tls1_3"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=20)
+        ensure(re.search(r"New, TLSv1\.3, Cipher is", done.stdout), "the dialer's own handshake did not complete")
         for args in (["-tls1_2"], ["-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256"]):
-            done = subprocess.run([openssl, "s_client", "-connect", p.address[1], *args], stdin=subprocess.DEVNULL,
-                                  capture_output=True, text=True, timeout=20)
+            done = subprocess.run(client + args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
             ensure(not re.search(r"New, TLSv1\.[0-9], Cipher is", done.stdout),
                    "a downgraded handshake completed: %s" % args)
     finally:
@@ -889,7 +906,7 @@ def main():
         return 1
     wanted = set(sys.argv[2:])
     base = Path(tempfile.mkdtemp(prefix="rl-stores-")).resolve()
-    failed = False
+    passed, skipped, failed = 0, 0, 0
     try:
         for case in CASES:
             if wanted and case.__name__ not in wanted:
@@ -897,13 +914,18 @@ def main():
             t0 = time.monotonic()
             try:
                 case(exe, base)
+                passed += 1
                 print("ok %s %.1fs" % (case.__name__, time.monotonic() - t0), flush=True)
+            except Skipped as why:
+                skipped += 1
+                print("skipped %s: %s" % (case.__name__, why), flush=True)
             except Exception:
-                failed = True
+                failed += 1
                 print("FAILED %s" % case.__name__, flush=True)
                 traceback.print_exc()
     finally:
         shutil.rmtree(base, ignore_errors=True)
+    print("%d ok, %d skipped, %d failed" % (passed, skipped, failed), flush=True)
     return 1 if failed else 0
 
 

@@ -160,6 +160,18 @@ void leaving() {
         CHECK(last_down(s, 1) == Cause::bad_frame && s.count(1, Event::dropped_frame) == 1);
         CHECK(s.kept(1, 0) == 1 && drops_of(s, 1) == 0 && s.count(1, Event::deletes_acked) == 0);
     }
+    if (wanted("bye_ack_acks")) {   // the bye_ack acknowledges every kept entry, with no ack for them
+        Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle()); s.create(1, "c", "k", "v"); CHECK(s.settle());
+        s.hold_type(2, 1, rl::Type::ack, true); s.hold_type(2, 1, rl::Type::bye_ack, true);   // nothing from node 2 arrives
+        s.remove(1, "c", "k"); s.run(500);
+        CHECK(s.kept(1, 0) == 1 && s.read(2, "c", "k").result == rl::Result::missing);   // the peer took the delete
+        const unsigned acked = s.count(1, Event::deletes_acked);
+        s.engine(1).leave(s.now_of(1));
+        CHECK(s.run_until([&] { return s.frames(1, 2, rl::Type::bye) == 1; }) && !s.engine(1).left());
+        s.inject(2, 1, bye_ack_frame());
+        CHECK(s.run_until([&] { return s.engine(1).left(); }));
+        CHECK(s.kept(1, 0) == 0 && s.count(1, Event::deletes_acked) == acked + 1 && last_of(s, 1, Event::left).a == 1);
+    }
 }
 
 // Two stores, a then b, so that the one failed is not the link's only store.
