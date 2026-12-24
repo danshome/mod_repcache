@@ -374,7 +374,10 @@ struct Impl {
     // Sends a delete at once, in a write frame of its own after the batch.
     // `entry` is its deletion entry id, or 0 when it has none.
     void queue_delete(size_t store, const std::string& item, uint64_t entry, Now);
-    void queue_touch(size_t store, const rs::Item& touch, Now);
+    // With `after_husks` the touch follows husks just queued, and a peer
+    // whose link waits to reopen is passed over: its batch, husks included,
+    // may have been given up, and the round carries the husks and the touch.
+    void queue_touch(size_t store, const rs::Item& touch, bool after_husks, Now);
     // Seals the open batch of the store on the link into a write frame.
     void seal(size_t store, Peer&, Now);
     // The same for every store, before a frame the batches must not follow.

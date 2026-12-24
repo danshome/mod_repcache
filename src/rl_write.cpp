@@ -120,7 +120,7 @@ Result Impl::touch(size_t store, std::string_view context, int64_t expires, Now 
         item.context = op.context;
         item.expires = expires;
         item.stamp = op.stamp;
-        queue_touch(store, item, now);
+        queue_touch(store, item, queued, now);
     }
     return result_of(status);
 }
@@ -182,11 +182,15 @@ void Impl::queue_delete(size_t store, const std::string& item, uint64_t entry, N
     }
 }
 
-void Impl::queue_touch(size_t store, const rs::Item& touch, Now now) {
+void Impl::queue_touch(size_t store, const rs::Item& touch, bool after_husks, Now now) {
     Hosted& s = stores[store];
     for (Peer& p : peers) {
         if (!carries(s, p)) continue;
         StoreLink& l = s.links[slot(p)];
+        // A husk that found no room gave up the batch and set reopen. Sent
+        // alone, the touch could reach the peer before the round brings the
+        // husk, and lift the record there; the round carries both.
+        if (after_husks && l.reopen) continue;
         auto found = l.dirty.find(touch.context);
         if (found == l.dirty.end()) {
             if (!charge(s, touch.context.size() + dirty_cost)) {

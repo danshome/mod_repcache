@@ -251,6 +251,30 @@ void touches() {
             CHECK(round == (s.count(2, Event::exchange_end) > rounds));
         }
     }
+    if (wanted("touch_husk_refused")) {   // a husk that cannot be queued holds back its touch: the reopened round carries both
+        SimOptions o = short_lives();
+        o.stores[0].config.budget = uint64_t{8} << 20;   // the link allowance is then 1 MiB
+        Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+        const std::string key(400, 'k');   // its husk costs more than the room left below, the touch less
+        CHECK(s.create(1, "c", key, "v", 15).result == rl::Result::ok && s.create(1, "c", "other", "w", 15).result == rl::Result::ok);
+        s.run(10000); CHECK(s.update(1, "c", "other", "w2", 0, 15).result == rl::Result::ok);
+        s.run(6000); CHECK(s.settle() && s.read(2, "c", key).result == rl::Result::missing);
+        const uint64_t touches = s.frames(1, 2, rl::Type::touches), rounds = s.count(2, Event::exchange_end);
+        // With the link held, writes to another context fill the allowance
+        // until less than 200 bytes are left, none of them refused.
+        s.stall(1, 2, true);
+        const auto left = [&] { const rl::LinkUsage u = s.engine(1).link_usage(0); return u.allowance - u.fixed - u.used; };
+        for (int i = 0; left() > 9000; ++i) CHECK(s.create(1, "f", "b" + std::to_string(i), std::string(4000, 'v'), 15).result == rl::Result::ok);
+        for (int i = 0; left() > 200; ++i) CHECK(s.create(1, "f", "s" + std::to_string(i), "v", 15).result == rl::Result::ok);
+        CHECK(s.engine(1).link_usage(0).refused == 0 && left() > 20);
+        CHECK(s.touch(1, "c", 15) == rl::Result::ok && s.engine(1).link_usage(0).refused == 1);
+        s.stall(1, 2, false);
+        // The peer never reads the record again, and no touches frame goes out.
+        CHECK(!s.run_until([&] { return s.read(2, "c", key).result == rl::Result::ok; }, 3000));
+        CHECK(s.settle() && s.count(2, Event::exchange_end) > rounds && s.frames(1, 2, rl::Type::touches) == touches);
+        CHECK(s.read(1, "c", key).result == rl::Result::missing && s.read(2, "c", key).result == rl::Result::missing);
+        CHECK(s.read(2, "c", "other").result == rl::Result::ok && agree(s, "other") && same(s, 1, 2));
+    }
     if (wanted("touch_swept")) {   // the owner's sweep husked the record before the touch, the peer's has not: missing on both
         // The two nodes sweep at different phases: node 1 every second,
         // node 2 every 30 s.
