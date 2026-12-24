@@ -135,6 +135,42 @@ void crashes() {
         Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle()); s.kill(1); s.damage_deletes(1); s.start(1); s.run(2000);
         CHECK(s.state(1) == State::failed && s.engine(1).reason(0) == Cause::deletion_file && s.read(1, "c", "k").result == rl::Result::unavailable);
     }
+    if (wanted("unusable")) {   // a kept delete that cannot be put back leaves the store Failed, and no entry is dropped
+        // Kept tombstones for keys k0.., stamped at the node's wall clock
+        // plus ahead_ms.
+        const auto kept = [](Sim& s, unsigned count, uint64_t ahead_ms) {
+            s.edit(1, [&s, count, ahead_ms](rl::NodeSpec& spec) {
+                for (unsigned i = 0; i < count; ++i) {
+                    rs::Item item;
+                    item.kind = rs::Item::tombstone;
+                    item.context = "c";
+                    item.key = "k" + std::to_string(i);
+                    item.stamp = rs::Stamp{s.wall(1) + ahead_ms, i, 1};
+                    item.keep_until = static_cast<int64_t>(s.wall(1) / 1000) + 600;
+                    spec.stores[0].kept_deletes.emplace_back(i + 1, item);
+                }
+            });
+        };
+        const auto dropped = [](const Sim& s) {
+            for (const std::string& call : s.calls(1))
+                if (call == "drop") return true;
+            return false;
+        };
+        SimOptions small; small.stores[0].config.budget = 16384;
+        {   // a few fit
+            Sim s(1, small); kept(s, 10, 0); s.start(1); s.start(2); CHECK(s.settle());
+            CHECK(s.state(1) == State::serving && s.read(1, "c", "k3").result == rl::Result::missing);
+        }
+        {   // more than the store has room for
+            Sim s(1, small); kept(s, 1000, 0); s.start(1); s.start(2); s.run(2000);
+            CHECK(s.state(1) == State::failed && s.engine(1).reason(0) == Cause::deletion_file && !dropped(s));
+            CHECK(s.read(1, "c", "k3").result == rl::Result::unavailable);
+        }
+        {   // stamped further ahead than the clocks may differ: the clock refuses it
+            Sim s(1, {}); kept(s, 1, 3600 * 1000); s.start(1); s.start(2); s.run(2000);
+            CHECK(s.state(1) == State::failed && s.engine(1).reason(0) == Cause::deletion_file && !dropped(s));
+        }
+    }
 }
 
 void lies() {

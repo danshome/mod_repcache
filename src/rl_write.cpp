@@ -345,18 +345,19 @@ bool Impl::sending() const {
     return false;
 }
 
-void Impl::load_deletes(size_t store, Now now) {
+bool Impl::load_deletes(size_t store, Now now) {
     Hosted& s = stores[store];
     const rs::Config& c = spec.stores[store].config;
     const int64_t seconds = static_cast<int64_t>(now.wall_ms / 1000);
     const uint64_t tolerance = static_cast<uint64_t>(c.clock_tolerance) * 1000 + 999;
     for (const auto& entry : spec.stores[store].kept_deletes) {
         // An entry past its keep_until merges as nothing, as a tombstone
-        // would be dropped.
-        clock.observe(entry.second.stamp, now.wall_ms, tolerance);
-        s.store->merge(entry.second, seconds);
+        // would be dropped. Any other refusal fails the whole load.
+        if (!clock.observe(entry.second.stamp, now.wall_ms, tolerance)) return false;
+        if (s.store->merge(entry.second, seconds) != rs::Status::ok) return false;
         s.entries = std::max(s.entries, entry.first);
     }
+    return true;
 }
 
 }  // namespace rl

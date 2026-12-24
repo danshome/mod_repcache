@@ -201,10 +201,17 @@ Impl::Impl(NodeSpec given, Host& h, Now now)
             s.cause = Cause::deletion_file;
             continue;
         }
+        s.store = std::make_shared<rs::Store>(c);
+        // A kept delete that cannot be put back is as bad as one that cannot
+        // be read: the store stays Failed and no entry is dropped.
+        if (!load_deletes(i, now)) {
+            s.store.reset();
+            s.entries = 0;
+            s.cause = Cause::deletion_file;
+            continue;
+        }
         s.state = State::joining;
         s.cause = Cause::start;
-        s.store = std::make_shared<rs::Store>(c);
-        load_deletes(i, now);
         s.shape = shape_of(c);
         s.wire = static_cast<int>(by_wire.size());
         by_wire.push_back(static_cast<int>(i));

@@ -358,8 +358,9 @@ struct Impl {
     uint64_t write_deadline() const;
     // Something of the background send waits on a link that is up.
     bool sending() const;
-    // Merges the deletion entries read back at start.
-    void load_deletes(size_t store, Now);
+    // Merges the deletion entries read back at start. False when one is
+    // refused, by the clock or by the store, other than as past its keep_until.
+    bool load_deletes(size_t store, Now);
 };
 
 }  // namespace rl
