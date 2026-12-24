@@ -35,7 +35,14 @@ using rl::State;
 constexpr unsigned stores_n = 2, contexts_n = 4, keys_n = 3;
 constexpr unsigned default_steps = 400;
 constexpr uint64_t settle_limit_ms = 120000;
-constexpr unsigned calm_steps = 100;
+// How often each fault is drawn, in the order of Run::fault: cut or heal,
+// stall or release, kill or start, leave, skew, delay, fail_deletes,
+// re-handshake. Kills and leaves are rarer: they are what make writes fragile.
+constexpr uint64_t fault_weights[8] = {8, 8, 1, 1, 8, 8, 8, 8};
+const char* const fault_names[8] = {"cut/heal", "stall/release", "kill/start", "leave", "skew", "delay",
+                                    "fail_deletes", "rehandshake"};
+constexpr uint64_t fault_total = fault_weights[0] + fault_weights[1] + fault_weights[2] + fault_weights[3] +
+                                 fault_weights[4] + fault_weights[5] + fault_weights[6] + fault_weights[7];
 // (d) must check at least this share of the final reads, in percent, against
 // a value of a write that is not fragile.
 constexpr uint64_t checked_floor = 10;
@@ -60,6 +67,7 @@ struct Stats {
              kills = 0, leaves = 0, copy_discarded = 0, rounds = 0, rehandshakes = 0, peer_lost = 0,
              delete_unsaved = 0, deletes_acked = 0, link_downs = 0, final_values = 0, final_missing = 0, bye_acks = 0,
              final_reads = 0, final_checked = 0;
+    uint64_t faults[8] = {};   // faults made, by kind
 } stats;
 
 extern "C" void on_abort(int) {
@@ -137,7 +145,7 @@ private:
         bool carried = false;        // remove: an ack, a bye_ack or a finished round took it to the peer
         uint8_t carried_by = 0;      // see carry
         rs::Stamp stamp;             // remove: the stamp of its tombstone
-        unsigned holders = 0;        // exploration only: bit n, node n holds the value
+        unsigned holders = 0;        // create and update: bit n, node n holds the value
     };
 
     static SimOptions options(const Setup& setup) {
@@ -391,8 +399,7 @@ private:
     void ended(unsigned n) {
         live_[n] = false;
         lose(n, -1);
-        frames_[n][0].clear();
-        frames_[n][1].clear();
+        for (unsigned s = 0; s < stores_n; ++s) frames_[n][s].clear();
         for (Op& op : ops_)
             if (op.node == n && writes(op.kind) && op.result == Result::ok && !op.acked) op.fragile = true;
         if (!live_[3 - n])
@@ -424,7 +431,7 @@ private:
             touch();
         else if (pick < 90)
             sim_.run(g_.below(setup_.short_life ? 5001 : 201));
-        else if (!calm_)
+        else
             fault();
     }
 
@@ -507,11 +514,13 @@ private:
     }
 
     void fault() {
-        const uint64_t kind = g_.below(8);
+        uint64_t kind = 0;
+        for (uint64_t pick = g_.below(fault_total); pick >= fault_weights[kind]; ++kind) pick -= fault_weights[kind];
         const unsigned n = 1 + static_cast<unsigned>(g_.below(2));
         const unsigned other = 3 - n;
         switch (kind) {
             case 0:
+                ++stats.faults[0];
                 if (cut_) {
                     trace("heal");
                     sim_.heal(1, 2);
@@ -522,27 +531,33 @@ private:
                 cut_ = !cut_;
                 break;
             case 1:
+                ++stats.faults[1];
                 stalled_[n] = !stalled_[n];
                 trace(std::string(stalled_[n] ? "stall " : "release ") + std::to_string(n) + "->" +
                       std::to_string(other));
                 sim_.stall(n, other, stalled_[n]);
                 break;
             case 2:
+                ++stats.faults[2];
                 if (live_[n])
                     kill(n);
                 else
                     start(n);
                 break;
             case 3:
-                if (live_[n]) leave(n);
+                if (!live_[n]) break;
+                ++stats.faults[3];
+                leave(n);
                 break;
             case 4: {
+                ++stats.faults[4];
                 const int64_t offset = static_cast<int64_t>(g_.below(4001)) - 2000;
                 trace("skew " + std::to_string(n) + " " + std::to_string(offset));
                 sim_.skew(n, offset);
                 break;
             }
             case 5: {
+                ++stats.faults[5];
                 const uint32_t low = 1 + static_cast<uint32_t>(g_.below(60));
                 const uint32_t high = low + static_cast<uint32_t>(g_.below(61 - low));
                 trace("delay " + std::to_string(low) + ".." + std::to_string(high));
@@ -550,6 +565,7 @@ private:
                 break;
             }
             case 6:
+                ++stats.faults[6];
                 failing_[n] = !failing_[n];
                 trace(std::string("fail_deletes ") + std::to_string(n) + (failing_[n] ? " on" : " off"));
                 sim_.fail_deletes(n, failing_[n]);
@@ -557,6 +573,7 @@ private:
             default: {
                 const uint8_t reason = static_cast<uint8_t>(1 + g_.below(2));
                 if (!live_[n]) break;
+                ++stats.faults[7];
                 trace("rehandshake " + std::to_string(n) + " reason " + std::to_string(reason));
                 sim_.engine(n).request_rehandshake(static_cast<uint16_t>(other), reason, sim_.now_of(n));
                 break;
@@ -590,17 +607,6 @@ private:
             }
         }
         EXPECT(sim_.settle(settle_limit_ms), "liveness: the final settle did not end within 120 s");
-        // A calm phase, writes, touches and time without faults, so that (d)
-        // has writes that are not fragile to find.
-        calm_ = true;
-        for (unsigned i = 0; i < calm_steps; ++i) {
-            ++step_;
-            set_where();
-            one_step();
-            sim_.run(1);
-            check_memory();
-        }
-        EXPECT(sim_.settle(settle_limit_ms), "liveness: the settle after the calm phase did not end within 120 s");
         const int64_t now_s = static_cast<int64_t>(sim_.wall(1) / 1000);
 
         // (a) agreement.
@@ -736,13 +742,31 @@ private:
                 if (t.at > latest && t.store == s && t.ctx == c) soonest = std::min(soonest, t.expires);
             if (now_s >= soonest) missing_ok = true;
         }
+        // Every value that could be in force has expired: the kept one, each
+        // fragile one after it, and each later touch of the context. The key
+        // must then read missing everywhere, and in the third configuration
+        // that is what (d) checks.
+        bool expired = false;
+        if (latest != none && writes(ops_[latest].kind)) {
+            int64_t last = ops_[latest].expires;
+            for (size_t i = latest + 1; i < ops_.size(); ++i)
+                if (touches_key(ops_[i]) && writes(ops_[i].kind)) last = std::max(last, ops_[i].expires);
+            for (const Touch& t : touches_)
+                if (t.at > latest && t.store == s && t.ctx == c) last = std::max(last, t.expires);
+            expired = now_s >= last;
+        }
         for (unsigned n = 1; n <= 2; ++n) {
             const rl::Read r = sim_.read(n, ctx_name(c), key_name(k), s);
             EXPECT(r.result == Result::ok || r.result == Result::missing, "(d) a final read is not ok or missing");
             check_read(n, s, c, k, r, true);
             ++(r.result == Result::missing ? stats.final_missing : stats.final_values);
             ++stats.final_reads;
-            if (!missing_ok) ++stats.final_checked;   // it must read a kept value
+            // It must read a kept value, or in the third configuration
+            // missing once the kept value has expired.
+            if (setup_.short_life ? expired : !missing_ok) ++stats.final_checked;
+            EXPECT(!expired || r.result == Result::missing,
+                   "(d) node " + std::to_string(n) + " reads write #" + std::to_string(value_index(r.value)) +
+                       " after every value of the key expired");
             if (r.result == Result::missing) {
                 EXPECT(missing_ok, "(d) node " + std::to_string(n) + " " + store_name(s) + "/" + ctx_name(c) + "/" +
                                        key_name(k) + " reads missing; latest kept write is #" +
@@ -781,7 +805,6 @@ private:
     bool stalled_[3] = {false, false, false};
     bool failing_[3] = {false, false, false};
     bool cut_ = false;
-    bool calm_ = false;
 };
 
 }  // namespace
@@ -806,9 +829,21 @@ int main(int argc, char** argv) {
             run.go();
         }
         const uint64_t checked = stats.final_checked, reads = stats.final_reads;
-        std::printf("%s: %u seeds passed, %llu of %llu final reads checked against a kept value\n", setup.name,
-                    count, static_cast<unsigned long long>(checked), static_cast<unsigned long long>(reads));
+        std::printf("%s: %u seeds passed, %llu of %llu final reads checked %s\n", setup.name, count,
+                    static_cast<unsigned long long>(checked), static_cast<unsigned long long>(reads),
+                    setup.short_life ? "after the kept value expired" : "against a kept value");
+        std::printf("  faults:");
+        bool every_kind = true;
+        for (unsigned i = 0; i < 8; ++i) {
+            std::printf(" %s %llu", fault_names[i], static_cast<unsigned long long>(stats.faults[i]));
+            if (stats.faults[i] == 0) every_kind = false;
+        }
+        std::printf("\n");
         std::fflush(stdout);
+        if (!every_kind) {
+            std::fprintf(stderr, "rl_sim: a kind of fault was never made in config %s\n", setup.name);
+            return 1;
+        }
         if (checked * 100 < reads * checked_floor) {
             std::fprintf(stderr, "rl_sim: (d) checks under %llu%% of the final reads in config %s\n",
                          static_cast<unsigned long long>(checked_floor), setup.name);
