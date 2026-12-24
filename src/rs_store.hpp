@@ -230,19 +230,17 @@ public:
     //   has expired is first turned into its husk, so the touch does not lift
     //   the expiry of a record that read already reported missing, here or on
     //   a store that merges what this store then holds. A touch that is not
-    //   stored changes nothing.
+    //   stored changes nothing. A store that still holds one of those records
+    //   unswept reads it again if it merges the touch without the husk, and
+    //   that holds as well for a husk the context held before the touch, such
+    //   as one a sweep left. Whoever sends a stored touch to other stores
+    //   therefore sends every husk the context holds ahead of it, the new
+    //   ones and the existing ones: export_touch gives them in that order.
     // remove on an expired record changes nothing.
     //
     // stored, when given, is set to true exactly when the operation was a
     // touch and its touch was stored, and to false otherwise.
-    //
-    // husks, when given, is cleared and then given the husks the operation
-    // left, keys ascending, as merge takes them. A store that holds one of
-    // those records unswept and merges the touch first reads the record
-    // again until it merges the husk, so whoever sends a touch to other
-    // stores sends these husks ahead of it.
-    Status apply(const Op&, int64_t now, int32_t* version = nullptr, bool* stored = nullptr,
-                 std::vector<Item>* husks = nullptr);
+    Status apply(const Op&, int64_t now, int32_t* version = nullptr, bool* stored = nullptr);
     // The first step of a create, update, remove or remove_context that is
     // stored only after others have been asked. It decides as apply would, in
     // the same order and with the same stale-stamp rule, and changes nothing a
@@ -676,9 +674,8 @@ private:
     // Takes need from the budget into the hold. Returns no_room, having
     // counted it, when the bytes do not fit.
     Status hold_for(const Context* context, const Item&, int64_t now, Hold&);
-    // Returns whether the touch was stored. The husks it left are appended
-    // to husks when given.
-    bool apply_touch(Stripe&, const Op&, int64_t now, Ledger&, std::vector<Item>* husks);
+    // Returns whether the touch was stored.
+    bool apply_touch(Stripe&, const Op&, int64_t now, Ledger&);
     // What is held, as the item for_each_item reports for it.
     static Item floor_item(std::string_view context, const Tomb&);
     static Item touch_item(std::string_view context, const Touch&);

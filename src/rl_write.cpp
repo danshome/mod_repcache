@@ -79,26 +79,42 @@ Result Impl::touch(size_t store, std::string_view context, int64_t expires, Now 
     op.expires = expires;
     op.stamp = clock.next(now.wall_ms);
     bool stored = false;
-    std::vector<rs::Item> husks;
-    const rs::Status status =
-        s.store->apply(op, static_cast<int64_t>(now.wall_ms / 1000), nullptr, &stored, &husks);
+    const rs::Status status = s.store->apply(op, static_cast<int64_t>(now.wall_ms / 1000), nullptr, &stored);
     // A touch the store did not keep changed nothing here, and is not sent.
     if (status == rs::Status::ok && stored) {
-        // The records the touch found expired left husks here. They go ahead
-        // of the touch, in a batch sealed now, before any touches or round
-        // frame is built: a peer that still holds one of those records
-        // unswept takes its husk first, and the touch does not make it
-        // readable again there (spec 4.5 rule 4).
-        if (!husks.empty()) {
-            const rs::Config& c = spec.stores[store].config;
-            for (const rs::Item& husk : husks) {
-                std::string bytes;
-                rs::encode(c.binding, husk, bytes);
+        // Every husk the context holds goes ahead of the touch: the ones the
+        // touch just left, and the ones held before it, such as a sweep's.
+        // It is the set the round's touches pass sends. They go in a batch
+        // sealed now, before any touches or round frame is built, so a peer
+        // that still holds one of those records unswept takes its husk
+        // first, and the touch does not make it readable again there (spec
+        // 4.5 rule 4). The touch itself goes with the touches, below.
+        const std::string& binding = spec.stores[store].config.binding;
+        rs::Cursor cursor;
+        cursor.context = op.context;
+        std::string packed;
+        bool queued = false;
+        while (!cursor.done) {
+            packed.clear();
+            s.store->export_touch(cursor, spec.chunk_bytes, packed);
+            for (size_t at = 0; at + 4 <= packed.size();) {
+                size_t length = 0;
+                for (size_t i = 0; i < 4; ++i) length = length << 8 | static_cast<unsigned char>(packed[at + i]);
+                const std::string bytes = packed.substr(at + 4, length);
+                at += 4 + length;
+                rs::Item item;
+                size_t used = 0;
+                if (rs::decode(binding, reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), item,
+                               used) != rs::Status::ok ||
+                    item.kind != rs::Item::husk)
+                    continue;
                 queue_item(store, bytes, now);
+                queued = true;
             }
+        }
+        if (queued)
             for (Peer& p : peers)
                 if (carries(s, p)) seal(store, p, now);
-        }
         rs::Item item;
         item.kind = rs::Item::touch;
         item.context = op.context;

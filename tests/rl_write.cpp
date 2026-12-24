@@ -251,6 +251,27 @@ void touches() {
             CHECK(round == (s.count(2, Event::exchange_end) > rounds));
         }
     }
+    if (wanted("touch_swept")) {   // the owner's sweep husked the record before the touch, the peer's has not: missing on both
+        // The two nodes sweep at different phases: node 1 every second,
+        // node 2 every 30 s.
+        SimOptions o = short_lives();
+        o.stores[0].config.max_lifetime = 30;
+        Sim s(1, o);
+        s.edit(1, [](rl::NodeSpec& n) { n.timing.sweep = 1000; });
+        s.edit(2, [](rl::NodeSpec& n) { n.timing.sweep = 30000; });
+        s.start(1); s.start(2); CHECK(s.settle());
+        CHECK(s.create(1, "c", "k", "v", 15).result == rl::Result::ok && s.create(1, "c", "other", "w", 30).result == rl::Result::ok);
+        const auto holds = [&](unsigned node, rs::Item::Kind kind) {
+            bool found = false;
+            s.store(node).for_each_item([&](const rs::Item& i) { found = found || (i.key == "k" && i.kind == kind); });
+            return found;
+        };
+        s.run(23000); CHECK(holds(1, rs::Item::husk) && holds(2, rs::Item::record));   // past the grace: only node 1 has swept
+        CHECK(s.touch(1, "c", 15) == rl::Result::ok && s.settle());
+        CHECK(s.read(1, "c", "k").result == rl::Result::missing && s.read(2, "c", "k").result == rl::Result::missing);
+        CHECK(holds(2, rs::Item::husk) && s.read(2, "c", "other").result == rl::Result::ok && agree(s, "other") && same(s, 1, 2));
+        CHECK(s.touch(1, "c", 15) == rl::Result::ok && s.settle() && s.read(2, "c", "k").result == rl::Result::missing);
+    }
     if (wanted("touch_chain")) {   // two touches one after the other: a live record takes the latest on both, an expired one stays missing
         // The touches go out one at a time, or within one send interval, so
         // that only the latest of them is sent.
