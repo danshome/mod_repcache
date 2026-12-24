@@ -14,6 +14,7 @@ foreach ($config in 'Release','Debug') {
     Invoke-Checked python @('-B','tests/pairing.py',"dist/$config/bin/repcache-pair.exe")
     Invoke-Checked python @('-B','tests/cluster.py','C:\Apache24\bin\httpd.exe','C:\Apache24\modules',"dist/$config",'--security')
     Invoke-Checked python @('-B','tests/maps.py','C:\Apache24\bin\httpd.exe','C:\Apache24\modules',"dist/$config",'--security')
+    Invoke-Checked python @('-B','tests/stores.py',"build/$config/rl_node.exe")
 }
 Copy-Item LICENSE,NOTICE,README.md,SECURITY.md dist/
 Get-ChildItem dist -Recurse -File | Get-FileHash | ForEach-Object {

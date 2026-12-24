@@ -908,25 +908,16 @@ int main() {
     {   // key rotation, forced by an old creation time at both ends of the pair
         Options o;
         o.rotate_after_s = 3600;
-        o.relay = true;
         Cluster c(2, o);
         c.age_enrollment(1, 2, 7200);
         c.age_enrollment(2, 1, 7200);   // both ends of the pair are due, as in real use
         const auto before1 = c.profile(1, 2), before2 = c.profile(2, 1);
         c.start_all();
-        // Each side offers, each acknowledges, and each makes its new key its own.
-        auto promoted = [&](unsigned a, unsigned b, const peer::Profile& old) {
-            auto mine = c.profile(a, b);
-            auto theirs = c.profile(b, a);
-            return mine.local_pin != old.local_pin && mine.retired == old.key_name &&
-                   mine.staged_pin == peer::Pin{} && theirs.remote_next == mine.local_pin;
-        };
-        CHECK(wait_for([&] { return promoted(1, 2, before1) && promoted(2, 1, before2); }, 20));
-        CHECK(c.count(1, rl::Event::link_down) == 0 && c.count(2, rl::Event::link_down) == 0);
-        CHECK(c.labels(1, "key_offered") == 1 && c.labels(2, "key_received") == 1);
-        // The new keys are used from the next connection on. Until the engine's
-        // planned re-handshake exists the test makes that connection itself.
-        c.relay(1, 2).cut();
+        // Each side offers, each acknowledges, and each makes its new key its
+        // own. The new keys are used from the next connection on, which the
+        // planned re-handshake that follows each key_ack makes (reason 2), so
+        // the step between is over too soon to be seen from here: the lines
+        // show it instead.
         auto rotated = [&](unsigned a, unsigned b, const peer::Profile& old) {
             auto mine = c.profile(a, b);
             auto theirs = c.profile(b, a);
@@ -934,6 +925,15 @@ int main() {
                    theirs.remote_pin == mine.local_pin && theirs.remote_next == peer::Pin{};
         };
         CHECK(wait_for([&] { return rotated(1, 2, before1) && rotated(2, 1, before2) && c.linked(1, 2); }, 20));
+        // Each line follows the save that the profiles above show.
+        for (unsigned n : {1u, 2u}) {
+            CHECK(wait_for([&] {
+                return c.labels(n, "key_offered") == 1 && c.labels(n, "key_received") == 1 &&
+                       c.labels(n, "key_current") == 1 && c.labels(n, "key_retired") == 1 &&
+                       c.count(n, rl::Event::rehandshake_end) >= 1;
+            }, 5));
+        }
+        CHECK(c.count(1, rl::Event::link_down) == 0 && c.count(2, rl::Event::link_down) == 0);   // no loss
         CHECK(!opens(before1, before1.key_name) && !opens(before2, before2.key_name));
         CHECK(c.downs(1, rl::Cause::pin) == 0 && c.downs(2, rl::Cause::pin) == 0);
         CHECK(c.downs(1, rl::Cause::rotation_conflict) == 0 && c.downs(2, rl::Cause::rotation_conflict) == 0);

@@ -260,6 +260,11 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// The fixed label of each event and cause, the enumerator's own name, for
+// logs and reports.
+const char* name(Event);
+const char* name(Cause);
+
 // unavailable unless the state is serving and there is a store; otherwise the
 // store's read, its status under the same name.
 Read read_gated(State, const rs::Store*, std::string_view context, std::string_view key, int64_t now);

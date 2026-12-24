@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "rl_dfile.hpp"
+#include "rl_engine.hpp"
+#include "rl_net.hpp"
+#include "rs_store.hpp"
+
+// One node of the store link behind one class: the engine, the transport to
+// the peer, one deletion file per store and the stores readers use. This is
+// the interface a host such as the Apache module runs.
+namespace rl {
+
+// peers holds one entry for each member other than spec.node: none for a
+// node that is its own only member, one for a pair. deletion_dir holds one
+// file per store, <dir>/<hex of the store name>.del, and must allow files to
+// be created and removed; it is required when there is a peer.
+struct NodeConfig {
+    NodeSpec spec;
+    std::vector<PeerSpec> peers;
+    uint64_t rotate_after_s = 60 * 86400;
+    std::string deletion_dir;
+    uint64_t deletion_max_bytes = 16 << 20;
+    int64_t wall_offset_ms = 0;                // added to the wall clock; for tests of the clock check only
+};
+
+// linked: the link is up now. left: the peer's last link ended with its bye.
+// last_down: the cause of the last link_down. links: how many links came up;
+// losses: how many ended as unexplained losses.
+struct PeerReport {
+    uint16_t node = 0;
+    bool linked = false, left = false;
+    Cause last_down = Cause::none;
+    uint64_t links = 0, losses = 0;
+};
+// damaged_dropped and no_room_dropped count the peer's items passed over for
+// a failed integrity check or for want of room. deletes_kept counts the
+// entries written to the deletion file, deletes_unsaved the deletes refused
+// because one could not be, deletes_acked the times the peer's hold grew.
+// torn is 1 when the file's torn last record was cut off at start.
+struct StoreReport {
+    std::string name;
+    State state = State::failed;
+    Cause reason = Cause::none;
+    uint64_t records = 0;
+    rs::Usage usage;
+    LinkUsage link;
+    uint64_t damaged_dropped = 0, no_room_dropped = 0, deletes_kept = 0, deletes_unsaved = 0, deletes_acked = 0;
+    uint64_t torn = 0;
+};
+struct Report { std::vector<StoreReport> stores; std::vector<PeerReport> peers; };
+
+// Threads. read, state and state_word take no lock and make no network or
+// disk call. write, touch, serve_alone, report and stop take the one mutex
+// that guards every call into the engine, the transport's included; nothing
+// waits on the network while holding it. A delete is flushed to its file
+// while it is held.
+//
+// What the node writes to its Sink, besides the transport's own lines:
+//   state   store: state, cause, records; at every state change
+//   <event> the fixed label of each engine event (name(Event)), with its
+//           numbers under fixed names (cause, round, mode, items, records,
+//           why, stream, reason, stores, type, length), except swept and
+//           deletes_acked, which are only counted, and left, which stop writes
+//   left    acked, sent: once, when stop has ended the leave
+class Node {
+public:
+    // Engine::validate; then config unless peers holds exactly one entry for
+    // each member other than the node itself, or when a node with a peer has
+    // no deletion_dir.
+    static Cause validate(const NodeConfig&);
+    // Never throws for a bad store: that store is Failed. A configuration
+    // that does not validate leaves every store Failed with that cause, and
+    // the node then makes no link. Throws peer::Error when an enrollment
+    // cannot be loaded or a listener cannot be opened.
+    Node(NodeConfig, Sink&);
+    ~Node();                                    // stop()
+    Node(const Node&) = delete;
+    Node& operator=(const Node&) = delete;
+
+    void start();                               // starts the transport thread; once
+    // The planned leave: Engine::leave, then a wait until it is over or
+    // Timing::leave has passed; then the transport stops. Once.
+    void stop();
+    size_t stores() const;
+    int store_index(std::string_view name) const;   // -1 when there is none
+    State state(unsigned store) const;              // one atomic load
+    // For a gate that reads the state without a lock; values of State.
+    const std::atomic<uint8_t>* state_word(unsigned store) const;
+    Read read(unsigned store, std::string_view context, std::string_view key) const;
+    Written write(unsigned store, rs::Op);
+    Result touch(unsigned store, std::string_view context, int64_t expires);
+    void serve_alone();
+    Report report() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace rl

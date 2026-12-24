@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: Apache-2.0
+// The deletion file on disk, each case in a fresh temporary directory.
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "rl_dfile.hpp"
+#include "rs_check.hpp"
+
+namespace {
+
+namespace fs = std::filesystem;
+using Entries = std::vector<std::pair<uint64_t, rs::Item>>;
+
+const std::string binding = "dfile-test";
+
+struct Dir {
+    fs::path path;
+    Dir() {
+        std::random_device random;
+        path = fs::temp_directory_path() / ("rl-dfile-" + std::to_string(random()) + std::to_string(random()));
+        fs::create_directories(path);
+    }
+    ~Dir() {
+        std::error_code error;
+        fs::remove_all(path, error);
+    }
+    std::string file() const { return (path / "73.del").string(); }
+};
+
+rs::Item tombstone(int n) {
+    rs::Item t;
+    t.kind = rs::Item::tombstone;
+    t.context = "ctx";
+    t.key = "key" + std::to_string(n);
+    t.stamp = {1000000u + static_cast<uint64_t>(n), static_cast<uint32_t>(n), 1};
+    t.keep_until = 5000 + n;
+    return t;
+}
+
+bool same(const rs::Item& a, const rs::Item& b) {
+    return a.kind == b.kind && a.context == b.context && a.key == b.key && a.value == b.value &&
+           a.version == b.version && a.expires == b.expires && a.incarnation == b.incarnation &&
+           a.stamp == b.stamp && a.keep_until == b.keep_until;
+}
+
+std::string contents(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+void overwrite(const std::string& path, const std::string& data) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    CHECK(out.good());
+}
+
+// Opens the file, which must open ok, and appends the entries 1..n.
+std::unique_ptr<rl::DeleteFile> with_entries(const std::string& path, int n, uint64_t max = 1 << 20) {
+    std::unique_ptr<rl::DeleteFile> f;
+    Entries read;
+    CHECK(rl::DeleteFile::open(path, max, binding, f, read) == rl::DeleteFile::Opened::ok);
+    CHECK(f && read.empty());
+    for (int i = 1; i <= n; ++i) CHECK(f->append(static_cast<uint64_t>(i), tombstone(i)));
+    return f;
+}
+
+// The size of the header and of one record holding tombstone(n).
+const uint64_t header = 8;
+uint64_t record_size(int n) {
+    const rs::Item t = tombstone(n);
+    return 8 + 4 + 65 + t.context.size() + t.key.size();
+}
+
+}  // namespace
+
+int main() {
+    {   // an absent file opens ok with no entries, and nothing is created
+        Dir d;
+        std::unique_ptr<rl::DeleteFile> f;
+        Entries read;
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::ok);
+        CHECK(f && read.empty() && f->bytes() == 0 && f->torn() == 0);
+        CHECK(!fs::exists(d.file()));
+        CHECK(fs::is_empty(d.path));   // the probe left nothing behind
+    }
+    {   // append and reopen: three entries come back with their ids and items
+        Dir d;
+        auto f = with_entries(d.file(), 3);
+        CHECK(f->bytes() == fs::file_size(d.file()));
+        CHECK(f->bytes() == header + record_size(1) + record_size(2) + record_size(3));
+        f.reset();
+        std::unique_ptr<rl::DeleteFile> again;
+        Entries read;
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, again, read) == rl::DeleteFile::Opened::ok);
+        CHECK(read.size() == 3);
+        for (int i = 0; i < 3; ++i) CHECK(read[i].first == static_cast<uint64_t>(i + 1) && same(read[i].second, tombstone(i + 1)));
+        // An id not above the last is refused, and the file is unchanged.
+        const std::string before = contents(d.file());
+        CHECK(!again->append(3, tombstone(4)));
+        CHECK(contents(d.file()) == before);
+        CHECK(again->append(4, tombstone(4)) && again->entries() == 4);
+    }
+    {   // drop: drop_through(2) leaves entry 3; drop_through(3) removes the file
+        Dir d;
+        auto f = with_entries(d.file(), 3);
+        f->drop_through(2);
+        CHECK(f->entries() == 1 && f->bytes() == header + record_size(3));
+        {
+            std::unique_ptr<rl::DeleteFile> again;
+            Entries read;
+            CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, again, read) == rl::DeleteFile::Opened::ok);
+            CHECK(read.size() == 1 && read[0].first == 3 && same(read[0].second, tombstone(3)));
+        }
+        f->drop_through(3);
+        CHECK(!fs::exists(d.file()) && f->bytes() == 0 && f->entries() == 0);
+        CHECK(fs::is_empty(d.path));   // and no new file was left beside it
+        // The next append creates it again.
+        CHECK(f->append(4, tombstone(4)) && fs::exists(d.file()) && f->bytes() == header + record_size(4));
+    }
+    {   // bound: with max_bytes one record long the second append returns
+        // false, and the file is unchanged
+        Dir d;
+        auto f = with_entries(d.file(), 0, header + record_size(1));
+        CHECK(f->append(1, tombstone(1)));
+        const std::string before = contents(d.file());
+        CHECK(!f->append(2, tombstone(2)));
+        CHECK(contents(d.file()) == before && f->entries() == 1);
+        // One byte less, and not even the first fits; no file is made.
+        Dir e;
+        auto g = with_entries(e.file(), 0, header + record_size(1) - 1);
+        CHECK(!g->append(1, tombstone(1)) && !fs::exists(e.file()));
+    }
+    {   // torn tail: a file cut 3 bytes short opens ok with the earlier
+        // entries, is cut back to them, and takes the next append after them
+        Dir d;
+        with_entries(d.file(), 3);
+        const std::string whole = contents(d.file());
+        overwrite(d.file(), whole.substr(0, whole.size() - 3));
+        std::unique_ptr<rl::DeleteFile> f;
+        Entries read;
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::ok);
+        CHECK(read.size() == 2 && read[1].first == 2 && f->torn() == 1);
+        CHECK(fs::file_size(d.file()) == header + record_size(1) + record_size(2));
+        CHECK(f->append(3, tombstone(3)));
+        Entries again;
+        std::unique_ptr<rl::DeleteFile> g;
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, g, again) == rl::DeleteFile::Opened::ok);
+        CHECK(again.size() == 3 && g->torn() == 0);
+        // A record whose id and length are all that got written is torn too.
+        overwrite(d.file(), whole.substr(0, header + record_size(1) + 12));
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, g, again) == rl::DeleteFile::Opened::ok);
+        CHECK(again.size() == 1 && g->torn() == 1);
+        // A torn first record leaves nothing, and the file goes.
+        overwrite(d.file(), whole.substr(0, header + 5));
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, g, again) == rl::DeleteFile::Opened::ok);
+        CHECK(again.empty() && g->torn() == 1 && !fs::exists(d.file()));
+    }
+    {   // damage: one flipped byte inside a record's item opens damaged, and
+        // so does a wrong header
+        Dir d;
+        with_entries(d.file(), 3);
+        const std::string whole = contents(d.file());
+        std::unique_ptr<rl::DeleteFile> f;
+        Entries read;
+        std::string flipped = whole;
+        flipped[header + record_size(1) + 12 + 60] ^= 0x01;   // inside the second item's context
+        overwrite(d.file(), flipped);
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged);
+        CHECK(!f);
+        std::string header_off = whole;
+        header_off[7] = 2;
+        overwrite(d.file(), header_off);
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged);
+        // An id that does not rise.
+        std::string ids = whole;
+        ids[header + record_size(1) + 7] = 1;   // the second record's id becomes 1
+        overwrite(d.file(), ids);
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged);
+        // Another binding fails every tag.
+        overwrite(d.file(), whole);
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, "other", f, read) == rl::DeleteFile::Opened::damaged);
+        // A length that grew so that it runs past the end, in the first record,
+        // is damage, not a torn tail that would hide the records after it.
+        std::string longer = whole;
+        longer[header + 8 + 2] = 0x10;
+        overwrite(d.file(), longer);
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged);
+        // Untouched, it opens.
+        overwrite(d.file(), whole);
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::ok && read.size() == 3);
+    }
+    {   // a directory in which no file can be made is damage
+        Dir d;
+        const std::string missing = (d.path / "absent" / "73.del").string();
+        std::unique_ptr<rl::DeleteFile> f;
+        Entries read;
+        CHECK(rl::DeleteFile::open(missing, 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged && !f);
+    }
+#ifndef _WIN32
+    {   // mode: the file is the owner's alone
+        Dir d;
+        with_entries(d.file(), 1);
+        struct stat st {};
+        CHECK(stat(d.file().c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+        auto f = with_entries((d.path / "74.del").string(), 2);
+        f->drop_through(1);   // the rewritten file too
+        CHECK(stat((d.path / "74.del").c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+        if (geteuid() != 0) {   // root may write anywhere
+            fs::permissions(d.path, fs::perms::owner_read | fs::perms::owner_exec);
+            std::unique_ptr<rl::DeleteFile> g;
+            Entries read;
+            CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, g, read) == rl::DeleteFile::Opened::damaged);
+            fs::permissions(d.path, fs::perms::owner_all);
+        }
+    }
+#endif
+    return 0;
+}

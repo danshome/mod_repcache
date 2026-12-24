@@ -70,6 +70,77 @@ uint64_t since(Now now, uint64_t then) { return now.mono_ms > then ? now.mono_ms
 
 }  // namespace
 
+// Each switch names every enumerator, so that the compiler reports one left out.
+const char* name(Event e) {
+    switch (e) {
+    case Event::link_up: return "link_up";
+    case Event::link_down: return "link_down";
+    case Event::link_refused: return "link_refused";
+    case Event::store_refused: return "store_refused";
+    case Event::exchange_begin: return "exchange_begin";
+    case Event::exchange_end: return "exchange_end";
+    case Event::copy_discarded: return "copy_discarded";
+    case Event::started_empty: return "started_empty";
+    case Event::recovered: return "recovered";
+    case Event::swept: return "swept";
+    case Event::item_refused: return "item_refused";
+    case Event::delete_unsaved: return "delete_unsaved";
+    case Event::deletes_acked: return "deletes_acked";
+    case Event::peer_lost: return "peer_lost";
+    case Event::peer_left: return "peer_left";
+    case Event::left: return "left";
+    case Event::by_operator: return "by_operator";
+    case Event::rehandshake_begin: return "rehandshake_begin";
+    case Event::rehandshake_end: return "rehandshake_end";
+    case Event::dropped_frame: return "dropped_frame";
+    }
+    return "unknown";
+}
+
+const char* name(Cause c) {
+    switch (c) {
+    case Cause::none: return "none";
+    case Cause::start: return "start";
+    case Cause::config: return "config";
+    case Cause::too_many_members: return "too_many_members";
+    case Cause::link_allowance: return "link_allowance";
+    case Cause::deletion_file: return "deletion_file";
+    case Cause::merged: return "merged";
+    case Cause::quorum: return "quorum";
+    case Cause::alone: return "alone";
+    case Cause::by_operator: return "by_operator";
+    case Cause::peer_lost: return "peer_lost";
+    case Cause::relinked: return "relinked";
+    case Cause::stale_copy: return "stale_copy";
+    case Cause::lost: return "lost";
+    case Cause::closed: return "closed";
+    case Cause::planned: return "planned";
+    case Cause::version: return "version";
+    case Cause::node: return "node";
+    case Cause::members: return "members";
+    case Cause::clock: return "clock";
+    case Cause::setting: return "setting";
+    case Cause::pin: return "pin";
+    case Cause::hello_timeout: return "hello_timeout";
+    case Cause::exchange_stalled: return "exchange_stalled";
+    case Cause::keepalive: return "keepalive";
+    case Cause::bad_frame: return "bad_frame";
+    case Cause::bad_item: return "bad_item";
+    case Cause::resume_failed: return "resume_failed";
+    case Cause::rotation_conflict: return "rotation_conflict";
+    case Cause::queue_full: return "queue_full";
+    case Cause::absent: return "absent";
+    case Cause::shape_binding: return "shape_binding";
+    case Cause::shape_budget: return "shape_budget";
+    case Cause::shape_value: return "shape_value";
+    case Cause::shape_limits: return "shape_limits";
+    case Cause::shape_retention: return "shape_retention";
+    case Cause::shape_lifetime: return "shape_lifetime";
+    case Cause::shape_tolerance: return "shape_tolerance";
+    }
+    return "unknown";
+}
+
 Read read_gated(State state, const rs::Store* store, std::string_view context, std::string_view key,
                 int64_t now) {
     Read out;

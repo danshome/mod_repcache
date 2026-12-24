@@ -19,3 +19,4 @@ python3 -B tests/pairing.py dist/bin/repcache-pair
 python3 -B tests/cluster.py "$httpd" "$modules" dist
 python3 -B tests/recovery.py "$httpd" "$modules" dist
 python3 -B tests/maps.py "$httpd" "$modules" dist
+python3 -B tests/stores.py build/rl_node
