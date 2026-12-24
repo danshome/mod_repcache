@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -266,7 +267,7 @@ struct Net::Impl {
             } catch (const peer::Error&) {
                 // A shortage of this process: the listener stays readable, so rest.
                 line("net_error", p);
-                p.listener_rest_until = steady_ms() + 100;
+                p.listener_rest_until = steady_ms() + timing.accept_rest;
                 return;
             }
             if (!got) return;
@@ -644,7 +645,7 @@ struct Net::Impl {
         int timeout = 0;
         if (!busy) {
             const uint64_t wait = until > at ? until - at : 1;
-            timeout = static_cast<int>(std::min<uint64_t>(wait, 1000));
+            timeout = static_cast<int>(std::min<uint64_t>(wait, std::min<uint64_t>(timing.poll_max, INT_MAX)));
         }
         waiter.wait(timeout);
         if (waiter.readable(wake_slot) || waiter.failed(wake_slot)) wake.drain();
@@ -671,7 +672,7 @@ struct Net::Impl {
                 // An error of this process rather than of one connection, such
                 // as a failed poll: say so, and go on after a pause.
                 if (!peers.empty()) line("net_error", peers.front());
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                std::this_thread::sleep_for(std::chrono::milliseconds(timing.error_pause));
             }
         }
         for (Peer& p : peers) {

@@ -221,7 +221,7 @@ Cause Engine::validate(const NodeSpec& n) {
     const Timing& t = n.timing;
     for (uint32_t bound : {t.peer_wait, t.startup_wait, t.backoff_min, t.backoff_max, t.send_interval,
                            t.keepalive, t.refresh, t.refresh_stagger, t.resume_wait, t.exchange_stall, t.sweep,
-                           t.leave})
+                           t.leave, t.accept_rest, t.error_pause, t.poll_max})
         if (bound == 0) return Cause::config;
     return Cause::none;
 }

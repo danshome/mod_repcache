@@ -51,7 +51,7 @@ All in milliseconds. None may be 0.
 | Setting | Default | What it bounds |
 | --- | --- | --- |
 | `peer_wait` | 800 | How long a hello is waited for, and how long a closing connection may take to send what was queued for it |
-| `startup_wait` | 30000 | How long an Available server that has never reached its peer waits before it serves alone |
+| `startup_wait` | 30000 | How long an Available server that has never had an answer from its peer (its hello accepted, or a refusal) waits before it serves alone |
 | `backoff_min` | 200 | The first wait before a new connection attempt |
 | `backoff_max` | 5000 | The longest wait between attempts |
 | `send_interval` | 100 | The longest a write or a touch waits before it goes to the peer |
@@ -62,6 +62,16 @@ All in milliseconds. None may be 0.
 | `exchange_stall` | 10000 | How long a merge may go without progress before its link is dropped |
 | `sweep` | 1000 | How often each store sweeps out what has expired |
 | `leave` | 10000 | The longest a planned stop waits for the peer to acknowledge its goodbye |
+| `accept_rest` | 100 | How long the listener rests after an accept failed for want of a resource of this process, such as file descriptors |
+| `error_pause` | 50 | How long the transport pauses after an error of this process, such as a failed poll, before it goes on |
+| `poll_max` | 1000 | The longest one wait of the transport for socket events lasts, whatever the next deadline |
+
+Two bounds follow from `peer_wait` and are not set on their own:
+
+| Bound | Value | What it bounds |
+| --- | --- | --- |
+| TLS handshake | 4 x `peer_wait` (3200 with the defaults) | How long a connection, from the connect or accept to the end of the TLS handshake, may take before it is given up as `timeout` |
+| Re-handshake answer | 2 x `peer_wait` (1600 with the defaults) | How long a node that asked for a planned re-handshake waits for the peer's answer before it gives up and asks again after `refresh_stagger` |
 
 One relation must hold for each store, or the store is Failed with cause
 `config`:
