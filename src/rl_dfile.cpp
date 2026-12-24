@@ -89,7 +89,7 @@ bool unlink_file(const std::string& path) { return DeleteFileW(fs::path(path).c_
 // MOVEFILE_WRITE_THROUGH and DeleteFileW need no directory sync after them.
 bool sync_parent(const std::string&) { return true; }
 #else
-// Flushed to the disk (spec 4.5a). On Apple fsync leaves the bytes in the
+// Flushed to the disk. On Apple fsync leaves the bytes in the
 // drive's cache and F_FULLFSYNC flushes it; fsync stands in only where the
 // file system does not support that.
 bool flush(int fd) {

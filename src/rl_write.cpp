@@ -32,7 +32,8 @@ Written Impl::submit(size_t store, rs::Op op, Now now) {
     const bool deletes = op.kind == rs::Op::remove || op.kind == rs::Op::remove_context;
     uint64_t entry = 0;
     // A delete the store would apply is kept before it is applied and
-    // answered, on a node that has a peer, linked or not (spec 4.5a).
+    // answered, on a node that has a peer, linked or not (docs/store-link.md,
+    // "The deletion file").
     if (status == rs::Status::ok && deletes && !peers.empty() && !prepared.items.empty()) {
         entry = s.entries + 1;
         if (!host.keep_delete(static_cast<unsigned>(store), entry, prepared.items.front())) {
@@ -82,8 +83,8 @@ Result Impl::touch(size_t store, std::string_view context, int64_t expires, Now 
         // It is the set the round's touches pass sends. They go in a batch
         // sealed now, before any touches or round frame is built, so a peer
         // that still holds one of those records unswept takes its husk
-        // first, and the touch does not make it readable again there (spec
-        // 4.5 rule 4). The touch itself goes with the touches, below.
+        // first, and the touch does not make it readable again there. The
+        // touch itself goes with the touches, below.
         // With no peer to carry them there is nothing to send.
         if (!carried(s)) return result_of(status);
         rs::Cursor cursor;
@@ -240,7 +241,7 @@ void Impl::give_up(size_t store, Peer& p) {
 
 void Impl::cannot_queue(size_t store, Peer& p) {
     // Nothing is dropped while the link is up: the round's streams carry
-    // every kind of item the store holds (spec 4.4 rule 2). It opens as soon
+    // every kind of item the store holds. It opens as soon
     // as its store hello fits.
     give_up(store, p);
     stores[store].links[slot(p)].reopen = true;

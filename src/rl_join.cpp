@@ -41,8 +41,7 @@ bool over(const Round& r) {
 void decide(Round& r, uint16_t me, uint16_t peer) {
     r.keeper = false;
     // A guard only: a store leaves Frozen for Joining before it says hello,
-    // so no store hello says Frozen, and nothing is sent from a Frozen copy
-    // (spec 4.7).
+    // so no store hello says Frozen, and nothing is sent from a Frozen copy.
     if (r.my_state == frozen || r.peer_state == frozen) {
         r.mode = Mode::none;
         return;
@@ -221,7 +220,8 @@ void Impl::discard_copy(size_t store, Peer& p, Now now) {
     // would reach it after this side's xbegin, where it is merged.
     for (Peer& other : peers) give_up(store, other);
     // Its deletes still in force are kept and sent to the keeper, so nothing
-    // it deleted returns (spec 4.5 rule 6). Husks, touches and records go.
+    // it deleted returns (docs/store-link.md, "What the Available setting
+    // costs"). Husks, touches and records go.
     const int64_t seconds = static_cast<int64_t>(now.wall_ms / 1000);
     auto empty = std::make_shared<rs::Store>(spec.stores[store].config);
     s.store->for_each_item([&](const rs::Item& item) {
@@ -389,7 +389,7 @@ bool Impl::merge_items(size_t store, Peer& p, const std::vector<std::string>& it
         const rs::Status read = rs::decode(c.binding, reinterpret_cast<const unsigned char*>(bytes.data()),
                                            bytes.size(), item, used);
         // An item that fails its integrity check is dropped and counted; the
-        // link and the round go on (spec 4.5 rule 8).
+        // link and the round go on.
         if (read == rs::Status::corrupt) {
             host.event(Event::item_refused, static_cast<unsigned>(store), p.node, 2, where);
             continue;
@@ -418,7 +418,7 @@ bool Impl::merge_items(size_t store, Peer& p, const std::vector<std::string>& it
             continue;
         }
         // An item the store has no room for is missing here until a later
-        // change or round brings it (spec 4.4 rule 4).
+        // change or round brings it.
         if (merged == rs::Status::no_room) {
             host.event(Event::item_refused, static_cast<unsigned>(store), p.node, 1, where);
             continue;

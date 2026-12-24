@@ -62,7 +62,7 @@ void Impl::fail(size_t store, Cause cause, Now now) {
     // loss in its setting. A link in a planned gap does not resume, because
     // the hellos of the next link no longer hold this store, and then waits
     // for the back-off with the connection open. Every other store of the
-    // link takes that loss too (spec 4.6), so a live link is dropped with
+    // link takes that loss too, so a live link is dropped with
     // reconnect_now: a carrier that dials makes the next link at once; one
     // that listens drops the flag, and the peer redials after its back-off:
     // backoff_min when the link had lasted backoff_max or longer, a later

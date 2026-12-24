@@ -215,7 +215,8 @@ struct Hosted {
     bool served_once = false;           // it has been Serving
     // mono_ms of a plain loss of the peer before this store, never served,
     // finished a begun merge; the startup wait counts again from it. never
-    // when there was none since the last answer (spec 4.6).
+    // when there was none since the last answer (docs/store-link.md, "States
+    // and causes", alone).
     uint64_t lost_at = never;
     // For each peer: while the link's `synced` is set, the two stores are in
     // step (the link is up, neither is Frozen and the current round has both

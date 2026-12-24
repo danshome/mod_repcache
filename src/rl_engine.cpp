@@ -199,7 +199,7 @@ Cause Engine::validate(const NodeSpec& n) {
     if (members.front() == 0) return Cause::config;
     if (std::adjacent_find(members.begin(), members.end()) != members.end()) return Cause::config;
     if (!std::binary_search(members.begin(), members.end(), n.node)) return Cause::config;
-    // The first release is two servers (spec section 2, goal 3); the wire
+    // The first release is two servers; the wire
     // keeps the member list and its limit of 64.
     if (members.size() > 2) return Cause::too_many_members;
     if (n.strict && members.size() != 2) return Cause::config;
@@ -420,8 +420,9 @@ void Impl::lose(Peer& p, bool farewell) {
     // store that has never served finished its merge. That store's startup
     // wait starts again from now; with no answer by its end it serves alone
     // with what it has taken, every cover first, so nothing deleted comes
-    // back (spec 4.6). A refusal the peer sent is an answer, not a loss: it
-    // keeps the store Joining. Strict stays Joining.
+    // back (docs/store-link.md, "States and causes", alone). A refusal the
+    // peer sent is an answer, not a loss: it keeps the store Joining. Strict
+    // stays Joining.
     if (!gap && !spec.strict && p.refusal == Cause::none && (p.phase == Phase::stores || p.phase == Phase::up)) {
         for (int i : by_wire) {
             Hosted& s = stores[static_cast<size_t>(i)];

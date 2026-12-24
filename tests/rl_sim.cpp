@@ -141,7 +141,9 @@ private:
         std::string value;           // create and update
         int64_t expires = 0;         // create and update, in the node's seconds
         bool acked = false;          // an ack covering its write frame, or a bye_ack, reached its node
-        bool fragile = false;        // create and update: it may be lost (spec 4.4 rule 5)
+        // create and update: it may be lost (docs/store-link.md, "What the
+        // Available setting costs")
+        bool fragile = false;
         bool carried = false;        // remove: an ack, a bye_ack or a finished round took it to the peer
         uint8_t carried_by = 0;      // see carry
         rs::Stamp stamp;             // remove: the stamp of its tombstone
@@ -702,7 +704,7 @@ private:
             if (item.kind == rs::Item::husk) return;
             if (item.kind == rs::Item::touch && item.expires <= now_s) return;
             // A tombstone or floor whose keep_until has passed covers
-            // nothing and waits for its sweep (spec 4.5 rule 11).
+            // nothing and waits for its sweep.
             if ((item.kind == rs::Item::tombstone || item.kind == rs::Item::context_tombstone) &&
                 item.keep_until <= now_s)
                 return;

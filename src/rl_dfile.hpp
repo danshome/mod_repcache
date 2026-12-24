@@ -12,10 +12,10 @@ namespace rl {
 
 struct TestAccess;   // tests/rl_test_access.hpp
 
-// One store's deletion file (spec 4.5a): the deletes this node answered and
-// its peer may not hold yet, kept so that they survive the loss of this
-// server. It is reached only by the node that owns the store, from one
-// thread at a time.
+// One store's deletion file (docs/store-link.md, "The deletion file"): the
+// deletes this node answered and its peer may not hold yet, kept so that they
+// survive the loss of this server. It is reached only by the node that owns
+// the store, from one thread at a time.
 //
 // The file is an 8-byte header, RCDEL\0\0\1, then one record per entry: id
 // 8 bytes, length 4 bytes and rs::encode(binding, item) of that length, all
@@ -62,7 +62,7 @@ public:
     uint64_t torn() const { return torn_; }        // 1 when open cut off a torn last record
     // True once an append failed and what it wrote could not be taken away:
     // the file may hold an entry whose delete was refused. Every later append
-    // and drop does nothing, and the store must be failed (spec 4.5a).
+    // and drop does nothing, and the store must be failed.
     bool failed() const { return failed_; }
 
     DeleteFile(const DeleteFile&) = delete;

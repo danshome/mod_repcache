@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The planned re-handshake (spec 4.6): link refresh and key rotation. The
+// The planned re-handshake: link refresh and key rotation. The
 // link is closed and made again without counting as a loss, and what it held
 // of its stores waits through the gap and is sent once it resumes.
 //
