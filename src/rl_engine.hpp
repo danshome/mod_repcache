@@ -228,8 +228,12 @@ public:
     // Makes a running store Failed with the cause, the same Failed a damaged
     // deletion file gives at start: it serves and links nothing, and stays so
     // until the process restarts. Every link to a peer closes as a loss,
-    // without a bye, so the peer handles it as any loss in its setting, and
-    // is made again at once, without the back-off. The loss is the whole
+    // without a bye, so the peer handles it as any loss in its setting. It
+    // is dropped with reconnect_now: on the node that dials, the next link is
+    // made at once, without the back-off; on the node that listens the
+    // carrier drops that, and the peer redials after its first back-off step
+    // (backoff_min), as after any closed link. A link in a planned gap whose
+    // connection is still open waits for the back-off. The loss is the whole
     // link's: every other Serving store on both nodes reports peer_lost, and
     // in the strict setting is Frozen until the relink's merge. The links
     // made after it send no store hello for this store: the peer finds it

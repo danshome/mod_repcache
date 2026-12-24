@@ -60,9 +60,11 @@ void Impl::fail(size_t store, Cause cause, Now now) {
     s.cause = cause;
     // Every link closes as a loss, without a bye: the peer handles it as any
     // loss in its setting. A link in a planned gap does not resume, because
-    // the hellos of the next link no longer hold this store. Every other
-    // store of the link takes that loss too (spec 4.6), so a live link is
-    // made again at once, without the back-off, to keep it short.
+    // the hellos of the next link no longer hold this store, and then waits
+    // for the back-off. Every other store of the link takes that loss too
+    // (spec 4.6), so a live link is dropped with reconnect_now: a carrier
+    // that dials makes the next link at once; one that listens drops the
+    // flag, and the peer redials after its first back-off step.
     for (Peer& p : peers) {
         if (p.upkeep == Upkeep::gap)
             resume_failed(p, now);

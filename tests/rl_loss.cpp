@@ -197,18 +197,32 @@ void failed_while_running() {
         CHECK(s.state(1, 0) == State::failed && tap.named == 0);
         s.on_frame = nullptr;
     }
-    if (wanted("fail_strict_relink")) {   // the link closed by fail is made again at once, without the back-off
+    // The link closed by fail, in both roles of the failing node. As the
+    // dialer it redials at once, without the back-off. As the listener its
+    // reconnect_now is the carrier's to drop: the peer sees a closed link and
+    // redials after its first back-off step, between half of backoff_min and
+    // backoff_min.
+    for (const unsigned listener : {2u, 1u}) {
+        if (!wanted("fail_strict_relink")) break;
+        const bool dials = listener != 1;
         SimOptions o = two_stores(true);
-        o.timing.backoff_min = 4000;      // any back-off would wait 2 s or more
+        o.listener = listener;
+        o.timing.backoff_min = 4000;      // any back-off waits 2 s or more
         o.timing.backoff_max = 20000;
         Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
         fill(s, 1, 3, 1); CHECK(s.settle());
+        s.run(o.timing.backoff_max);      // the link has lasted long enough for the first back-off step
         const unsigned ups = s.count(1, Event::link_up), frozen1 = count_states(s, 1, State::frozen, 1),
                        frozen2 = count_states(s, 2, State::frozen, 1);
         const uint64_t at = s.now_of(1).mono_ms;
         s.engine(1).fail(0, Cause::deletion_file, s.now_of(1));
         CHECK(s.run_until([&] { return s.count(1, Event::link_up) == ups + 1 && s.linked(1, 2); }));
-        CHECK(s.now_of(1).mono_ms - at < o.timing.backoff_min / 2);
+        const uint64_t took = s.now_of(1).mono_ms - at;
+        if (dials) {
+            CHECK(took < o.timing.backoff_min / 2);
+        } else {
+            CHECK(took >= o.timing.backoff_min / 2 && took <= o.timing.backoff_min + 100);
+        }
         // Both servers' other store took the loss once, froze, and serves again after the merge.
         CHECK(s.run_until([&] { return s.state(1, 1) == State::serving && s.state(2, 1) == State::serving; }));
         CHECK(count_states(s, 1, State::frozen, 1) == frozen1 + 1 && count_states(s, 2, State::frozen, 1) == frozen2 + 1);

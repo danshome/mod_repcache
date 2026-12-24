@@ -58,6 +58,10 @@ struct SimOptions {
     std::vector<rl::StoreSpec> stores = {plain("s")};
     rl::Timing timing;
     uint32_t chunk_bytes = 65536;
+    // The node that listens on each of its links, as the primary of an
+    // enrollment does (src/rl_net.cpp); the other end dials. 0: the lower
+    // node of each pair.
+    unsigned listener = 0;
 };
 
 // What the harness starts node `node` with, before any edit. The generation
@@ -561,9 +565,18 @@ private:
         if (pair(node, peer).up) dir(node, peer).want = true;
     }
 
+    // Whether `node` dials its link to `peer`. Only the dialing end can make
+    // the next connection at once: the carrier drops reconnect_now on the end
+    // that listens (src/rl_net.cpp, schedule_after_failure and apply_control).
+    bool dials(unsigned node, unsigned peer) const {
+        const unsigned listener = options_.listener ? options_.listener : std::min(node, peer);
+        return node != listener;
+    }
+
     void on_drop(unsigned node, unsigned peer, bool reconnect_now) {
         if (!peer_of(node, peer)) return;
         Pair& p = pair(node, peer);
+        reconnect_now = reconnect_now && dials(node, peer);
         if (!p.up) {
             // The connection is closed already: only the hurry is passed on.
             if (reconnect_now && p.relink_at != never) p.relink_at = std::min(p.relink_at, now_ + 1);

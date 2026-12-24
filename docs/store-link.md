@@ -154,10 +154,13 @@ peer after this server is lost or restarted.
 - **What that failure costs the other stores.** The link it closes is the
   link of every store the two servers share, so every other Serving store on
   both servers reports `peer_lost` once. In the strict setting those stores
-  are Frozen until the relink and its merge finish; the relink is made at
-  once, without the back-off. The delete that tripped the failure is answered
-  `no_room`, and every later read, write and touch of the failed store
-  answers `unavailable`.
+  are Frozen until the relink and its merge finish. When the failing server
+  is the one that dials, it redials at once, without the back-off. When it
+  listens, its peer redials after its first back-off step (`backoff_min`), as
+  after any closed link. A failure during a planned re-handshake whose
+  connection is still open waits for the back-off. The delete that tripped
+  the failure is answered `no_room`, and every later read, write and touch of
+  the failed store answers `unavailable`.
 - **A setting or clock change.** A store can also be Failed with cause
   `deletion_file` when a kept entry cannot be put back into the new store
   because a setting changed between restarts: a smaller budget,
