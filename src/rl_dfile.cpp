@@ -7,6 +7,7 @@
 #include <iterator>
 #include <system_error>
 
+#include "bytes.hpp"
 #include "rs_wire.hpp"
 
 #ifdef _WIN32
@@ -30,14 +31,8 @@ const char magic[8] = {'R', 'C', 'D', 'E', 'L', 0, 0, 1};
 constexpr size_t header_size = sizeof(magic);
 constexpr size_t record_head = 8 + 4;   // id and length
 
-void put(std::string& out, uint64_t v, int bytes) {
-    for (int i = bytes - 1; i >= 0; --i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
-}
-uint64_t get(const unsigned char* p, int bytes) {
-    uint64_t v = 0;
-    for (int i = 0; i < bytes; ++i) v = (v << 8) | p[i];
-    return v;
-}
+using rs::get_be;
+using rs::put_be;
 
 // The few file operations the deletion file needs. None syncs the directory:
 // DeleteFile does that, through its test seam.
@@ -203,18 +198,15 @@ DeleteFile::Opened DeleteFile::open(const std::string& path, uint64_t max_bytes,
             torn = true;
             break;
         }
-        const uint64_t id = get(bytes + at, 8);
-        const uint64_t length = get(bytes + at + 8, 4);
+        const uint64_t id = get_be(bytes + at, 8);
+        const uint64_t length = get_be(bytes + at + 8, 4);
         if (id <= last) return Opened::damaged;
         if (length > left - record_head) {
             // Torn only when what is there agrees with the length: a length
             // that grew would otherwise hide the records after it.
-            if (left - record_head >= rs::item_head) {
-                const unsigned char* item = bytes + at + record_head;
-                const uint64_t own =
-                    rs::item_head + get(item + 1, 2) + get(item + 3, 2) + get(item + 5, 4) + rs::item_tag_size;
-                if (own != length) return Opened::damaged;
-            }
+            if (left - record_head >= rs::item_head &&
+                rs::encoded_length(bytes + at + record_head) != length)
+                return Opened::damaged;
             torn = true;
             break;
         }
@@ -250,12 +242,9 @@ DeleteFile::Opened DeleteFile::open(const std::string& path, uint64_t max_bytes,
 bool DeleteFile::append(uint64_t id, const rs::Item& item) {
     if (failed_ || (!records_.empty() && id <= records_.back().first)) return false;
     std::string record;
-    put(record, id, 8);
-    put(record, 0, 4);
-    rs::encode(binding_, item, record);
-    const uint64_t length = record.size() - record_head;
-    if (length > UINT32_MAX) return false;
-    for (int i = 0; i < 4; ++i) record[8 + i] = static_cast<char>((length >> (8 * (3 - i))) & 0xff);
+    put_be(record, id, 8);
+    rs::append_prefixed(binding_, item, record);
+    if (record.size() - record_head > UINT32_MAX) return false;
     const bool first = bytes_ == 0;
     const uint64_t grown = (first ? header_size : 0) + record.size();
     if (grown > max_bytes_ || bytes_ > max_bytes_ - grown) return false;

@@ -110,14 +110,7 @@ bool unhex(const std::string& text, std::string& out) {
     return true;
 }
 std::string to_hex(const std::string& bytes) {
-    if (bytes.empty()) return "-";
-    static const char digits[] = "0123456789abcdef";
-    std::string out;
-    for (unsigned char c : bytes) {
-        out.push_back(digits[c >> 4]);
-        out.push_back(digits[c & 15]);
-    }
-    return out;
+    return bytes.empty() ? "-" : peer::hex(bytes);
 }
 
 uint64_t number(const std::string& text) {

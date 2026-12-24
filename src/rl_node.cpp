@@ -8,23 +8,10 @@
 #include <mutex>
 #include <utility>
 
+#include "peer.hpp"
+
 namespace rl {
 namespace {
-
-uint64_t steady_ms() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
-std::string hex(std::string_view bytes) {
-    static const char digits[] = "0123456789abcdef";
-    std::string out;
-    for (unsigned char c : bytes) {
-        out.push_back(digits[c >> 4]);
-        out.push_back(digits[c & 15]);
-    }
-    return out;
-}
 
 // The names an event's two numbers are written under; null for one it does
 // not carry.
@@ -91,13 +78,7 @@ struct Node::Impl : Host {
     Impl(NodeConfig c, Sink& s, int64_t offset) : config(std::move(c)), sink(s), wall_offset_ms(offset) {}
 
     // Net::now when there is a transport; the same clocks otherwise.
-    Now now() const {
-        if (net) return net->now();
-        const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-        const int64_t shifted = static_cast<int64_t>(wall) + wall_offset_ms;
-        return Now{shifted > 0 ? static_cast<uint64_t>(shifted) : 1, steady_ms()};
-    }
+    Now now() const { return net ? net->now() : clock_now(wall_offset_ms); }
 
     PeerCount* peer_of(uint16_t node) {
         for (PeerCount& p : peers)
@@ -248,7 +229,7 @@ Node::Node(NodeConfig given, Sink& sink, int64_t wall_offset_ms)
             StoreSpec& s = spec.stores[i];
             Impl::Hosted& h = *n.hosted[i];
             const std::string path =
-                (std::filesystem::path(n.config.deletion_dir) / (hex(s.name) + ".del")).string();
+                (std::filesystem::path(n.config.deletion_dir) / (peer::hex(s.name) + ".del")).string();
             std::vector<std::pair<uint64_t, rs::Item>> entries;
             if (DeleteFile::open(path, n.config.deletion_max_bytes, s.config.binding, h.file, entries) ==
                 DeleteFile::Opened::ok) {

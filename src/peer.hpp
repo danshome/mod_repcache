@@ -9,6 +9,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace peer {
@@ -41,16 +42,21 @@ inline uint64_t utc() {
     require(n > 0, "invalid time");
     return static_cast<uint64_t>(n);
 }
-template<size_t N> inline std::string hex(const std::array<Byte,N>& bytes) {
+// Lower-case hex of any run of bytes.
+inline std::string hex(const Byte* bytes, size_t n) {
     const char alphabet[] = "0123456789abcdef";
     std::string s;
-    s.reserve(2*N);
-    for (Byte b : bytes) {
-        s.push_back(alphabet[b >> 4]);
-        s.push_back(alphabet[b & 15]);
+    s.reserve(2*n);
+    for (size_t i=0; i<n; ++i) {
+        s.push_back(alphabet[bytes[i] >> 4]);
+        s.push_back(alphabet[bytes[i] & 15]);
     }
     return s;
 }
+inline std::string hex(std::string_view bytes) {
+    return hex(reinterpret_cast<const Byte*>(bytes.data()), bytes.size());
+}
+template<size_t N> inline std::string hex(const std::array<Byte,N>& bytes) { return hex(bytes.data(), N); }
 template<class T=Id> inline T parse_id(const std::string& value) {
     T id{};
     require(value.size()==2*id.size(), "invalid digest length");

@@ -12,6 +12,7 @@
 #include <thread>
 #include <utility>
 
+#include "bytes.hpp"
 #include "peer.hpp"
 #include "poll.hpp"
 #include "profile.hpp"
@@ -31,10 +32,7 @@ uint64_t steady_ms() {
 }
 
 uint64_t random64() {
-    const peer::Id id = peer::random_id();
-    uint64_t v = 0;
-    for (size_t i = 0; i < 8; ++i) v = (v << 8) | id[i];
-    return v;
+    return rs::get_be(peer::random_id().data(), 8);
 }
 
 uint64_t failure_code(const char* text) {
@@ -51,6 +49,13 @@ std::string key_message(Type type, const peer::Pin& pin) {
 }
 
 }  // namespace
+
+Now clock_now(int64_t offset_ms) {
+    const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const int64_t shifted = static_cast<int64_t>(wall) + offset_ms;
+    return Now{shifted > 0 ? static_cast<uint64_t>(shifted) : 1, steady_ms()};
+}
 
 struct Net::Impl {
     // One connection to a peer, from the first byte to the close.
@@ -121,12 +126,7 @@ struct Net::Impl {
 
     uint64_t handshake_ms() const { return 4 * uint64_t{timing.peer_wait}; }
 
-    Now now() const {
-        const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-        const int64_t shifted = static_cast<int64_t>(wall) + wall_offset_ms;
-        return Now{shifted > 0 ? static_cast<uint64_t>(shifted) : 1, steady_ms()};
-    }
+    Now now() const { return clock_now(wall_offset_ms); }
 
     void line(const char* label, const Peer& p, const Counter* fields = nullptr, size_t count = 0) {
         sink.line(label, p.spec.node, 0, fields, count);

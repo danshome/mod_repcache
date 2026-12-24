@@ -18,12 +18,6 @@ constexpr uint8_t frozen = static_cast<uint8_t>(State::frozen);
 
 uint64_t wire_size(const std::string& item) { return 4 + item.size(); }
 
-void put_item(std::string& out, const std::string& item) {
-    const uint64_t size = item.size();
-    for (int i = 3; i >= 0; --i) out.push_back(static_cast<char>((size >> (8 * i)) & 0xff));
-    out.append(item);
-}
-
 }  // namespace
 
 Written Impl::submit(size_t store, rs::Op op, Now now) {
@@ -97,11 +91,10 @@ Result Impl::touch(size_t store, std::string_view context, int64_t expires, Now 
         while (!cursor.done) {
             packed.clear();
             s.store->export_touch(cursor, spec.chunk_bytes, packed);
-            for (size_t at = 0; at + 4 <= packed.size();) {
-                size_t length = 0;
-                for (size_t i = 0; i < 4; ++i) length = length << 8 | static_cast<unsigned char>(packed[at + i]);
-                const std::string bytes = packed.substr(at + 4, length);
-                at += 4 + length;
+            size_t at = 0;
+            std::string_view view;
+            while (rs::next_prefixed(packed, at, view)) {
+                const std::string bytes(view);
                 rs::Item item;
                 size_t used = 0;
                 if (rs::decode(binding, reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), item,
@@ -148,7 +141,7 @@ void Impl::queue_item(size_t store, const std::string& item, Now now) {
             continue;
         }
         if (l.batch_count == 0) l.batch_at = now.mono_ms;
-        put_item(l.batch, item);
+        rs::append_prefixed(l.batch, item);
         ++l.batch_count;
         l.batch_charge += cost;
     }
@@ -305,7 +298,7 @@ bool Impl::write_frame(size_t store, Peer& p, std::string& out) {
         bytes.clear();
         rs::encode(binding, item, bytes);
         if (count != 0 && total + wire_size(bytes) > spec.chunk_bytes) break;
-        put_item(packed, bytes);
+        rs::append_prefixed(packed, bytes);
         total += wire_size(bytes);
         ++count;
         release(s, first->first.size() + dirty_cost);

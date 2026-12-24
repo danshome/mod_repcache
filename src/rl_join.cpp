@@ -18,8 +18,6 @@ constexpr uint8_t mode_merge = 1, mode_keep = 2, mode_take = 3;
 // The most times one call looks again at a store whose state it changed.
 constexpr int review_passes = 8;
 
-uint64_t since(Now now, uint64_t then) { return now.mono_ms > then ? now.mono_ms - then : 0; }
-
 bool streams(const Round& r) { return r.mode == Mode::merge || r.mode == Mode::copy; }
 
 // Both sides have said all they will say in the round.

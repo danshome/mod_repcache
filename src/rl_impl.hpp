@@ -65,6 +65,9 @@ enum class Phase : uint8_t {
     dropped   // this engine closed the link; what it still gives is the last of it
 };
 
+// How long ago `then` was, in ms; 0 for a moment not yet past.
+inline uint64_t since(Now now, uint64_t then) { return now.mono_ms > then ? now.mono_ms - then : 0; }
+
 // A connection exists and this engine has not dropped it.
 inline bool live(Phase phase) { return phase == Phase::hello || phase == Phase::stores || phase == Phase::up; }
 

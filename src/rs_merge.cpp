@@ -321,15 +321,11 @@ namespace {
 bool append_item(std::string_view binding, const Item& item, size_t max_bytes, size_t start, bool first,
                  std::string& out) {
     const size_t before = out.size();
-    out.append(4, '\0');
-    encode(binding, item, out);
+    append_prefixed(binding, item, out);
     if (!first && out.size() - start > max_bytes) {
         out.resize(before);
         return false;
     }
-    // An encoded item is far below 4 GiB: see max_item.
-    const uint32_t length = static_cast<uint32_t>(out.size() - before - 4);
-    for (size_t i = 0; i < 4; ++i) out[before + i] = static_cast<char>(length >> (24 - 8 * i));
     return true;
 }
 

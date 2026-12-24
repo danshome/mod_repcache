@@ -26,6 +26,10 @@ struct PeerSpec { uint16_t node = 0; std::string enrollment; };
 
 struct Counter { const char* name; uint64_t value; };
 
+// The engine's two clocks now: system_clock in ms with offset_ms added (1 at
+// the least), and steady_clock in ms. Net::now is this with its own offset.
+Now clock_now(int64_t offset_ms);
+
 // Where the transport writes what it does: a fixed label, the peer, store 0,
 // and numbers only. Net calls it on its transport thread, without the engine
 // mutex. A Sink shared with other writers, such as the one rl::Node passes

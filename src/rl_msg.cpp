@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "rl_msg.hpp"
 
+#include "bytes.hpp"
+#include "rs_wire.hpp"
+
 // One frame is a type byte followed by that type's fields, every integer
 // big-endian. An item is a u32 length
 // followed by that many bytes. The fields of each type, in order:
@@ -30,16 +33,11 @@ constexpr size_t max_view = max_members;
 constexpr uint32_t min_chunk = 1024;
 constexpr size_t item_prefix = 4;
 
-void put(std::string& out, uint64_t v, int width) {
-    for (int i = width - 1; i >= 0; --i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
-}
+using rs::put_be;
 
 // The items given one by one, then the ones that already carry their length.
 void put_items(std::string& out, const Msg& m) {
-    for (const std::string& item : m.items) {
-        put(out, item.size(), 4);
-        out.append(item);
-    }
+    for (const std::string& item : m.items) rs::append_prefixed(out, item);
     out.append(m.packed);
 }
 
@@ -73,10 +71,7 @@ public:
 
     uint64_t get(int width) {
         const unsigned char* p = raw(static_cast<size_t>(width));
-        if (!p) return 0;
-        uint64_t v = 0;
-        for (int i = 0; i < width; ++i) v = (v << 8) | p[i];
-        return v;
+        return p ? rs::get_be(p, width) : 0;
     }
     uint8_t u8() { return static_cast<uint8_t>(get(1)); }
     uint16_t u16() { return static_cast<uint16_t>(get(2)); }
@@ -274,36 +269,36 @@ bool parse(const unsigned char* data, size_t length, Plain& m, Msg* keep) {
 }  // namespace
 
 void encode(const Msg& m, std::string& out) {
-    put(out, static_cast<uint8_t>(m.type), 1);
-    if (static_cast<uint8_t>(m.type) >= static_cast<uint8_t>(Type::store_hello)) put(out, m.store, 2);
+    put_be(out, static_cast<uint8_t>(m.type), 1);
+    if (static_cast<uint8_t>(m.type) >= static_cast<uint8_t>(Type::store_hello)) put_be(out, m.store, 2);
     switch (m.type) {
         case Type::hello:
-            put(out, m.proto, 2);
-            put(out, m.node, 2);
-            put(out, m.generation, 8);
-            put(out, m.wall_ms, 8);
-            put(out, m.tolerance_s, 4);
-            put(out, m.chunk_bytes, 4);
-            put(out, m.flags, 1);
-            put(out, m.members.size(), 2);
-            for (uint16_t member : m.members) put(out, member, 2);
-            put(out, m.stores, 2);
+            put_be(out, m.proto, 2);
+            put_be(out, m.node, 2);
+            put_be(out, m.generation, 8);
+            put_be(out, m.wall_ms, 8);
+            put_be(out, m.tolerance_s, 4);
+            put_be(out, m.chunk_bytes, 4);
+            put_be(out, m.flags, 1);
+            put_be(out, m.members.size(), 2);
+            for (uint16_t member : m.members) put_be(out, member, 2);
+            put_be(out, m.stores, 2);
             break;
         case Type::refuse:
         case Type::bye:
         case Type::rehandshake:
         case Type::rehandshake_ack:
-            put(out, m.code, 1);
+            put_be(out, m.code, 1);
             break;
         case Type::ping:
         case Type::pong:
-            put(out, m.wall_ms, 8);
+            put_be(out, m.wall_ms, 8);
             break;
         case Type::view:
-            put(out, m.view.size(), 2);
+            put_be(out, m.view.size(), 2);
             for (const auto& entry : m.view) {
-                put(out, entry.first, 2);
-                put(out, entry.second, 1);
+                put_be(out, entry.first, 2);
+                put_be(out, entry.second, 1);
             }
             break;
         case Type::key_offer:
@@ -313,45 +308,45 @@ void encode(const Msg& m, std::string& out) {
         case Type::bye_ack:
             break;
         case Type::store_hello:
-            put(out, m.round, 4);
-            put(out, m.name.size(), 1);
+            put_be(out, m.round, 4);
+            put_be(out, m.name.size(), 1);
             out.append(m.name);
-            for (uint64_t word : m.shape) put(out, word, 8);
-            put(out, m.code, 1);
-            put(out, m.flags, 1);
-            put(out, m.count, 8);
+            for (uint64_t word : m.shape) put_be(out, word, 8);
+            put_be(out, m.code, 1);
+            put_be(out, m.flags, 1);
+            put_be(out, m.count, 8);
             break;
         case Type::store_refuse:
         case Type::store_state:
-            put(out, m.code, 1);
+            put_be(out, m.code, 1);
             break;
         case Type::xbegin:
-            put(out, m.round, 4);
-            put(out, m.code, 1);
+            put_be(out, m.round, 4);
+            put_be(out, m.code, 1);
             break;
         case Type::xchunk:
-            put(out, m.round, 4);
-            put(out, item_count(m), 4);
+            put_be(out, m.round, 4);
+            put_be(out, item_count(m), 4);
             put_items(out, m);
             break;
         case Type::xend:
-            put(out, m.round, 4);
-            put(out, m.count, 8);
+            put_be(out, m.round, 4);
+            put_be(out, m.count, 8);
             break;
         case Type::xdone:
-            put(out, m.round, 4);
+            put_be(out, m.round, 4);
             break;
         case Type::write:
-            put(out, m.seq, 8);
-            put(out, item_count(m), 2);
+            put_be(out, m.seq, 8);
+            put_be(out, item_count(m), 2);
             put_items(out, m);
             break;
         case Type::touches:
-            put(out, item_count(m), 4);
+            put_be(out, item_count(m), 4);
             put_items(out, m);
             break;
         case Type::ack:
-            put(out, m.seq, 8);
+            put_be(out, m.seq, 8);
             break;
     }
 }

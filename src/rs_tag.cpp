@@ -3,6 +3,8 @@
 
 #include <string>
 
+#include "bytes.hpp"
+
 namespace rs {
 namespace {
 
@@ -25,10 +27,6 @@ struct Sip {
         v2 += v1; v1 = rotl(v1, 17); v1 ^= v2; v2 = rotl(v2, 32);
     }
 };
-
-void put_be(std::string& out, uint64_t value, int width) {
-    for (int i = width - 1; i >= 0; --i) out.push_back(static_cast<char>((value >> (8 * i)) & 0xff));
-}
 
 // Every field is written as a 4-byte length followed by its bytes, so no two
 // distinct field sequences produce the same input to the hash.

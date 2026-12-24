@@ -5,20 +5,19 @@
 #include <initializer_list>
 #include <utility>
 
+#include "bytes.hpp"
 #include "rl_impl.hpp"
 #include "rs_tag.hpp"
 
 namespace rl {
 namespace {
 
-void put(std::string& out, uint64_t v, int width) {
-    for (int i = width - 1; i >= 0; --i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
-}
+using rs::put_be;
 
 // Two bytes of length, then the text. Only the low 16 bits of a longer
 // length are written; no text a store accepts is that long.
 void put_text(std::string& out, std::string_view text) {
-    put(out, text.size() & 0xffff, 2);
+    put_be(out, text.size() & 0xffff, 2);
     out.append(text);
 }
 
@@ -65,8 +64,6 @@ bool fresh_enough(const rs::Config& c, const Timing& t) {
         uint64_t{t.exchange_stall} + t.resume_wait + 2 * uint64_t{t.keepalive} + t.send_interval;
     return c.tombstone_seconds > 0 && static_cast<uint64_t>(c.tombstone_seconds) > longest / 500;
 }
-
-uint64_t since(Now now, uint64_t then) { return now.mono_ms > then ? now.mono_ms - then : 0; }
 
 }  // namespace
 
@@ -167,29 +164,29 @@ std::array<uint64_t, 7> shape_of(const rs::Config& c) {
     shape[0] = hashed(bytes);
 
     bytes.clear();
-    put(bytes, c.budget, 8);
+    put_be(bytes, c.budget, 8);
     shape[1] = hashed(bytes);
 
     bytes.clear();
-    put(bytes, c.max_value, 8);
+    put_be(bytes, c.max_value, 8);
     shape[2] = hashed(bytes);
 
     bytes.clear();
-    put(bytes, c.max_context, 8);
-    put(bytes, c.max_key, 8);
+    put_be(bytes, c.max_context, 8);
+    put_be(bytes, c.max_key, 8);
     shape[3] = hashed(bytes);
 
     bytes.clear();
-    put(bytes, static_cast<uint64_t>(c.tombstone_seconds), 8);
-    put(bytes, c.sweep_grace, 8);
+    put_be(bytes, static_cast<uint64_t>(c.tombstone_seconds), 8);
+    put_be(bytes, c.sweep_grace, 8);
     shape[4] = hashed(bytes);
 
     bytes.clear();
-    put(bytes, c.max_lifetime, 8);
+    put_be(bytes, c.max_lifetime, 8);
     shape[5] = hashed(bytes);
 
     bytes.clear();
-    put(bytes, static_cast<uint64_t>(c.clock_tolerance), 8);
+    put_be(bytes, static_cast<uint64_t>(c.clock_tolerance), 8);
     shape[6] = hashed(bytes);
     return shape;
 }
