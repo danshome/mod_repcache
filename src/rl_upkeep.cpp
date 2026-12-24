@@ -159,7 +159,6 @@ bool Impl::resume(Peer& p, const Msg& m, Now now) {
         return false;
     }
     p.refusal = Cause::none;
-    p.members = m.members.size();
     p.phase = Phase::up;
     p.taken_at = now.mono_ms;
     p.stream_at = now.mono_ms;

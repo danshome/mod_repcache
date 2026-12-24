@@ -107,7 +107,6 @@ struct Peer {
     uint64_t stream_at = 0;       // mono_ms the peer last sent a frame of a round of any store, or the link came up
     Cause refusal = Cause::none;  // the link-level refusal remembered for this peer
     uint32_t tolerance_s = 0;     // from the peer's hello
-    size_t members = 0;           // how many members the peer's hello listed
     size_t announced = 0;         // store hellos the peer's hello promised
     // For each store hello the peer has sent, by its position: this node's
     // store of that name, or no_store. Never longer than `announced`.
@@ -176,7 +175,6 @@ struct StoreLink {
     bool owed = false;              // this node's store_refuse has still to be sent
     bool owe_state = false;         // this node's store_state has still to be sent
     uint8_t peer_state = 0;         // the peer's latest: from its store hello or a store_state
-    uint8_t peer_flags = 0;         // the flags of the peer's latest store hello
     Round round;                    // the current round
     bool reopen = false;            // this node opens the next round as soon as it may
     bool synced = false;            // see Hosted::synced_at
@@ -213,7 +211,6 @@ struct Hosted {
     bool sweep_now = false;             // a sweep is due as soon as no round is open
     uint64_t swept_at = 0;              // mono_ms of the last sweep
     uint64_t reset_at = 0;              // mono_ms the rs::Store was made
-    uint64_t thawed_at = 0;             // mono_ms the store last left Frozen
     uint64_t wait_until = never;        // mono_ms the startup wait ends, while that is still ahead
     bool served_once = false;           // it has been Serving
     // mono_ms of a plain loss of the peer before this store, never served,
@@ -290,11 +287,15 @@ struct Impl {
     // Counts a frame that cannot be taken and drops the link for it.
     void bad_frame(Peer&, const unsigned char* frame, size_t length, Now);
     // Forgets everything that lasted only as long as the link, and gives back
-    // what its queued frames were charged. With `farewell` the hello, refuse
-    // and bye still queued are kept for the far end. In a planned gap only
+    // what its queued frames were charged. With `farewell` the hello and refuse
+    // still queued are kept for the far end; a bye is never queued
+    // (bye_frame builds it when taken). In a planned gap only
     // the connection is forgotten: what the link holds of its stores is
     // kept, its queued store frames are held, and its link frames go.
     void lose(Peer&, bool farewell);
+    // Remembers a refusal of the link, made or met, which is an answer, and
+    // reports it.
+    void note_refusal(Peer&, Cause);
     // Refuses the peer's hello: tells it why, remembers the cause and drops.
     void refuse_link(Peer&, Cause, Now);
     // Records that the store exchanges nothing with this peer. With `tell`
@@ -390,7 +391,9 @@ struct Impl {
     Written submit(size_t store, rs::Op, Now);
     Result touch(size_t store, std::string_view context, int64_t expires, Now);
     // Puts a created or updated item in the open batch of each link it goes to.
-    void queue_item(size_t store, const std::string& item, Now);
+    void queue_item(size_t store, std::string_view item, Now);
+    // Some peer carries the store: its changes have somewhere to go.
+    bool carried(const Hosted&) const;
     // Sends a delete at once, in a write frame of its own after the batch.
     // `entry` is its deletion entry id, or 0 when it has none.
     void queue_delete(size_t store, const std::string& item, uint64_t entry, Now);
@@ -414,9 +417,8 @@ struct Impl {
     bool on_ack(Peer&, const Msg&, Now);
     // An owed ack, or the next touches frame once they are due.
     bool write_frame(size_t store, Peer&, std::string& out);
-    // The peer holds the entry, or every entry up to `through`. Each time the
-    // prefix grows the host and the events are told.
-    void acknowledge(size_t store, uint64_t entry);
+    // The peer holds every entry up to `through`, and those in acked_above.
+    // Each time the prefix grows the host and the events are told.
     void acknowledge_through(size_t store, uint64_t through);
     void write_tick(Now);
     uint64_t write_deadline() const;

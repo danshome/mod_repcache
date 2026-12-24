@@ -16,7 +16,7 @@ namespace {
 
 constexpr uint8_t frozen = static_cast<uint8_t>(State::frozen);
 
-uint64_t wire_size(const std::string& item) { return 4 + item.size(); }
+uint64_t wire_size(std::string_view item) { return 4 + item.size(); }
 
 }  // namespace
 
@@ -51,7 +51,8 @@ Written Impl::submit(size_t store, rs::Op op, Now now) {
     }
     s.store->release(prepared.hold);
     release(s, cost);
-    if (status == rs::Status::ok) {
+    // Encoded only when some peer is to be sent them.
+    if (status == rs::Status::ok && carried(s)) {
         const rs::Config& c = spec.stores[store].config;
         for (const rs::Item& item : prepared.items) {
             std::string bytes;
@@ -83,7 +84,8 @@ Result Impl::touch(size_t store, std::string_view context, int64_t expires, Now 
         // that still holds one of those records unswept takes its husk
         // first, and the touch does not make it readable again there (spec
         // 4.5 rule 4). The touch itself goes with the touches, below.
-        const std::string& binding = spec.stores[store].config.binding;
+        // With no peer to carry them there is nothing to send.
+        if (!carried(s)) return result_of(status);
         rs::Cursor cursor;
         cursor.context = op.context;
         std::string packed;
@@ -92,16 +94,11 @@ Result Impl::touch(size_t store, std::string_view context, int64_t expires, Now 
             packed.clear();
             s.store->export_touch(cursor, spec.chunk_bytes, packed);
             size_t at = 0;
-            std::string_view view;
-            while (rs::next_prefixed(packed, at, view)) {
-                const std::string bytes(view);
-                rs::Item item;
-                size_t used = 0;
-                if (rs::decode(binding, reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), item,
-                               used) != rs::Status::ok ||
-                    item.kind != rs::Item::husk)
-                    continue;
-                queue_item(store, bytes, now);
+            std::string_view item;
+            // The store's own export: its first byte is the kind (rs_wire.cpp).
+            while (rs::next_prefixed(packed, at, item)) {
+                if (item.empty() || static_cast<uint8_t>(item[0]) != rs::Item::husk) continue;
+                queue_item(store, item, now);
                 queued = true;
             }
         }
@@ -125,7 +122,13 @@ Result Impl::touch(size_t store, std::string_view context, int64_t expires, Now 
 // store hello has still to come is sent it by the stream, which begins after
 // that hello. Only a Frozen peer is left out: by its own account it is out of
 // step, and it is put in step by a round once it has thawed.
-void Impl::queue_item(size_t store, const std::string& item, Now now) {
+bool Impl::carried(const Hosted& s) const {
+    for (const Peer& p : peers)
+        if (carries(s, p)) return true;
+    return false;
+}
+
+void Impl::queue_item(size_t store, std::string_view item, Now now) {
     Hosted& s = stores[store];
     for (Peer& p : peers) {
         if (!carries(s, p)) continue;
@@ -258,11 +261,17 @@ bool Impl::on_ack(Peer& p, const Msg& m, Now) {
     // Never below what it acknowledged already, never past what was sent.
     if (m.seq < l.acked_seq || m.seq > l.sent_seq) return false;
     l.acked_seq = m.seq;
+    // Every entry the ack covers joins the held set first, so the prefix
+    // grows, and the file is rewritten, once for the whole ack.
+    Hosted& s = stores[store];
+    bool covered = false;
     while (!l.carried.empty() && l.carried.front().first <= m.seq) {
         const uint64_t entry = l.carried.front().second;
         l.carried.pop_front();
-        acknowledge(store, entry);
+        if (entry > s.acked) s.acked_above.insert(entry);
+        covered = true;
     }
+    if (covered) acknowledge_through(store, s.acked);
     return true;
 }
 
@@ -311,13 +320,6 @@ bool Impl::write_frame(size_t store, Peer& p, std::string& out) {
     encode(m, out);
     packed.swap(m.packed);   // keeps its room for the next frame
     return true;
-}
-
-void Impl::acknowledge(size_t store, uint64_t entry) {
-    Hosted& s = stores[store];
-    if (entry <= s.acked) return;
-    s.acked_above.insert(entry);
-    acknowledge_through(store, s.acked);
 }
 
 void Impl::acknowledge_through(size_t store, uint64_t through) {

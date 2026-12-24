@@ -365,7 +365,7 @@ void Impl::send_link(Peer& p, const Msg& m, Now now) {
     // What is written before one of these goes out before it, so one still
     // queued is taken out and the new one goes after the batches sealed now;
     // any other link frame takes the place of the one still waiting.
-    const bool ordered = m.type == Type::rehandshake || m.type == Type::rehandshake_ack || m.type == Type::bye;
+    const bool ordered = m.type == Type::rehandshake || m.type == Type::rehandshake_ack;
     if (ordered) seal_all(p, now);
     std::string bytes;
     encode(m, bytes);
@@ -444,7 +444,6 @@ void Impl::lose(Peer& p, bool farewell) {
         p.owed = 0;
         p.announced = 0;
         p.tolerance_s = 0;
-        p.members = 0;
         std::vector<int>().swap(p.theirs);
         // A re-handshake under way ends with the link.
         p.upkeep = Upkeep::none;
@@ -461,7 +460,7 @@ void Impl::lose(Peer& p, bool farewell) {
             continue;
         }
         if (f.charged) release(stores[static_cast<size_t>(f.store)], f.charged);
-        if (farewell && (f.type == Type::hello || f.type == Type::refuse || f.type == Type::bye)) {
+        if (farewell && (f.type == Type::hello || f.type == Type::refuse)) {
             f.charged = 0;
             f.counted = false;
             kept.push_back(std::move(f));
@@ -498,14 +497,18 @@ void Impl::answered() {
     for (Hosted& s : stores) s.lost_at = never;
 }
 
+void Impl::note_refusal(Peer& p, Cause cause) {
+    p.refusal = cause;
+    answered();   // a peer that answers but is refused is not "no peer"
+    host.event(Event::link_refused, 0, p.node, static_cast<uint64_t>(cause), 0);
+}
+
 void Impl::refuse_link(Peer& p, Cause cause, Now now) {
     Msg m;
     m.type = Type::refuse;
     m.code = wire_reason(cause);
     send_link(p, m, now);
-    p.refusal = cause;
-    answered();   // a peer that answers but is refused is not "no peer"
-    host.event(Event::link_refused, 0, p.node, static_cast<uint64_t>(cause), 0);
+    note_refusal(p, cause);
     drop(p, cause, now);
 }
 
@@ -562,7 +565,6 @@ void Impl::on_hello(Peer& p, const Msg& m, Now now) {
     p.due_reason = reason_refresh;
     p.refusal = Cause::none;
     p.announced = m.stores;
-    p.members = m.members.size();
     p.phase = Phase::stores;
     p.deadline = now.mono_ms + spec.timing.peer_wait;
     host.event(Event::link_up, 0, p.node, m.stores, 0);
@@ -576,9 +578,7 @@ void Impl::on_hello(Peer& p, const Msg& m, Now now) {
 
 void Impl::on_refuse(Peer& p, const Msg& m, Now now) {
     const Cause cause = refusal_of(m.code);
-    p.refusal = cause;
-    answered();
-    host.event(Event::link_refused, 0, p.node, static_cast<uint64_t>(cause), 0);
+    note_refusal(p, cause);
     drop(p, cause, now);
 }
 
@@ -690,11 +690,7 @@ void Engine::link_down(uint16_t peer, Cause cause, Now now) {
     e.at = now;
     Peer* p = e.find(peer);
     if (!p) return;
-    if (cause == Cause::pin) {
-        p->refusal = Cause::pin;
-        e.answered();
-        e.host.event(Event::link_refused, 0, peer, static_cast<uint64_t>(cause), 0);
-    }
+    if (cause == Cause::pin) e.note_refusal(*p, cause);
     // The close that follows this node's go: no loss, and reconnect at once.
     if (e.planned_gap(*p, cause, now)) {
         e.host.drop(peer, Cause::planned, true);

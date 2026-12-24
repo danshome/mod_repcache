@@ -188,7 +188,6 @@ void Impl::heard(Peer& p, Round& r, Now now) {
 void Impl::got_hello(size_t store, Peer& p, const Msg& m, Now now) {
     StoreLink& l = stores[store].links[slot(p)];
     l.peer_state = m.code;
-    l.peer_flags = m.flags;
     l.round.hello_got = true;
     l.round.peer_state = m.code;
     l.round.peer_flags = m.flags;
@@ -537,10 +536,7 @@ void Impl::set_state(size_t store, State state, Cause cause, Now now) {
         s.served_once = true;
         s.lost_at = never;
     }
-    if (thawed) {
-        s.thawed_at = now.mono_ms;
-        s.wait_until = now.mono_ms + spec.timing.startup_wait;
-    }
+    if (thawed) s.wait_until = now.mono_ms + spec.timing.startup_wait;
     host.state(static_cast<unsigned>(store), state, cause, s.store->records());
     for (Peer& p : peers) {
         if (!engaged(s, p)) continue;
