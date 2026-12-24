@@ -487,6 +487,7 @@ void Impl::refuse_link(Peer& p, Cause cause, Now now) {
     m.code = wire_reason(cause);
     send_link(p, m, now);
     p.refusal = cause;
+    linked_once = true;   // a peer that answers but is refused is not "no peer"
     host.event(Event::link_refused, 0, p.node, static_cast<uint64_t>(cause), 0);
     drop(p, cause, now);
 }
@@ -533,6 +534,8 @@ void Impl::on_hello(Peer& p, const Msg& m, Now now) {
         return refuse_link(p, Cause::setting, now);
     p.tolerance_s = m.tolerance_s;
     if (!clock_ok(p, m.wall_ms, now, true)) return refuse_link(p, Cause::clock, now);
+    // First contact is this hello accepted, not the connection that carried it.
+    linked_once = true;
 
     // After a planned gap: the link resumes, or this hello begins a new one.
     if (p.upkeep == Upkeep::gap && resume(p, m, now)) return;
@@ -557,6 +560,7 @@ void Impl::on_hello(Peer& p, const Msg& m, Now now) {
 void Impl::on_refuse(Peer& p, const Msg& m, Now now) {
     const Cause cause = refusal_of(m.code);
     p.refusal = cause;
+    linked_once = true;
     host.event(Event::link_refused, 0, p.node, static_cast<uint64_t>(cause), 0);
     drop(p, cause, now);
 }
@@ -654,7 +658,6 @@ void Engine::link_up(uint16_t peer, Now now) {
         return;
     }
     e.lose(*p, false);
-    e.linked_once = true;
     p->phase = Phase::hello;
     p->deadline = now.mono_ms + e.spec.timing.peer_wait;
     p->taken_at = now.mono_ms;
@@ -672,6 +675,7 @@ void Engine::link_down(uint16_t peer, Cause cause, Now now) {
     if (!p) return;
     if (cause == Cause::pin) {
         p->refusal = Cause::pin;
+        e.linked_once = true;
         e.host.event(Event::link_refused, 0, peer, static_cast<uint64_t>(cause), 0);
     }
     // The close that follows this node's go: no loss, and reconnect at once.

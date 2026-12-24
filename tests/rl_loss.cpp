@@ -87,6 +87,17 @@ void leaving() {
         s.start(2); s.run(3000);
         CHECK(s.count(1, Event::link_up) == 0 && downs(s, 1, Cause::planned) >= 1 && s.count(1, Event::left) == 1);
     }
+    if (wanted("leaving_peer")) {   // a peer that closes without a hello is no first contact: Available serves alone after startup_wait
+        Sim s(1, {}); s.start(2); s.run(31000); CHECK(s.state(2) == State::serving);
+        s.engine(2).leave(s.now_of(2)); s.start(1); s.run(2000);
+        CHECK(s.count(1, Event::link_up) == 0 && s.state(1) == State::joining);   // connected, closed, never answered
+        s.kill(2); s.run(31000);
+        CHECK(s.state(1) == State::serving && last_cause(s, 1) == Cause::alone && s.count(1, Event::started_empty) == 1);
+    }
+    if (wanted("refused_pin")) {   // a key refused before any hello is an answer: the node stays Joining past startup_wait
+        Sim s(1, {}); s.start(1); s.engine(1).link_down(2, Cause::pin, s.now_of(1)); s.run(31000);
+        CHECK(s.state(1) == State::joining && s.engine(1).reason(0) == Cause::pin);
+    }
     if (wanted("sim_leave")) {   // Sim::leave waits for the engine to have left; the peer keeps serving, Available
         Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle()); fill(s, 1, 3); s.touch(1, "c", 600);
         const int64_t expires = s.read(1, "c", "k0").expires;

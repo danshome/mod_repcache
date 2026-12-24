@@ -242,8 +242,12 @@ void starting() {
     {   // a peer that answers and refuses is not "no peer"
         Sim s(1, {}); s.skew(2, 9000); s.start(1); s.start(2); s.run(120000);
         CHECK(s.state(1) == State::joining && s.engine(1).reason(0) == Cause::clock);
-        Sim gone(1, {}); gone.start(1); gone.start(2); gone.run(0); gone.kill(2); gone.run(120000);
-        CHECK(gone.state(1) == State::joining);                            // nor is one that was there and went
+        Sim gone(1, {}); gone.start(1); gone.start(2);                     // nor is one whose hello was taken and went
+        CHECK(gone.run_until([&] { return gone.count(1, Event::link_up) == 1; }) && gone.state(1) == State::joining);
+        gone.kill(2); gone.run(120000);
+        CHECK(gone.state(1) == State::joining);
+        Sim mute(1, {}); mute.start(1); mute.start(2); mute.run(0); mute.kill(2); mute.run(31000);
+        CHECK(mute.count(1, Event::link_up) == 0 && mute.state(1) == State::serving);   // gone before its hello: no answer
     }
     {   // a node that is the only member serves at once, with cause alone; Strict needs two members
         SimOptions lone; lone.nodes = 1;
