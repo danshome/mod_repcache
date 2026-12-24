@@ -868,10 +868,14 @@ def downgrade(exe, base):
             raise Skipped("the dialer's key cannot be read by openssl here")
         p.start(1)   # the listener alone, so the handshake is not held behind a link
         time.sleep(0.3)
-        client = [openssl, "s_client", "-connect", p.address[1], "-cert", str(cert), "-key", str(key)]
+        # The group and signature the transport allows (src/tls.cpp), so that
+        # nothing but the protocol or the cipher differs from the dialer's own.
+        client = [openssl, "s_client", "-connect", p.address[1], "-cert", str(cert), "-key", str(key),
+                  "-groups", "MLKEM1024", "-sigalgs", "mldsa87"]
         done = subprocess.run(client + ["-tls1_3"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               timeout=20)
-        ensure(re.search(r"New, TLSv1\.3, Cipher is", done.stdout), "the dialer's own handshake did not complete")
+        ensure(re.search(r"New, TLSv1\.3, Cipher is", done.stdout),
+               "the dialer's own handshake did not complete: %s %s" % (done.stdout[-1500:], done.stderr[-1500:]))
         for args in (["-tls1_2"], ["-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256"]):
             done = subprocess.run(client + args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
             ensure(not re.search(r"New, TLSv1\.[0-9], Cipher is", done.stdout),
