@@ -86,15 +86,16 @@ struct Node::Impl : Host {
     std::unique_ptr<Net> net;                    // reset before the engine: it calls into it
     bool started = false, stopped = false;
     uint64_t left_acked = 0, left_sent = 0;
+    int64_t wall_offset_ms;                      // the test seam's, 0 otherwise
 
-    Impl(NodeConfig c, Sink& s) : config(std::move(c)), sink(s) {}
+    Impl(NodeConfig c, Sink& s, int64_t offset) : config(std::move(c)), sink(s), wall_offset_ms(offset) {}
 
     // Net::now when there is a transport; the same clocks otherwise.
     Now now() const {
         if (net) return net->now();
         const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-        const int64_t shifted = static_cast<int64_t>(wall) + config.wall_offset_ms;
+        const int64_t shifted = static_cast<int64_t>(wall) + wall_offset_ms;
         return Now{shifted > 0 ? static_cast<uint64_t>(shifted) : 1, steady_ms()};
     }
 
@@ -215,7 +216,10 @@ Cause Node::validate(const NodeConfig& c) {
     return Cause::none;
 }
 
-Node::Node(NodeConfig given, Sink& sink) : impl_(std::make_unique<Impl>(std::move(given), sink)) {
+Node::Node(NodeConfig given, Sink& sink) : Node(std::move(given), sink, 0) {}
+
+Node::Node(NodeConfig given, Sink& sink, int64_t wall_offset_ms)
+    : impl_(std::make_unique<Impl>(std::move(given), sink, wall_offset_ms)) {
     Impl& n = *impl_;
     NodeSpec spec = n.config.spec;
     for (const StoreSpec& s : spec.stores) {
@@ -259,8 +263,8 @@ Node::Node(NodeConfig given, Sink& sink) : impl_(std::make_unique<Impl>(std::mov
         std::lock_guard<std::mutex> lock(n.mutex);
         n.engine = std::make_unique<Engine>(std::move(spec), n, n.now());
     }
-    n.net = std::make_unique<Net>(n.config.peers, timing, n.engine->frame_limit(), n.config.rotate_after_s, sink,
-                                  n.config.wall_offset_ms);
+    n.net.reset(new Net(n.config.peers, timing, n.engine->frame_limit(), n.config.rotate_after_s, sink,
+                        n.wall_offset_ms));
 }
 
 Node::~Node() {

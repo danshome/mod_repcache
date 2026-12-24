@@ -14,19 +14,13 @@
 #endif
 
 #include "rl_dfile.hpp"
+#include "rl_test_access.hpp"
 #include "rs_check.hpp"
-
-namespace rl {
-// The seam on the directory sync: the next n syncs fail.
-struct DeleteFileTestAccess {
-    static void fail_syncs(unsigned n) { DeleteFile::sync_faults_ = n; }
-    static unsigned faults_left() { return DeleteFile::sync_faults_; }
-};
-}  // namespace rl
 
 namespace {
 
-using Faults = rl::DeleteFileTestAccess;
+// The seam on the directory sync: the next n syncs fail.
+using Faults = rl::TestAccess;
 
 namespace fs = std::filesystem;
 using Entries = std::vector<std::pair<uint64_t, rs::Item>>;

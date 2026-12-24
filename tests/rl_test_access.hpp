@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+// The one test seam into the node's private hooks. Only the tests include it;
+// the production interfaces carry nothing for tests.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "rl_dfile.hpp"
+#include "rl_net.hpp"
+#include "rl_node.hpp"
+
+namespace rl {
+
+struct TestAccess {
+    // A node, or a transport, whose wall clock reads wall_offset_ms ahead.
+    static std::unique_ptr<Node> node(NodeConfig config, Sink& sink, int64_t wall_offset_ms) {
+        return std::unique_ptr<Node>(new Node(std::move(config), sink, wall_offset_ms));
+    }
+    static std::unique_ptr<Net> net(std::vector<PeerSpec> peers, const Timing& timing, size_t frame_limit,
+                                    uint64_t rotate_after_s, Sink& sink, int64_t wall_offset_ms) {
+        return std::unique_ptr<Net>(new Net(std::move(peers), timing, frame_limit, rotate_after_s, sink, wall_offset_ms));
+    }
+    // Before start: called on the transport thread, without the engine mutex,
+    // each time next_frame(peer) has said false.
+    static void set_empty_hook(Net& net, std::function<void(uint16_t peer)> hook) {
+        net.set_empty_hook(std::move(hook));
+    }
+    // The next n directory syncs of any deletion file fail.
+    static void fail_syncs(unsigned n) { DeleteFile::sync_faults_ = n; }
+    static unsigned faults_left() { return DeleteFile::sync_faults_; }
+};
+
+}  // namespace rl

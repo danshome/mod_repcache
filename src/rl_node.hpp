@@ -28,7 +28,6 @@ struct NodeConfig {
     uint64_t rotate_after_s = 60 * 86400;
     std::string deletion_dir;
     uint64_t deletion_max_bytes = 16 << 20;
-    int64_t wall_offset_ms = 0;                // added to the wall clock; for tests of the clock check only
 };
 
 // linked: the link is up now. left: the peer's last link ended with its bye.
@@ -64,7 +63,13 @@ struct Report { std::vector<StoreReport> stores; std::vector<PeerReport> peers; 
 // disk call. write, touch, serve_alone, report and stop take the one mutex
 // that guards every call into the engine, the transport's included; nothing
 // waits on the network while holding it. A delete is flushed to its file
-// while it is held.
+// while it is held. start and stop are calls of one thread: the one that
+// made the node, or one that follows it in order.
+//
+// The Sink must be thread-safe. It is called from any thread that calls into
+// the node and from the transport thread, often with the engine mutex held,
+// so it must not call into the node, and must not wait on anything that
+// waits for the node.
 //
 // What the node writes to its Sink, besides the transport's own lines:
 //   state   store: state, cause, records; at every state change
@@ -104,6 +109,10 @@ public:
     Report report() const;
 
 private:
+    friend struct TestAccess;   // tests/rl_test_access.hpp
+    // wall_offset_ms is added to the wall clock, for tests of the clock check.
+    Node(NodeConfig, Sink&, int64_t wall_offset_ms);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

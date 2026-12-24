@@ -681,6 +681,9 @@ struct Net::Impl {
     }
 };
 
+Net::Net(std::vector<PeerSpec> specs, const Timing& timing, size_t frame_limit, uint64_t rotate_after_s, Sink& sink)
+    : Net(std::move(specs), timing, frame_limit, rotate_after_s, sink, 0) {}
+
 Net::Net(std::vector<PeerSpec> specs, const Timing& timing, size_t frame_limit, uint64_t rotate_after_s, Sink& sink,
          int64_t wall_offset_ms)
     : impl_(std::make_unique<Impl>(timing, frame_limit, rotate_after_s, sink, wall_offset_ms)) {

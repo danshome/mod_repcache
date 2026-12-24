@@ -17,6 +17,9 @@
 // of rl::Host; it reads no frame but the two of its own (key_offer, key_ack).
 namespace rl {
 
+struct TestAccess;   // tests/rl_test_access.hpp
+class Node;
+
 // node: the peer's node number. enrollment: a directory written by
 // repcache-pair for the pair of this node and that peer.
 struct PeerSpec { uint16_t node = 0; std::string enrollment; };
@@ -24,8 +27,10 @@ struct PeerSpec { uint16_t node = 0; std::string enrollment; };
 struct Counter { const char* name; uint64_t value; };
 
 // Where the transport writes what it does: a fixed label, the peer, store 0,
-// and numbers only. Called on the transport thread, never with the engine
-// mutex held by the transport.
+// and numbers only. Net calls it on its transport thread, without the engine
+// mutex. A Sink shared with other writers, such as the one rl::Node passes
+// on, must keep the contract of that writer too: under rl::Node it is
+// called from any thread, sometimes with the engine mutex held (rl_node.hpp).
 struct Sink {
     virtual ~Sink() = default;
     virtual void line(const char* label, uint16_t peer, unsigned store, const Counter* fields, size_t count) = 0;
@@ -56,8 +61,7 @@ public:
     // Loads each enrollment and takes its instance lock. Throws peer::Error
     // when two entries name one node or one directory, or when an enrollment
     // cannot be loaded or a listener cannot be opened.
-    Net(std::vector<PeerSpec>, const Timing&, size_t frame_limit, uint64_t rotate_after_s, Sink&,
-        int64_t wall_offset_ms = 0);   // added to the wall clock; for tests of the clock check only
+    Net(std::vector<PeerSpec>, const Timing&, size_t frame_limit, uint64_t rotate_after_s, Sink&);
     ~Net();                            // stops if still running
     Net(const Net&) = delete;
     Net& operator=(const Net&) = delete;
@@ -68,13 +72,20 @@ public:
     void ready(uint16_t peer);                              // from Host::ready, any thread
     void drop(uint16_t peer, Cause, bool reconnect_now);    // from Host::drop, any thread
     void wake();                                            // the engine has a new deadline, or work
-    Now now() const;                                        // system_clock in ms plus the offset, and steady_clock in ms
-
-    // For tests only; set before start. Called on the transport thread,
-    // without the engine mutex, each time next_frame(peer) has said false.
-    void set_empty_hook(std::function<void(uint16_t peer)>);
+    Now now() const;                                        // system_clock in ms, and steady_clock in ms
 
 private:
+    // The test seam (tests/rl_test_access.hpp), and Node, which passes its
+    // test offset on.
+    friend struct TestAccess;
+    friend class Node;
+    // wall_offset_ms is added to the wall clock, for tests of the clock check.
+    Net(std::vector<PeerSpec>, const Timing&, size_t frame_limit, uint64_t rotate_after_s, Sink&,
+        int64_t wall_offset_ms);
+    // Set before start. Called on the transport thread, without the engine
+    // mutex, each time next_frame(peer) has said false.
+    void set_empty_hook(std::function<void(uint16_t peer)>);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

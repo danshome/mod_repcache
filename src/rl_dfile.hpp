@@ -10,6 +10,8 @@
 
 namespace rl {
 
+struct TestAccess;   // tests/rl_test_access.hpp
+
 // One store's deletion file (spec 4.5a): the deletes this node answered and
 // its peer may not hold yet, kept so that they survive the loss of this
 // server. It is reached only by the node that owns the store, from one
@@ -65,8 +67,9 @@ public:
     DeleteFile& operator=(const DeleteFile&) = delete;
 
 private:
-    friend struct DeleteFileTestAccess;
-    // Tests only: the next this many directory syncs fail (rl_dfile.cpp).
+    friend struct TestAccess;   // tests/rl_test_access.hpp
+    // Set only through the test seam, before any file is used: the next this
+    // many directory syncs fail (rl_dfile.cpp). Always 0 outside the tests.
     static unsigned sync_faults_;
     static bool sync_dir(const std::string& path);    // syncs path's directory; true on Windows
     static bool take_away(const std::string& path);   // removes path, then syncs its directory

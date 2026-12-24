@@ -21,6 +21,7 @@
 #include "rl_msg.hpp"
 #include "rl_net.hpp"
 #include "rl_sim.hpp"
+#include "rl_test_access.hpp"
 #include "stream.hpp"
 
 namespace {
@@ -315,10 +316,10 @@ public:
             if (on_drop) on_drop(node);
         };
         auto offset = options_.wall_offset_ms.find(node);
-        n.net = std::make_unique<rl::Net>(peers, options_.timing, limit, options_.rotate_after_s, *n.recorder,
-                                          offset == options_.wall_offset_ms.end() ? 0 : offset->second);
+        n.net = rl::TestAccess::net(peers, options_.timing, limit, options_.rotate_after_s, *n.recorder,
+                                    offset == options_.wall_offset_ms.end() ? 0 : offset->second);
         n.recorder->net = n.net.get();
-        n.net->set_empty_hook([this, node](uint16_t peer) {
+        rl::TestAccess::set_empty_hook(*n.net, [this, node](uint16_t peer) {
             if (on_empty) on_empty(node, peer);
         });
         {

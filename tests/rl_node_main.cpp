@@ -45,6 +45,7 @@
 
 #include "peer_enroll.hpp"
 #include "rl_node.hpp"
+#include "rl_test_access.hpp"
 
 namespace {
 
@@ -332,7 +333,6 @@ std::string run_command(rl::Node& node, const std::vector<std::string>& w, int64
 int run(const std::string& file, int64_t offset_ms) {
     rl::NodeConfig c;
     if (!load(file, c)) return 2;
-    c.wall_offset_ms = offset_ms;
     const peer::Id random = peer::random_id();
     uint64_t generation = 0;
     for (int i = 0; i < 8; ++i) generation = (generation << 8) | random[static_cast<size_t>(i)];
@@ -340,7 +340,7 @@ int run(const std::string& file, int64_t offset_ms) {
     ErrSink sink;
     std::unique_ptr<rl::Node> node;
     try {
-        node = std::make_unique<rl::Node>(c, sink);
+        node = rl::TestAccess::node(c, sink, offset_ms);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 2;
