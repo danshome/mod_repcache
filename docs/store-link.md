@@ -138,6 +138,16 @@ peer after this server is lost or restarted.
   restarts until an operator removes the file, accepting that those deletes
   are lost. A store whose deletion directory does not allow files to be made
   is Failed with the same cause.
+- **A write that cannot be undone.** On Unix the directory is synced after
+  the file is created, rewritten or removed. When a delete cannot be written,
+  or the new file's directory sync fails, what was written is taken away
+  again, so that a refused delete never stays in the file. When that fails
+  too, the file may hold a refused delete, and the store becomes Failed with
+  cause `deletion_file` while the server runs: it answers `unavailable` from
+  then on. Check the disk, then restart; if the store opens, the refused
+  delete may have taken effect. A sync that fails after a rewrite or a
+  removal is not an error: at worst a crash brings back entries that were
+  already acknowledged.
 - **A setting or clock change.** A store can also be Failed with cause
   `deletion_file` when a kept entry cannot be put back into the new store
   because a setting changed between restarts: a smaller budget,
@@ -164,7 +174,7 @@ Why a store is in its state:
 | `config` | Failed: the store's settings, the timing relation or the node's configuration is invalid |
 | `too_many_members` | Failed: the member list names more than two servers |
 | `link_allowance` | Failed: the link allowance is too small for the link's fixed part and two items |
-| `deletion_file` | Failed: the deletion file cannot be read, a kept entry cannot be put back, or the directory does not allow files |
+| `deletion_file` | Failed: the deletion file cannot be read, a kept entry cannot be put back, the directory does not allow files, or a write to the file could not be undone |
 | `merged` | Serving: a merge with a serving peer finished |
 | `quorum` | Serving: a merge finished with a peer that was joining too |
 | `alone` | Serving without a peer: the server is its own only member, or it never reached its peer within `startup_wait` (Available) |

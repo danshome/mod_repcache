@@ -147,6 +147,7 @@ if(BUILD_TESTING)
     add_executable(check_rl_dfile tests/rl_dfile.cpp)
     target_link_libraries(check_rl_dfile PRIVATE rlnode)
     add_test(NAME rs_link_dfile COMMAND check_rl_dfile)
+    set_tests_properties(rs_link_dfile PROPERTIES TIMEOUT 60)
     # One node per process, for tests/stores.py; never installed.
     add_executable(rl_node tests/rl_node_main.cpp)
     target_link_libraries(rl_node PRIVATE rlnode)

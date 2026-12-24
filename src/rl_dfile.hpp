@@ -39,22 +39,39 @@ public:
 
     // Appends one entry and flushes it to the disk (fsync, or
     // FlushFileBuffers) before it returns; the first entry creates the file,
-    // mode 0600 on Unix (on Windows it inherits its directory's ACL). False on
-    // any error, for an id not above the last one, or when the file would
-    // pass max_bytes, header included; the file is then as it was.
+    // mode 0600 on Unix (on Windows it inherits its directory's ACL), and on
+    // Unix its directory is synced too. False on any error, for an id not
+    // above the last one, or when the file would pass max_bytes, header
+    // included; the file is then as it was, so a refused entry is never left
+    // in it. When that cannot be made so (the new file, or the bytes written,
+    // cannot be taken away again) failed() is true from then on.
     bool append(uint64_t id, const rs::Item&);
     // Rewrites the file without the entries whose id is <= id (to a new file,
-    // flushed, then renamed over it), or removes it when none is left. On an
-    // error the file, and what this object holds, stay as they were.
+    // flushed, then renamed over it), or removes it when none is left; on
+    // Unix the directory is then synced. What this object holds always
+    // follows the file: once the rename or the removal is done it takes the
+    // new state, even when the directory sync after it fails, and when it is
+    // not done both stay as they were.
     void drop_through(uint64_t id);
     uint64_t bytes() const { return bytes_; }      // the file's size; 0 when there is no file
     uint64_t entries() const { return records_.size(); }
     uint64_t torn() const { return torn_; }        // 1 when open cut off a torn last record
+    // True once an append failed and what it wrote could not be taken away:
+    // the file may hold an entry whose delete was refused. Every later append
+    // and drop does nothing, and the store must be failed (spec 4.5a).
+    bool failed() const { return failed_; }
 
     DeleteFile(const DeleteFile&) = delete;
     DeleteFile& operator=(const DeleteFile&) = delete;
 
 private:
+    friend struct DeleteFileTestAccess;
+    // Tests only: the next this many directory syncs fail (rl_dfile.cpp).
+    static unsigned sync_faults_;
+    static bool sync_dir(const std::string& path);    // syncs path's directory; true on Windows
+    static bool take_away(const std::string& path);   // removes path, then syncs its directory
+    static bool probe(const std::string& path);       // a file can be made and taken away beside path
+
     DeleteFile(std::string path, uint64_t max_bytes, std::string binding)
         : path_(std::move(path)), binding_(std::move(binding)), max_bytes_(max_bytes) {}
 
@@ -63,6 +80,7 @@ private:
     // Each entry's id and its whole record as it is in the file.
     std::vector<std::pair<uint64_t, std::string>> records_;
     uint64_t bytes_ = 0, torn_ = 0;
+    bool failed_ = false;
 };
 
 }  // namespace rl

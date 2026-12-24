@@ -11,6 +11,9 @@
 
 #ifdef _WIN32
 #include <windows.h>
+// windows.h maps DeleteFile to DeleteFileW, which would rename the class in
+// this file alone; the Windows call is written DeleteFileW below.
+#undef DeleteFile
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -38,7 +41,18 @@ uint64_t get(const unsigned char* p, int bytes) {
     return v;
 }
 
-// The few file operations the deletion file needs, each false on any error.
+// The few file operations the deletion file needs. None syncs the directory:
+// DeleteFile does that, through its test seam.
+//
+// create makes a file, which must not exist, with data in it, flushed. absent:
+// nothing was made. partial: the file was made but the write or the flush
+// failed, and it is left for the caller to take away.
+enum class Made { ok, absent, partial };
+// write_at writes data at offset in a file that exists, cuts it there and
+// flushes it. back: it failed, and the file was cut back to offset and
+// flushed. left: it failed, and the cut back failed too, so the bytes may
+// still be there.
+enum class Wrote { ok, back, left };
 #ifdef _WIN32
 HANDLE open_for_write(const std::string& path, DWORD disposition) {
     return CreateFileW(fs::path(path).c_str(), GENERIC_WRITE, 0, nullptr, disposition,
@@ -59,33 +73,28 @@ bool seek(HANDLE h, uint64_t offset) {
     at.QuadPart = static_cast<LONGLONG>(offset);
     return SetFilePointerEx(h, at, nullptr, FILE_BEGIN) != 0;
 }
-// Creates the file, which must not exist, with data in it.
-bool write_new(const std::string& path, const std::string& data) {
+Made create(const std::string& path, const std::string& data) {
     HANDLE h = open_for_write(path, CREATE_NEW);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    if (h == INVALID_HANDLE_VALUE) return Made::absent;
     const bool ok = write_all(h, data) && FlushFileBuffers(h);
     CloseHandle(h);
-    if (!ok) DeleteFileW(fs::path(path).c_str());
-    return ok;
+    return ok ? Made::ok : Made::partial;
 }
-// Writes data at offset in a file that exists and cuts it there; on an error
-// cuts the file back to offset.
-bool write_at(const std::string& path, uint64_t offset, const std::string& data) {
+Wrote write_at(const std::string& path, uint64_t offset, const std::string& data) {
     HANDLE h = open_for_write(path, OPEN_EXISTING);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    bool ok = seek(h, offset) && write_all(h, data) && SetEndOfFile(h) && FlushFileBuffers(h);
-    if (!ok && seek(h, offset)) {
-        SetEndOfFile(h);
-        FlushFileBuffers(h);
-    }
+    if (h == INVALID_HANDLE_VALUE) return Wrote::back;
+    const bool ok = seek(h, offset) && write_all(h, data) && SetEndOfFile(h) && FlushFileBuffers(h);
+    const bool cut = ok || (seek(h, offset) && SetEndOfFile(h) && FlushFileBuffers(h));
     CloseHandle(h);
-    return ok;
+    return ok ? Wrote::ok : cut ? Wrote::back : Wrote::left;
 }
-bool replace(const std::string& from, const std::string& to) {
+bool rename_over(const std::string& from, const std::string& to) {
     return MoveFileExW(fs::path(from).c_str(), fs::path(to).c_str(),
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 }
-bool remove_file(const std::string& path) { return DeleteFileW(fs::path(path).c_str()) != 0; }
+bool unlink_file(const std::string& path) { return DeleteFileW(fs::path(path).c_str()) != 0; }
+// MOVEFILE_WRITE_THROUGH and DeleteFileW need no directory sync after them.
+bool sync_parent(const std::string&) { return true; }
 #else
 bool sync_parent(const std::string& path) {
     const std::string dir = fs::path(path).parent_path().string();
@@ -103,38 +112,53 @@ bool write_all(int fd, uint64_t offset, const std::string& data) {
     }
     return true;
 }
-bool write_new(const std::string& path, const std::string& data) {
+// Once fsync has succeeded the bytes are on the disk, so the result of the
+// close after it does not change what the file holds and is not an error.
+Made create(const std::string& path, const std::string& data) {
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return false;
-    bool ok = write_all(fd, 0, data) && fsync(fd) == 0;
-    ok = ::close(fd) == 0 && ok;
-    if (!ok) ::unlink(path.c_str());
-    return ok && sync_parent(path);
+    if (fd < 0) return Made::absent;
+    const bool ok = write_all(fd, 0, data) && fsync(fd) == 0;
+    ::close(fd);
+    return ok ? Made::ok : Made::partial;
 }
-bool write_at(const std::string& path, uint64_t offset, const std::string& data) {
+Wrote write_at(const std::string& path, uint64_t offset, const std::string& data) {
     const int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return false;
-    bool ok = write_all(fd, offset, data) && ftruncate(fd, static_cast<off_t>(offset + data.size())) == 0 &&
-              fsync(fd) == 0;
-    if (!ok && ftruncate(fd, static_cast<off_t>(offset)) == 0) fsync(fd);
-    ok = ::close(fd) == 0 && ok;
-    return ok;
+    if (fd < 0) return Wrote::back;
+    const bool ok = write_all(fd, offset, data) &&
+                    ftruncate(fd, static_cast<off_t>(offset + data.size())) == 0 && fsync(fd) == 0;
+    const bool cut = ok || (ftruncate(fd, static_cast<off_t>(offset)) == 0 && fsync(fd) == 0);
+    ::close(fd);
+    return ok ? Wrote::ok : cut ? Wrote::back : Wrote::left;
 }
-bool replace(const std::string& from, const std::string& to) {
-    return ::rename(from.c_str(), to.c_str()) == 0 && sync_parent(to);
-}
-bool remove_file(const std::string& path) { return ::unlink(path.c_str()) == 0 && sync_parent(path); }
+bool rename_over(const std::string& from, const std::string& to) { return ::rename(from.c_str(), to.c_str()) == 0; }
+bool unlink_file(const std::string& path) { return ::unlink(path.c_str()) == 0; }
 #endif
 
-// True when a file can be created and removed beside path.
-bool probe(const std::string& path) {
+}  // namespace
+
+unsigned DeleteFile::sync_faults_ = 0;
+
+bool DeleteFile::sync_dir(const std::string& path) {
+    if (sync_faults_ > 0) {
+        --sync_faults_;
+        return false;
+    }
+    return sync_parent(path);
+}
+
+bool DeleteFile::take_away(const std::string& path) { return unlink_file(path) && sync_dir(path); }
+
+bool DeleteFile::probe(const std::string& path) {
     const std::string name = path + ".probe";
     std::error_code error;
     fs::remove(name, error);   // left by a stop in the middle of an earlier probe
-    return write_new(name, std::string()) && remove_file(name);
+    const Made made = create(name, std::string());
+    if (made != Made::ok) {
+        if (made == Made::partial) unlink_file(name);
+        return false;
+    }
+    return sync_dir(name) && take_away(name);
 }
-
-}  // namespace
 
 DeleteFile::Opened DeleteFile::open(const std::string& path, uint64_t max_bytes, const std::string& binding,
                                     std::unique_ptr<DeleteFile>& out, std::vector<std::pair<uint64_t, rs::Item>>& entries) {
@@ -203,9 +227,9 @@ DeleteFile::Opened DeleteFile::open(const std::string& path, uint64_t max_bytes,
         // torn bytes.
         f->torn_ = 1;
         if (f->records_.empty()) {
-            if (!remove_file(path)) return Opened::damaged;
+            if (!take_away(path)) return Opened::damaged;
             at = 0;
-        } else if (!write_at(path, at, std::string())) {
+        } else if (write_at(path, at, std::string()) != Wrote::ok) {
             return Opened::damaged;
         }
     }
@@ -215,7 +239,7 @@ DeleteFile::Opened DeleteFile::open(const std::string& path, uint64_t max_bytes,
 }
 
 bool DeleteFile::append(uint64_t id, const rs::Item& item) {
-    if (!records_.empty() && id <= records_.back().first) return false;
+    if (failed_ || (!records_.empty() && id <= records_.back().first)) return false;
     std::string record;
     put(record, id, 8);
     put(record, 0, 4);
@@ -226,8 +250,21 @@ bool DeleteFile::append(uint64_t id, const rs::Item& item) {
     const bool first = bytes_ == 0;
     const uint64_t grown = (first ? header_size : 0) + record.size();
     if (grown > max_bytes_ || bytes_ > max_bytes_ - grown) return false;
-    const bool ok = first ? write_new(path_, std::string(magic, header_size) + record) : write_at(path_, bytes_, record);
-    if (!ok) return false;
+    if (first) {
+        // The new file counts only once its directory entry is on the disk
+        // too. Until then it is taken away again on any error, so that the
+        // refused delete is not read back at the next start.
+        const Made made = create(path_, std::string(magic, header_size) + record);
+        if (made == Made::absent) return false;
+        if (made == Made::partial || !sync_dir(path_)) {
+            if (!take_away(path_)) failed_ = true;
+            return false;
+        }
+    } else {
+        const Wrote wrote = write_at(path_, bytes_, record);
+        if (wrote == Wrote::left) failed_ = true;
+        if (wrote != Wrote::ok) return false;
+    }
     bytes_ += grown;
     records_.emplace_back(id, std::move(record));
     return true;
@@ -236,11 +273,15 @@ bool DeleteFile::append(uint64_t id, const rs::Item& item) {
 void DeleteFile::drop_through(uint64_t id) {
     size_t keep = 0;
     while (keep < records_.size() && records_[keep].first <= id) ++keep;
-    if (keep == 0) return;
+    if (failed_ || keep == 0) return;
+    // A directory sync that fails after the removal or the rename leaves the
+    // state taken: the file is gone or rewritten, and at worst a crash brings
+    // back entries already acknowledged, which are dropped again later.
     if (keep == records_.size()) {
-        if (!remove_file(path_)) return;
+        if (!unlink_file(path_)) return;
         records_.clear();
         bytes_ = 0;
+        sync_dir(path_);
         return;
     }
     std::string data(magic, header_size);
@@ -248,13 +289,16 @@ void DeleteFile::drop_through(uint64_t id) {
     const std::string temp = path_ + ".new";
     std::error_code error;
     fs::remove(temp, error);   // left by a stop in the middle of an earlier rewrite
-    if (!write_new(temp, data)) return;
-    if (!replace(temp, path_)) {
-        remove_file(temp);
+    const Made made = create(temp, data);
+    if (made == Made::partial) unlink_file(temp);
+    if (made != Made::ok) return;
+    if (!rename_over(temp, path_)) {
+        unlink_file(temp);
         return;
     }
     records_.erase(records_.begin(), records_.begin() + static_cast<std::ptrdiff_t>(keep));
     bytes_ = data.size();
+    sync_dir(path_);
 }
 
 }  // namespace rl

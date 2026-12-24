@@ -62,6 +62,10 @@ struct Node::Impl : Host {
         std::atomic<uint8_t> word{static_cast<uint8_t>(State::failed)};
         std::shared_ptr<rs::Store> store;           // always through std::atomic_load and atomic_store
         std::unique_ptr<DeleteFile> file;           // null without a deletion_dir, or when it would not open
+        // Set, under mutex, once the deletion file failed (DeleteFile::failed):
+        // the store is Failed with cause deletion_file from then on, and the
+        // engine's later states for it are not taken.
+        bool file_failed = false;
         uint64_t damaged_dropped = 0, no_room_dropped = 0, deletes_kept = 0, deletes_unsaved = 0,
                  deletes_acked = 0, torn = 0;
     };
@@ -108,7 +112,10 @@ struct Node::Impl : Host {
         if (net) net->drop(peer, cause, reconnect_now);
     }
     void state(unsigned store, State s, Cause cause, uint64_t records) override {
-        if (store < hosted.size()) hosted[store]->word.store(static_cast<uint8_t>(s), std::memory_order_release);
+        if (store < hosted.size()) {
+            if (hosted[store]->file_failed) return;
+            hosted[store]->word.store(static_cast<uint8_t>(s), std::memory_order_release);
+        }
         const Counter fields[] = {{"state", static_cast<uint64_t>(s)}, {"cause", static_cast<uint64_t>(cause)},
                                   {"records", records}};
         sink.line("state", 0, store, fields, 3);
@@ -173,7 +180,17 @@ struct Node::Impl : Host {
     bool keep_delete(unsigned store, uint64_t id, const rs::Item& item) override {
         if (store >= hosted.size() || !hosted[store]->file) return false;
         Hosted& h = *hosted[store];
-        if (!h.file->append(id, item)) return false;
+        if (h.file_failed) return false;
+        if (!h.file->append(id, item)) {
+            // The file may now hold this refused delete, and would bring it
+            // back at the next start: the store serves nothing more.
+            if (h.file->failed()) {
+                const std::shared_ptr<rs::Store> held = std::atomic_load(&h.store);
+                state(store, State::failed, Cause::deletion_file, held ? held->records() : 0);
+                h.file_failed = true;
+            }
+            return false;
+        }
         ++h.deletes_kept;
         return true;
     }
@@ -321,6 +338,7 @@ Written Node::write(unsigned store, rs::Op op) {
     Written w;
     {
         std::lock_guard<std::mutex> lock(n.mutex);
+        if (n.hosted[store]->file_failed) return w;
         w = n.engine->submit(store, std::move(op), n.now());
     }
     n.net->wake();
@@ -333,6 +351,7 @@ Result Node::touch(unsigned store, std::string_view context, int64_t expires) {
     Result r = Result::unavailable;
     {
         std::lock_guard<std::mutex> lock(n.mutex);
+        if (n.hosted[store]->file_failed) return r;
         r = n.engine->touch(store, context, expires, n.now());
     }
     n.net->wake();
@@ -358,7 +377,9 @@ Report Node::report() const {
         StoreReport s;
         s.name = h.name;
         s.state = static_cast<State>(h.word.load(std::memory_order_acquire));
-        s.reason = n.engine ? n.engine->reason(static_cast<unsigned>(i)) : n.invalid;
+        s.reason = h.file_failed ? Cause::deletion_file
+                   : n.engine    ? n.engine->reason(static_cast<unsigned>(i))
+                                 : n.invalid;
         if (n.engine) s.link = n.engine->link_usage(static_cast<unsigned>(i));
         if (const std::shared_ptr<rs::Store> held = std::atomic_load(&h.store)) {
             s.records = held->records();

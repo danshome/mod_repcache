@@ -44,7 +44,10 @@ struct PeerReport {
 // a failed integrity check or for want of room. deletes_kept counts the
 // entries written to the deletion file, deletes_unsaved the deletes refused
 // because one could not be, deletes_acked the times the peer's hold grew.
-// torn is 1 when the file's torn last record was cut off at start.
+// torn is 1 when the file's torn last record was cut off at start. A store
+// whose deletion file failed while running (DeleteFile::failed) is Failed with
+// reason deletion_file from then on, and its reads, writes and touches answer
+// unavailable.
 struct StoreReport {
     std::string name;
     State state = State::failed;

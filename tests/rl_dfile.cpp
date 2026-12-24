@@ -16,7 +16,17 @@
 #include "rl_dfile.hpp"
 #include "rs_check.hpp"
 
+namespace rl {
+// The seam on the directory sync: the next n syncs fail.
+struct DeleteFileTestAccess {
+    static void fail_syncs(unsigned n) { DeleteFile::sync_faults_ = n; }
+    static unsigned faults_left() { return DeleteFile::sync_faults_; }
+};
+}  // namespace rl
+
 namespace {
+
+using Faults = rl::DeleteFileTestAccess;
 
 namespace fs = std::filesystem;
 using Entries = std::vector<std::pair<uint64_t, rs::Item>>;
@@ -172,7 +182,7 @@ int main() {
         std::unique_ptr<rl::DeleteFile> f;
         Entries read;
         std::string flipped = whole;
-        flipped[header + record_size(1) + 12 + 60] ^= 0x01;   // inside the second item's context
+        flipped[header + record_size(1) + 12 + 60] ^= 0x01;   // the first byte of the second item's key
         overwrite(d.file(), flipped);
         CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged);
         CHECK(!f);
@@ -204,6 +214,67 @@ int main() {
         std::unique_ptr<rl::DeleteFile> f;
         Entries read;
         CHECK(rl::DeleteFile::open(missing, 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged && !f);
+    }
+    {   // a failed directory sync after the first entry's file is made: the
+        // file is taken away again and the append is refused, so the refused
+        // delete is not read back; the next append makes the file
+        Dir d;
+        auto f = with_entries(d.file(), 0);
+        Faults::fail_syncs(1);
+        CHECK(!f->append(1, tombstone(1)));
+        CHECK(Faults::faults_left() == 0);
+        CHECK(f->entries() == 0 && f->bytes() == 0 && !f->failed());
+        CHECK(!fs::exists(d.file()));
+        CHECK(f->append(1, tombstone(1)));
+        CHECK(f->bytes() == header + record_size(1) && fs::file_size(d.file()) == f->bytes());
+        std::unique_ptr<rl::DeleteFile> again;
+        Entries read;
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, again, read) == rl::DeleteFile::Opened::ok);
+        CHECK(read.size() == 1 && read[0].first == 1 && same(read[0].second, tombstone(1)));
+    }
+    {   // the sync after taking the file away fails too: the file failed, and
+        // every later append and drop does nothing
+        Dir d;
+        auto f = with_entries(d.file(), 0);
+        Faults::fail_syncs(2);
+        CHECK(!f->append(1, tombstone(1)));
+        CHECK(Faults::faults_left() == 0);
+        CHECK(f->failed() && f->entries() == 0 && f->bytes() == 0);
+        CHECK(!fs::exists(d.file()));   // removed, though the removal may not be on the disk
+        CHECK(!f->append(2, tombstone(2)) && !fs::exists(d.file()));
+        f->drop_through(2);
+        CHECK(f->failed() && f->entries() == 0);
+    }
+    {   // a failed directory sync after the rewrite's rename: the object takes
+        // the rewritten file, and the next append follows its new end
+        Dir d;
+        auto f = with_entries(d.file(), 3);
+        Faults::fail_syncs(1);
+        f->drop_through(2);
+        CHECK(Faults::faults_left() == 0);
+        CHECK(f->entries() == 1 && f->bytes() == header + record_size(3) && !f->failed());
+        CHECK(fs::file_size(d.file()) == f->bytes() && !fs::exists(d.file() + ".new"));
+        CHECK(f->append(4, tombstone(4)));
+        CHECK(fs::file_size(d.file()) == f->bytes() && f->bytes() == header + record_size(3) + record_size(4));
+        std::unique_ptr<rl::DeleteFile> again;
+        Entries read;
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, again, read) == rl::DeleteFile::Opened::ok);
+        CHECK(read.size() == 2 && read[0].first == 3 && read[1].first == 4 && same(read[1].second, tombstone(4)));
+    }
+    {   // a failed directory sync after the last entry's file is removed: the
+        // object holds nothing, and the next append makes the file again
+        Dir d;
+        auto f = with_entries(d.file(), 2);
+        Faults::fail_syncs(1);
+        f->drop_through(2);
+        CHECK(Faults::faults_left() == 0);
+        CHECK(f->entries() == 0 && f->bytes() == 0 && !f->failed() && !fs::exists(d.file()));
+        CHECK(f->append(3, tombstone(3)));
+        CHECK(f->entries() == 1 && fs::file_size(d.file()) == header + record_size(3));
+        std::unique_ptr<rl::DeleteFile> again;
+        Entries read;
+        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, again, read) == rl::DeleteFile::Opened::ok);
+        CHECK(read.size() == 1 && read[0].first == 3);
     }
 #ifndef _WIN32
     {   // mode: the file is the owner's alone
