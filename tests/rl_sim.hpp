@@ -153,25 +153,20 @@ public:
         n.leaving = false;
     }
 
-    // A planned leave: the engine is asked to leave, time runs until its links
-    // are down, at most a minute, and then it is destroyed.
+    // A planned leave: the engine is asked to leave, time runs until it says
+    // it has left, which its leave setting bounds, and then it is destroyed.
+    // The node links with no one meanwhile.
     void leave(unsigned node) {
         Node& n = at(node);
         CHECK(n.engine);
         n.leaving = true;
         n.engine->leave(now_of(node));
-        const uint64_t end = now_ + 60000;
+        const uint64_t end = now_ + n.spec.timing.leave;
         for (;;) {
             pump();
-            bool linked_still = false;
-            for (unsigned other = 1; other <= options_.nodes; ++other)
-                if (other != node && pair(node, other).up) linked_still = true;
-            if (!linked_still) break;
+            if (n.engine->left()) break;
             const uint64_t t = next_time();
-            if (t > end) {
-                now_ = end;
-                break;
-            }
+            CHECK(t <= end);   // the leave is over by its setting at the latest
             now_ = t;
         }
         kill(node);

@@ -12,7 +12,8 @@
 //   ping, pong       wall_ms u64
 //   view             count u16, then node u16 and flags u8 each
 //   key_offer, key_ack    pin, 48 bytes
-//   store_hello      store u16, round u32, name length u8, name, shape 7 x u64, state u8,
+//   bye_ack          no fields
+//   store_hello     store u16, round u32, name length u8, name, shape 7 x u64, state u8,
 //                    flags u8 (bit 0 seeded, bit 1 fresh), records u64
 //   store_refuse, store_state    store u16, code u8
 //   xbegin           store u16, round u32, code u8
@@ -153,7 +154,7 @@ private:
 };
 
 bool known(uint8_t type) {
-    return (type >= 64 && type <= 73) || (type >= 80 && type <= 85) || type == 95 || type == 98 || type == 99;
+    return (type >= 64 && type <= 74) || (type >= 80 && type <= 85) || type == 95 || type == 98 || type == 99;
 }
 
 // The fields of a message that live in the message itself. Reading into this
@@ -224,6 +225,8 @@ bool parse(const unsigned char* data, size_t length, Plain& m, Msg* keep) {
                 for (size_t i = 0; i < m.pin.size(); ++i) m.pin[i] = pin[i];
             break;
         }
+        case Type::bye_ack:
+            break;
         case Type::store_hello:
             m.round = r.u32();
             r.name(keep ? &keep->name : nullptr);
@@ -302,6 +305,8 @@ void encode(const Msg& m, std::string& out) {
         case Type::key_offer:
         case Type::key_ack:
             out.append(reinterpret_cast<const char*>(m.pin.data()), m.pin.size());
+            break;
+        case Type::bye_ack:
             break;
         case Type::store_hello:
             put(out, m.round, 4);

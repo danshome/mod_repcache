@@ -604,6 +604,7 @@ void Impl::review(Now now) {
             if (s.state == State::serving && !any_open(s)) sweep(store, now);
         }
     }
+    check_left(now);
 }
 
 void Impl::join_tick(Now now) {

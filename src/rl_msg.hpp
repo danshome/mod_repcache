@@ -11,7 +11,7 @@ namespace rl {
 
 // The first byte of every frame.
 enum class Type : uint8_t {
-    hello = 64, refuse, ping, pong, view, bye, rehandshake, rehandshake_ack, key_offer, key_ack,
+    hello = 64, refuse, ping, pong, view, bye, rehandshake, rehandshake_ack, key_offer, key_ack, bye_ack,
     store_hello = 80, store_refuse, store_state, xbegin, xchunk, xend,
     write = 95, touches = 98, ack = 99 };
 

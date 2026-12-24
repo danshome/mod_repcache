@@ -93,6 +93,11 @@ struct Peer {
     // For each store hello the peer has sent, by its position: this node's
     // store of that name, or no_store. Never longer than `announced`.
     std::vector<int> theirs;
+    // The leave, on this link: rl_loss.cpp.
+    bool bye_got = false;         // the peer said bye (planned leave)
+    bool bye_owed = false;        // this node leaves: its bye goes once nothing else is left to send
+    bool bye_sent = false;
+    bool bye_acked = false;       // the peer answered it
 };
 
 // How a round is run, which its two store hellos decide.
@@ -197,6 +202,7 @@ struct Impl {
     NodeSpec spec;
     Host& host;
     bool valid = false;                 // the specification validated
+    Cause invalid = Cause::none;        // why it did not
     std::vector<uint16_t> members;      // ascending
     std::vector<Peer> peers;            // every other member, ascending
     std::vector<Hosted> stores;         // in the order of the specification
@@ -208,6 +214,10 @@ struct Impl {
     uint64_t started = 0;               // mono_ms the engine was made
     bool linked_once = false;           // a connection to some peer has existed
     std::string packed;                 // items of the chunk being built
+    // The planned leave.
+    bool leaving = false, left = false;
+    uint64_t leave_at = 0;              // mono_ms leave was called
+    uint64_t byes_sent = 0, byes_acked = 0;
 
     Peer* find(uint16_t node);
     const Peer* find(uint16_t node) const;
@@ -361,6 +371,26 @@ struct Impl {
     // Merges the deletion entries read back at start. False when one is
     // refused, by the clock or by the store, other than as past its keep_until.
     bool load_deletes(size_t store, Now);
+
+    // Peer loss, Frozen, serve_alone and the leave: rl_loss.cpp.
+
+    // Whether the link's end is an unexplained loss: it was accepted and the
+    // peer said no bye on it. Asked before the link is forgotten.
+    bool unexplained(const Peer&) const;
+    // What follows an unexplained loss, once the link is forgotten.
+    void peer_lost(Peer&, Now);
+    // A link to the peer is accepted: every Frozen store becomes Joining.
+    void thaw(Now);
+    void serve_alone(Now);
+    void leave(Now);
+    // These return false for a frame that is not allowed where it came.
+    bool on_bye(Peer&, const Msg&, Now);
+    bool on_bye_ack(Peer&, Now);
+    // The bye, once nothing else is left to send before it.
+    bool bye_frame(Peer&, std::string& out);
+    // Sets `left` once the leave is over, and reports it.
+    void check_left(Now);
+    uint64_t leave_deadline() const;
 };
 
 }  // namespace rl

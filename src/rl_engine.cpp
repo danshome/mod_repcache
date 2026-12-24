@@ -131,6 +131,9 @@ Cause Engine::validate(const NodeSpec& n) {
     if (members.front() == 0) return Cause::config;
     if (std::adjacent_find(members.begin(), members.end()) != members.end()) return Cause::config;
     if (!std::binary_search(members.begin(), members.end(), n.node)) return Cause::config;
+    // The first release is two servers (spec section 2, goal 3); the wire
+    // keeps the member list and its limit of 64.
+    if (members.size() > 2) return Cause::too_many_members;
     if (n.strict && members.size() != 2) return Cause::config;
 
     if (n.stores.size() > max_stores) return Cause::config;
@@ -146,16 +149,22 @@ Cause Engine::validate(const NodeSpec& n) {
     if (n.chunk_bytes < min_frame_limit) return Cause::config;
     const Timing& t = n.timing;
     for (uint32_t bound : {t.peer_wait, t.startup_wait, t.backoff_min, t.backoff_max, t.send_interval,
-                           t.keepalive, t.refresh, t.refresh_stagger, t.resume_wait, t.exchange_stall, t.sweep})
+                           t.keepalive, t.refresh, t.refresh_stagger, t.resume_wait, t.exchange_stall, t.sweep,
+                           t.leave})
         if (bound == 0) return Cause::config;
     return Cause::none;
 }
 
 Impl::Impl(NodeSpec given, Host& h, Now now)
     : spec(std::move(given)), host(h), clock(spec.node), at(now), started(now.mono_ms) {
-    valid = Engine::validate(spec) == Cause::none;
+    invalid = Engine::validate(spec);
+    valid = invalid == Cause::none;
     stores.resize(spec.stores.size());
-    if (!valid) return;   // every store stays Failed with cause config
+    if (!valid) {
+        // Every store stays Failed with that cause.
+        for (Hosted& s : stores) s.cause = invalid;
+        return;
+    }
 
     members = spec.members;
     std::sort(members.begin(), members.end());
@@ -323,12 +332,18 @@ void Impl::lose(Peer& p, bool farewell) {
     }
     p.queue.swap(kept);
     p.answers = 0;
+    p.bye_got = false;
+    p.bye_owed = false;
+    p.bye_sent = false;
+    p.bye_acked = false;
 }
 
-void Impl::drop(Peer& p, Cause cause, Now, bool reconnect_now) {
+void Impl::drop(Peer& p, Cause cause, Now now, bool reconnect_now) {
     host.event(Event::link_down, 0, p.node, static_cast<uint64_t>(cause), 0);
+    const bool loss = unexplained(p);
     lose(p, true);
     p.phase = Phase::dropped;
+    if (loss) peer_lost(p, now);
     host.drop(p.node, cause, reconnect_now);
 }
 
@@ -396,6 +411,8 @@ void Impl::on_hello(Peer& p, const Msg& m, Now now) {
     p.phase = Phase::stores;
     p.deadline = now.mono_ms + spec.timing.peer_wait;
     host.event(Event::link_up, 0, p.node, m.stores, 0);
+    // A Frozen store rejoins as Joining, so no store hello says Frozen.
+    thaw(now);
     // Round 1 of every store follows the hello.
     for (int i : by_wire)
         if (!start_round(static_cast<size_t>(i), p, now)) return;
@@ -484,7 +501,7 @@ void Engine::link_up(uint16_t peer, Now now) {
     Peer* p = e.find(peer);
     if (!p) {
         // Not a member this node links with, or no usable configuration.
-        const Cause cause = e.valid ? Cause::node : Cause::config;
+        const Cause cause = e.valid ? Cause::node : e.invalid;
         e.host.event(Event::link_refused, 0, peer, static_cast<uint64_t>(cause), 0);
         e.host.event(Event::link_down, 0, peer, static_cast<uint64_t>(cause), 0);
         e.host.drop(peer, cause, false);
@@ -492,6 +509,14 @@ void Engine::link_up(uint16_t peer, Now now) {
     }
     // The carrier brings a link up only when the one before is closed.
     if (live(p->phase)) link_down(peer, Cause::lost, now);
+    if (e.leaving) {
+        // A link made now would end without a bye.
+        e.lose(*p, false);
+        p->phase = Phase::dropped;
+        e.host.event(Event::link_down, 0, peer, static_cast<uint64_t>(Cause::planned), 0);
+        e.host.drop(peer, Cause::planned, false);
+        return;
+    }
     e.lose(*p, false);
     e.linked_once = true;
     p->phase = Phase::hello;
@@ -512,8 +537,10 @@ void Engine::link_down(uint16_t peer, Cause cause, Now now) {
         e.host.event(Event::link_refused, 0, peer, static_cast<uint64_t>(cause), 0);
     }
     if (live(p->phase)) e.host.event(Event::link_down, 0, peer, static_cast<uint64_t>(cause), 0);
+    const bool loss = e.unexplained(*p);
     e.lose(*p, false);
     p->phase = Phase::down;
+    if (loss) e.peer_lost(*p, now);
     e.review(now);
 }
 
@@ -595,7 +622,13 @@ void Engine::received(uint16_t peer, const unsigned char* frame, size_t length, 
             case Type::ack:
                 allowed = e.on_ack(*p, m, now);
                 break;
-            default:
+            case Type::bye:
+                allowed = e.on_bye(*p, m, now);
+                break;
+            case Type::bye_ack:
+                allowed = e.on_bye_ack(*p, now);
+                break;
+            default:   // view among them: kept in the codec for later, never sent
                 break;
         }
     }
@@ -651,6 +684,12 @@ bool Engine::next_frame(uint16_t peer, std::string& out, Now now) {
         e.review(now);
         return true;
     }
+    // A leave's bye follows everything else.
+    if (e.bye_frame(*p, out)) {
+        p->sent_at = now.mono_ms;
+        p->pulled_at = now.mono_ms;
+        return true;
+    }
     return false;
 }
 
@@ -689,13 +728,13 @@ uint64_t Engine::next_deadline() const {
             earliest = std::min(earliest, p.sent_at + t.keepalive);
         }
     }
-    return std::min({earliest, e.join_deadline(), e.write_deadline()});
+    return std::min({earliest, e.join_deadline(), e.write_deadline(), e.leave_deadline()});
 }
 
 Written Engine::submit(unsigned store, rs::Op op, Now now) {
     Impl& e = *impl_;
     e.at = now;
-    if (store >= e.stores.size() || e.stores[store].state != State::serving) return Written{};
+    if (e.leaving || store >= e.stores.size() || e.stores[store].state != State::serving) return Written{};
     const Written written = e.submit(store, std::move(op), now);
     e.review(now);
     return written;
@@ -704,13 +743,25 @@ Written Engine::submit(unsigned store, rs::Op op, Now now) {
 Result Engine::touch(unsigned store, std::string_view context, int64_t expires, Now now) {
     Impl& e = *impl_;
     e.at = now;
-    if (store >= e.stores.size() || e.stores[store].state != State::serving) return Result::unavailable;
+    if (e.leaving || store >= e.stores.size() || e.stores[store].state != State::serving) return Result::unavailable;
     return e.touch(store, context, expires, now);
 }
 
-void Engine::serve_alone(Now) {}
+void Engine::serve_alone(Now now) {
+    Impl& e = *impl_;
+    e.at = now;
+    e.serve_alone(now);
+    e.review(now);
+}
 
-void Engine::leave(Now) {}
+void Engine::leave(Now now) {
+    Impl& e = *impl_;
+    e.at = now;
+    e.leave(now);
+    e.review(now);
+}
+
+bool Engine::left() const { return impl_->left; }
 
 void Engine::request_rehandshake(uint16_t, uint8_t, Now) {}
 
@@ -744,7 +795,7 @@ bool Engine::idle() const {
         if (p.phase == Phase::hello || p.phase == Phase::stores) return false;
         // What still waits for a peer whose link is down or dropped can go
         // nowhere without a new link, so only a link that is up counts.
-        if (p.phase == Phase::up && (!p.queue.empty() || p.owed != 0)) return false;
+        if (p.phase == Phase::up && (!p.queue.empty() || p.owed != 0 || (p.bye_owed && !p.bye_sent))) return false;
     }
     return !impl_->sending() && impl_->rounds_closed();
 }

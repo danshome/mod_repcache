@@ -255,12 +255,6 @@ void link_refusals() {
         Sim s(1, {}); s.edit(2, [](rl::NodeSpec& n) { n.node = 7; n.members = {1, 7}; });
         s.start(1); s.start(2); s.run(2000); CHECK(s.engine(1).reason(0) == Cause::node);
         CHECK(s.engine(2).reason(0) == Cause::members);                    // each keeps the refusal it made itself
-        SimOptions three; three.nodes = 3;
-        Sim m(1, three); m.edit(2, [](rl::NodeSpec& n) { n.members = {1, 2, 3, 4}; }); m.start(1); m.start(2); m.run(2000);
-        CHECK(m.count(1, Event::link_refused) == 0);                       // differs by one: a change in progress
-        CHECK(m.linked(1, 2));
-        Sim w(1, three); w.edit(2, [](rl::NodeSpec& n) { n.members = {1, 2, 4, 5}; }); w.start(1); w.start(2); w.run(2000);
-        CHECK(w.engine(1).reason(0) == Cause::members);
         Sim t(1, {}); t.edit(2, [](rl::NodeSpec& n) { n.strict = true; }); t.start(1); t.start(2); t.run(2000);
         CHECK(t.engine(1).reason(0) == Cause::setting);
         SimOptions both; both.strict = true;                               // the setting is told, so two nodes that share it link
@@ -524,9 +518,9 @@ void refusal_rules() {
     }
     {   // a refusal that arrives is remembered under the cause its reason stands for
         const Cause causes[] = {Cause::version, Cause::node, Cause::members, Cause::setting, Cause::clock};
-        SimOptions three; three.nodes = 3;          // the third member is never started, so the stores stay Joining
         for (unsigned reason = 1; reason <= 5; ++reason) {
-            Sim s(1, three); s.start(1); s.start(2); s.run(100);
+            Sim s(1, {}); s.hold_type(2, 1, rl::Type::xbegin, true);      // the round never ends, so the stores stay Joining
+            s.start(1); s.start(2); s.run(100);
             CHECK(s.linked(1, 2) && s.engine(1).reason(0) == Cause::start);
             rl::Msg m; m.type = rl::Type::refuse; m.code = static_cast<uint8_t>(reason);
             inject(s, 2, 1, encoded(m));
@@ -535,7 +529,8 @@ void refusal_rules() {
             CHECK(s.seen(1).back().cause == causes[reason - 1] && s.count(1, Event::dropped_frame) == 0);
             CHECK(s.engine(2).reason(0) == Cause::start);                  // node 2 refused nothing itself
         }
-        Sim s(1, three); s.start(1); s.start(2); s.run(100);               // a reason of a later version
+        Sim s(1, {}); s.hold_type(2, 1, rl::Type::xbegin, true);          // a reason of a later version
+        s.start(1); s.start(2); s.run(100);
         rl::Msg m; m.type = rl::Type::refuse; m.code = 9;
         inject(s, 2, 1, encoded(m));
         CHECK(s.engine(1).reason(0) == Cause::version && s.count(1, Event::dropped_frame) == 0);
@@ -566,8 +561,8 @@ void refusal_rules() {
         CHECK(!s.engine(1).next_frame(2, frame, now));
     }
     {   // the same after any other drop: nothing is taken and nothing is answered until the next link
-        SimOptions three; three.nodes = 3;          // the third member is never started, so the stores stay Joining
-        Sim s(1, three); s.start(1); s.start(2); s.run(100); s.stall(1, 2, true);
+        Sim s(1, {}); s.hold_type(2, 1, rl::Type::xbegin, true);          // the round never ends, so the stores stay Joining
+        s.start(1); s.start(2); s.run(100); s.stall(1, 2, true);
         hand(s, 2, 1, xchunk_for_store(9));
         CHECK(last_down(s, 1) == Cause::bad_frame && s.count(1, Event::dropped_frame) == 1);
         const size_t told = s.seen(1).size();
@@ -733,15 +728,6 @@ void link_memory() {
         CHECK(u.refused == 0 && u.used == 0 && u.peak == long_hello && u.fixed + u.peak == u.allowance);
         CHECK(s.count(1, Event::link_down) == 0 && s.frames(1, 2, rl::Type::store_hello) == 1);
     }
-    {   // the second store hello of a store that has room for one: the first is given back when the link drops
-        SimOptions o; o.nodes = 3;
-        o.stores = long_name(0).stores;
-        o.stores[0].link_allowance = 2 * (4 * (65536 + 64) + 69632) + 2 * long_hello - 1;
-        Sim s(1, o); s.stall(1, 2, true); s.stall(1, 3, true); s.start(1); s.start(2); s.start(3); s.run(5);
-        const rl::LinkUsage u = s.engine(1).link_usage(0);
-        CHECK(u.refused == 1 && u.used == long_hello && u.peak == long_hello && u.fixed + u.peak <= u.allowance);
-        CHECK(downs(s, 1, Cause::queue_full) == 1 && s.count(1, Event::link_up) == 2);
-    }
     // What a queued store hello was charged is given back however its link ends.
     const auto queued = [](Sim& s) {
         s.stall(1, 2, true); s.start(1); s.start(2); s.run(5);             // node 1 has node 2's hello; its own waits
@@ -866,12 +852,21 @@ void configuration() {
             change(n);
             return rl::Engine::validate(n) == Cause::config;
         };
+        const auto cause_of = [](void (*change)(rl::NodeSpec&)) {
+            rl::NodeSpec n = spec_of(1);
+            change(n);
+            return rl::Engine::validate(n);
+        };
         CHECK(refused([](rl::NodeSpec& n) { n.node = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.members.clear(); }));
         CHECK(refused([](rl::NodeSpec& n) { n.members = {1, 2, 2}; }));
         CHECK(refused([](rl::NodeSpec& n) { n.members = {0, 1}; }));
         CHECK(refused([](rl::NodeSpec& n) { n.members.clear(); for (uint16_t i = 1; i <= 65; ++i) n.members.push_back(i); }));
-        CHECK(!refused([](rl::NodeSpec& n) { n.members.clear(); for (uint16_t i = 64; i >= 1; --i) n.members.push_back(i); }));
+        // Two servers: a list the wire would carry, of more than two, is refused for that.
+        CHECK(cause_of([](rl::NodeSpec& n) { n.members.clear(); for (uint16_t i = 64; i >= 1; --i) n.members.push_back(i); }) ==
+              Cause::too_many_members);
+        CHECK(cause_of([](rl::NodeSpec& n) { n.members = {3, 1, 2}; }) == Cause::too_many_members);
+        CHECK(cause_of([](rl::NodeSpec& n) { n.members = {2, 1}; }) == Cause::none);
         CHECK(refused([](rl::NodeSpec& n) { n.generation = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.stores.push_back(plain("s")); }));
         CHECK(refused([](rl::NodeSpec& n) { n.stores[0].name.clear(); }));
@@ -881,7 +876,8 @@ void configuration() {
         CHECK(!refused([](rl::NodeSpec& n) { n.stores.clear(); }));
         CHECK(refused([](rl::NodeSpec& n) { n.chunk_bytes = 1023; }));
         CHECK(!refused([](rl::NodeSpec& n) { n.chunk_bytes = 1024; }));
-        CHECK(refused([](rl::NodeSpec& n) { n.strict = true; n.members = {1, 2, 3}; }));
+        CHECK(cause_of([](rl::NodeSpec& n) { n.strict = true; n.members = {1, 2, 3}; }) == Cause::too_many_members);
+        CHECK(refused([](rl::NodeSpec& n) { n.strict = true; n.members = {1}; }));
         CHECK(!refused([](rl::NodeSpec& n) { n.strict = true; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.peer_wait = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.startup_wait = 0; }));
@@ -894,6 +890,7 @@ void configuration() {
         CHECK(refused([](rl::NodeSpec& n) { n.timing.resume_wait = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.exchange_stall = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.sweep = 0; }));
+        CHECK(refused([](rl::NodeSpec& n) { n.timing.leave = 0; }));
         CHECK(!refused([](rl::NodeSpec& n) { n.timing.resume_wait = 6 * n.timing.peer_wait - 1; }));
     }
     {   // an engine built from a configuration that is refused: every store Failed, every link refused
@@ -1005,8 +1002,8 @@ void hostile_frames() {
         m.type = rl::Type::key_ack;
         CHECK(dropped_for(encoded(m), 100));
         m = rl::Msg{}; m.type = rl::Type::store_refuse; m.store = 0; m.code = 1;
-        SimOptions three; three.nodes = 3;          // the third member is never started, so the stores stay Joining
-        Sim r(1, three); r.start(1); r.start(2); r.run(100);
+        Sim r(1, {}); r.hold_type(2, 1, rl::Type::xbegin, true);          // the round never ends, so the stores stay Joining
+        r.start(1); r.start(2); r.run(100);
         inject(r, 2, 1, encoded(m)); r.run(10);                             // of a store it did announce: taken
         CHECK(r.count(1, Event::dropped_frame) == 0 && r.linked(1, 2) && r.engine(1).reason(0) == Cause::absent);
     }
@@ -1035,8 +1032,12 @@ void hostile_frames() {
         // by the node whose clock is behind, to which the other reads ahead
         for (unsigned behind : {1u, 2u}) {
             const unsigned ahead = 3 - behind;
-            SimOptions three; three.nodes = 3;      // the third member is never started, so the stores stay Joining
-            Sim s(1, three); s.start(1); s.start(2); s.run(100); s.skew(2, behind == 1 ? 6001 : -6001); s.run(4910);
+            // The round never ends, so the stores stay Joining: what the
+            // node that is behind sends is held from its xbegin on, and the
+            // other's pings still reach it. Once it has dropped the link
+            // the held frame goes, and the link closes.
+            Sim s(1, {}); s.hold_type(behind, ahead, rl::Type::xbegin, true); s.start(1); s.start(2); s.run(100); s.skew(2, behind == 1 ? 6001 : -6001); s.run(4910);
+            s.hold_type(behind, ahead, rl::Type::xbegin, false); s.run(0);
             CHECK(downs(s, behind, Cause::clock) == 1 && s.count(behind, Event::link_down) == 1);
             CHECK(downs(s, ahead, Cause::clock) == 0 && downs(s, ahead, Cause::closed) == 1 && s.count(ahead, Event::link_down) == 1);
             CHECK(s.count(1, Event::link_refused) == 0 && s.count(2, Event::link_refused) == 0);

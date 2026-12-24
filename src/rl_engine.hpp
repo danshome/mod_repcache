@@ -26,23 +26,23 @@ struct Now { uint64_t wall_ms = 0, mono_ms = 0; };
 enum class State : uint8_t { failed = 0, joining = 1, serving = 2, frozen = 3 };
 enum class Result : uint8_t { ok, missing, exists, conflict, no_room, too_large, invalid, unavailable };
 enum class Cause : uint8_t {
-    none, start, config, link_allowance, merged, quorum, alone, by_operator, peer_lost, no_majority,
-    partial_link, relinked, stale_copy, unsynced, leave, deletion_file,          // state changes
-    lost, closed, planned, version, node, members, clock, setting, pin, hello_timeout, peer_wait,
-    exchange_stalled, keepalive, bad_frame, bad_item,
-    resume_failed, rotation_conflict, queue_full,                                // link down or refused
-    absent, shape_binding, shape_budget, shape_value, shape_limits, shape_retention,
-    shape_lifetime, shape_tolerance };                                           // store refused on a link
+    none, start, config, too_many_members, link_allowance, deletion_file, merged, quorum, alone, by_operator,
+    peer_lost, relinked, stale_copy,                                             // state changes
+    lost, closed, planned, version, node, members, clock, setting, pin, hello_timeout, exchange_stalled,
+    keepalive, bad_frame, bad_item, resume_failed, rotation_conflict, queue_full,   // link down or refused
+    absent, shape_binding, shape_budget, shape_value, shape_limits, shape_retention, shape_lifetime,
+    shape_tolerance };                                                           // store refused on a link
 enum class Event : uint8_t {
-    link_up, link_down, link_refused, store_refused, exchange_begin, exchange_end, item_refused,
-    copy_discarded, started_empty, recovered, swept, delete_unsaved, deletes_acked,
-    peer_timeout, peer_left, touch_resync, rehandshake_begin, rehandshake_end, by_operator, dropped_frame };
+    link_up, link_down, link_refused, store_refused, exchange_begin, exchange_end, copy_discarded,
+    started_empty, recovered, swept, item_refused, delete_unsaved, deletes_acked, peer_lost, peer_left,
+    left, by_operator, rehandshake_begin, rehandshake_end, dropped_frame };
 // Every bound is in milliseconds and none may be 0. send_interval is the
-// longest a write or a touch waits before it goes to the peer.
+// longest a write or a touch waits before it goes to the peer; leave the
+// longest a planned leave waits for the peer's bye_ack.
 struct Timing {
     uint32_t peer_wait = 800, startup_wait = 30000, backoff_min = 200, backoff_max = 5000,
              send_interval = 100, keepalive = 5000, refresh = 86400000, refresh_stagger = 60000,
-             resume_wait = 3000, exchange_stall = 10000, sweep = 1000;
+             resume_wait = 3000, exchange_stall = 10000, sweep = 1000, leave = 10000;
 };
 // link_allowance is what the store may use for its links, beside its budget;
 // 0 takes the larger of 1 MiB and an eighth of the budget.
@@ -97,7 +97,11 @@ struct Written { Result result = Result::unavailable; int32_t version = 0; };
 //   swept            a: 1 when every other member was linked and in step, else 0
 //   delete_unsaved   a delete was refused no_room because keep_delete returned false
 //   deletes_acked    a: the id through which the peer holds every deletion entry
-// An event of a link names store 0.
+//   peer_lost        a store that was Serving lost its link to the peer, named, without a bye
+//   peer_left        the peer, named, said bye: the loss of its link that follows changes nothing
+//   left             the planned leave is over; a: bye_ack received, b: bye sent
+//   by_operator      serve_alone was called
+// An event of a link, of the leave or of serve_alone names store 0.
 //
 // Deletion entries. On a node with two members, linked or not, every remove
 // and remove_context the store would apply is given the store's next entry
@@ -105,10 +109,11 @@ struct Written { Result result = Result::unavailable; int32_t version = 0; };
 // tombstone before it is applied and answered. When keep_delete returns false
 // the delete is answered no_room and the store is not changed. Ids are
 // acknowledged as a prefix: drop_deletes is called each time the prefix
-// grows, and only then, when an ack covers the write that carried an entry or
+// grows, and only then: when an ack covers the write that carried an entry;
 // when a round ends in which this node streamed its covers, for every entry
-// given out before that pass began. A node that is its own only member keeps
-// no entries.
+// given out before that pass began; and when the peer answers a leave's bye
+// with bye_ack, for every entry given out before the leave, of each store the
+// two exchange. A node that is its own only member keeps no entries.
 struct Host {
     virtual ~Host() = default;
     virtual void ready(uint16_t peer) = 0;                                   // next_frame(peer) may now give a frame
@@ -171,11 +176,21 @@ struct Host {
 struct Impl;   // the engine's state; rl_impl.hpp
 struct EngineTestAccess;
 
+// Losing the peer. A link that was accepted and ends without a bye from the
+// peer on it, for any cause, is an unexplained loss: every Serving store
+// reports peer_lost and stays Serving, or in the strict setting becomes
+// Frozen with cause peer_lost. A Joining store stays Joining. A Frozen store
+// answers reads, writes and touches unavailable and sends nothing; it never
+// times out. Once a link to the peer is accepted it becomes Joining with
+// cause relinked, before its store hello of the link is sent, and the round
+// decides how it rejoins.
 class Engine {
 public:
-    static Cause validate(const NodeSpec&);                 // none, or config
+    // none; too_many_members when the member list has more than two numbers;
+    // otherwise config for anything else wrong.
+    static Cause validate(const NodeSpec&);
     // A specification that does not validate is accepted: every store is then
-    // Failed with cause config and every link is refused. Otherwise each store
+    // Failed with that cause and every link is refused. Otherwise each store
     // starts Joining, or Failed when its own configuration or its link
     // allowance does not hold. On a node that is its own only member a store
     // that would start Joining is Serving at once, with cause alone. Each store's state, and its rs::Store or null,
@@ -197,8 +212,19 @@ public:
     // ignored. A store that is not Serving answers unavailable.
     Written submit(unsigned store, rs::Op, Now);
     Result touch(unsigned store, std::string_view context, int64_t expires, Now);
+    // Every store that is Joining or Frozen becomes Serving, with cause
+    // by_operator; a Joining one that holds nothing reports started_empty.
     void serve_alone(Now);
-    void leave(Now);                                        // planned leave
+    // The planned leave, called once no client is left. From then on submit
+    // and touch answer unavailable and no new link is taken. On the link that
+    // is up every batch is sealed, the touches go out, and once nothing else
+    // is left to send on it, bye. Stores keep their state.
+    void leave(Now);
+    // The leave is over: the peer answered bye_ack, its link is down, or
+    // Timing::leave has passed since leave, which next_deadline includes.
+    // True at once when no link was up. Event::left is reported once, when
+    // this first holds.
+    bool left() const;
     void request_rehandshake(uint16_t peer, uint8_t reason, Now);
     State state(unsigned store) const;
     Cause reason(unsigned store) const;                     // why it is in that state or cannot leave it

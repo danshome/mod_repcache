@@ -50,7 +50,7 @@ std::string be32(uint32_t v) { return be(v, 4); }
 const Type all_types[] = {
     Type::hello,       Type::refuse,       Type::ping,        Type::pong,   Type::view,
     Type::bye,         Type::rehandshake,  Type::rehandshake_ack, Type::key_offer, Type::key_ack,
-    Type::store_hello, Type::store_refuse, Type::store_state, Type::xbegin, Type::xchunk,
+    Type::bye_ack,     Type::store_hello, Type::store_refuse, Type::store_state, Type::xbegin, Type::xchunk,
     Type::xend,        Type::write,        Type::touches,     Type::ack};
 
 bool known(int t) {
@@ -97,6 +97,7 @@ rl::Msg sample(Type type) {
             for (size_t i = 0; i < m.pin.size(); ++i)
                 m.pin[i] = static_cast<unsigned char>((type == Type::key_offer ? 0x80 : 0x40) + i);
             break;
+        case Type::bye_ack: break;   // no fields
         case Type::store_hello:
             m.round = 0x81828384u;
             m.name = "sample-store";
@@ -230,6 +231,16 @@ void exact_layout() {
     std::string ab;
     rl::encode(a, ab);
     CHECK(ab == std::string("\x63\x01\x02\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11", 11));
+
+    // A bye_ack is its type byte alone, and decodes back; with a trailing byte it does not.
+    rl::Msg ba;
+    ba.type = Type::bye_ack;
+    std::string bab;
+    rl::encode(ba, bab);
+    CHECK(bab == std::string("\x4a", 1));
+    rl::Msg back;
+    CHECK(decodes(bab) && checked(bytes(bab), bab.size(), 1 << 20, back) && back.type == Type::bye_ack);
+    CHECK(!decodes(bab + '\0'));
 
     // The hand-written hello and the encoder agree on every field's place and width.
     rl::Msg h;
