@@ -57,11 +57,12 @@ uint8_t store_reason(Cause cause) {
 }
 
 // The store core's freshness rule: nothing may reach a store more than half
-// the tombstone retention after its sender last held it, and these three
-// bounds are the longest an item can wait in a link before the link is
+// the tombstone retention after its sender last held it, and these bounds are
+// the longest an item can wait before it is sent or before its link is
 // dropped. In milliseconds: 500 * tombstone_seconds must exceed their sum.
 bool fresh_enough(const rs::Config& c, const Timing& t) {
-    const uint64_t longest = uint64_t{t.exchange_stall} + t.resume_wait + 2 * uint64_t{t.keepalive};
+    const uint64_t longest =
+        uint64_t{t.exchange_stall} + t.resume_wait + 2 * uint64_t{t.keepalive} + t.send_interval;
     return c.tombstone_seconds > 0 && static_cast<uint64_t>(c.tombstone_seconds) > longest / 500;
 }
 
@@ -144,13 +145,9 @@ Cause Engine::validate(const NodeSpec& n) {
 
     if (n.chunk_bytes < min_frame_limit) return Cause::config;
     const Timing& t = n.timing;
-    for (uint32_t bound : {t.peer_wait, t.startup_wait, t.backoff_min, t.backoff_max, t.touch_batch,
-                           t.keepalive, t.refresh, t.refresh_stagger, t.resume_wait, t.exchange_stall,
-                           t.busy_retry, t.sweep})
+    for (uint32_t bound : {t.peer_wait, t.startup_wait, t.backoff_min, t.backoff_max, t.send_interval,
+                           t.keepalive, t.refresh, t.refresh_stagger, t.resume_wait, t.exchange_stall, t.sweep})
         if (bound == 0) return Cause::config;
-    // An outcome is remembered for 8 * peer_wait, which must outlast a planned
-    // gap and the questions asked after it.
-    if (uint64_t{t.resume_wait} >= 6 * uint64_t{t.peer_wait}) return Cause::config;
     return Cause::none;
 }
 
@@ -199,9 +196,15 @@ Impl::Impl(NodeSpec given, Host& h, Now now)
             s.cause = Cause::link_allowance;
             continue;
         }
+        // Merged, the peer would bring back what the unread deletes removed.
+        if (spec.stores[i].deletes_damaged) {
+            s.cause = Cause::deletion_file;
+            continue;
+        }
         s.state = State::joining;
         s.cause = Cause::start;
         s.store = std::make_shared<rs::Store>(c);
+        load_deletes(i, now);
         s.shape = shape_of(c);
         s.wire = static_cast<int>(by_wire.size());
         by_wire.push_back(static_cast<int>(i));
@@ -247,6 +250,8 @@ bool Impl::charge(Hosted& s, uint64_t bytes) {
 void Impl::release(Hosted& s, uint64_t bytes) { s.usage.used -= std::min(bytes, s.usage.used); }
 
 void Impl::send_link(Peer& p, const Msg& m, Now now) {
+    // What is written before one of these goes out before it.
+    if (m.type == Type::rehandshake || m.type == Type::rehandshake_ack || m.type == Type::bye) seal_all(p, now);
     std::string bytes;
     encode(m, bytes);
     p.sent_at = now.mono_ms;
@@ -288,8 +293,11 @@ Msg Impl::hello(Now now) const {
 void Impl::lose(Peer& p, bool farewell) {
     for (int i : by_wire) {
         Hosted& s = stores[static_cast<size_t>(i)];
-        // From here on the two stores are no longer in step.
+        // From here on the two stores are no longer in step. What was to be
+        // sent goes with the link, and the next round carries it; the
+        // deletion entries stay until a later link acknowledges them.
         if (s.links[slot(p)].synced) s.synced_at[slot(p)] = at.mono_ms;
+        give_up(static_cast<size_t>(i), p);
         s.links[slot(p)] = StoreLink{};
     }
     p.owed = 0;
@@ -574,7 +582,11 @@ void Engine::received(uint16_t peer, const unsigned char* frame, size_t length, 
                 allowed = e.on_xend(*p, m, now);
                 break;
             case Type::write:
+            case Type::touches:
                 allowed = e.on_write(*p, m, now);
+                break;
+            case Type::ack:
+                allowed = e.on_ack(*p, m, now);
                 break;
             default:
                 break;
@@ -654,6 +666,7 @@ void Engine::tick(Now now) {
         }
     }
     e.join_tick(now);
+    e.write_tick(now);
     e.review(now);
 }
 
@@ -669,18 +682,16 @@ uint64_t Engine::next_deadline() const {
             earliest = std::min(earliest, p.sent_at + t.keepalive);
         }
     }
-    return std::min(earliest, e.join_deadline());
+    return std::min({earliest, e.join_deadline(), e.write_deadline()});
 }
 
-void Engine::submit(unsigned store, rs::Op op, Done done, Now now) {
+Written Engine::submit(unsigned store, rs::Op op, Now now) {
     Impl& e = *impl_;
     e.at = now;
-    if (store >= e.stores.size() || e.stores[store].state != State::serving) {
-        if (done) done(Result::unavailable, 0);
-        return;
-    }
-    e.submit(store, std::move(op), std::move(done), now);
+    if (store >= e.stores.size() || e.stores[store].state != State::serving) return Written{};
+    const Written written = e.submit(store, std::move(op), now);
     e.review(now);
+    return written;
 }
 
 Result Engine::touch(unsigned store, std::string_view context, int64_t expires, Now now) {
@@ -728,7 +739,7 @@ bool Engine::idle() const {
         // nowhere without a new link, so only a link that is up counts.
         if (p.phase == Phase::up && (!p.queue.empty() || p.owed != 0)) return false;
     }
-    return impl_->rounds_closed();
+    return !impl_->sending() && impl_->rounds_closed();
 }
 
 }  // namespace rl

@@ -2,7 +2,7 @@
 #include "rl_msg.hpp"
 
 // One frame is a type byte followed by that type's fields, every integer
-// big-endian. A stamp is ms u64, counter u32, node u16. An item is a u32 length
+// big-endian. An item is a u32 length
 // followed by that many bytes. The fields of each type, in order:
 //
 //   hello            proto u16, node u16, generation u64, wall_ms u64, tolerance_s u32,
@@ -18,28 +18,18 @@
 //   xbegin           store u16, round u32, code u8
 //   xchunk           store u16, round u32, count u32, items
 //   xend             store u16, round u32, items sent u64
-//   propose          store u16, id, kind u8, one item
-//   verdict, outcome store u16, id, code u8
-//   commit           store u16, id, voter count u8, voters u16 each
-//   abort, done, query    store u16, id
-//   write            store u16, count u16, items
+//   write            store u16, seq u64, count u16, items
 //   touches          store u16, count u32, items
+//   ack              store u16, seq u64
 namespace rl {
 namespace {
 
-constexpr size_t max_voters = max_members - 1;
 constexpr size_t max_view = max_members;
 constexpr uint32_t min_chunk = 1024;
 constexpr size_t item_prefix = 4;
 
 void put(std::string& out, uint64_t v, int width) {
     for (int i = width - 1; i >= 0; --i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
-}
-
-void put_stamp(std::string& out, const rs::Stamp& s) {
-    put(out, s.ms, 8);
-    put(out, s.counter, 4);
-    put(out, s.node, 2);
 }
 
 // The items given one by one, then the ones that already carry their length.
@@ -90,14 +80,6 @@ public:
     uint16_t u16() { return static_cast<uint16_t>(get(2)); }
     uint32_t u32() { return static_cast<uint32_t>(get(4)); }
     uint64_t u64() { return get(8); }
-
-    rs::Stamp stamp() {
-        rs::Stamp s;
-        s.ms = u64();
-        s.counter = u32();
-        s.node = u16();
-        return s;
-    }
 
     // A value that must lie in [low, high].
     uint8_t ranged(uint8_t low, uint8_t high) {
@@ -171,7 +153,7 @@ private:
 };
 
 bool known(uint8_t type) {
-    return (type >= 64 && type <= 73) || (type >= 80 && type <= 85) || (type >= 90 && type <= 98);
+    return (type >= 64 && type <= 73) || (type >= 80 && type <= 85) || type == 95 || type == 98 || type == 99;
 }
 
 // The fields of a message that live in the message itself. Reading into this
@@ -179,7 +161,7 @@ bool known(uint8_t type) {
 struct Plain {
     uint8_t type = 0;
     uint16_t store = 0;
-    rs::Stamp id;
+    uint64_t seq = 0;
     uint8_t code = 0;
     uint8_t flags = 0;
     uint16_t node = 0, proto = 0, stores = 0;
@@ -268,35 +250,15 @@ bool parse(const unsigned char* data, size_t length, Plain& m, Msg* keep) {
             m.round = r.u32();
             m.count = r.u64();
             break;
-        case Type::propose:
-            m.id = r.stamp();
-            m.code = r.ranged(1, 4);
-            r.item(keep ? &keep->items : nullptr);
-            break;
-        case Type::verdict:
-            m.id = r.stamp();
-            m.code = r.ranged(0, 8);
-            break;
-        case Type::outcome:
-            m.id = r.stamp();
-            m.code = r.ranged(1, 3);
-            break;
-        case Type::commit: {
-            m.id = r.stamp();
-            const size_t voters = r.u8();
-            r.ascending(voters, max_voters, keep ? &keep->members : nullptr);
-            break;
-        }
-        case Type::abort:
-        case Type::done:
-        case Type::query:
-            m.id = r.stamp();
-            break;
         case Type::write:
+            m.seq = r.u64();
             r.items(r.u16(), keep ? &keep->items : nullptr);
             break;
         case Type::touches:
             r.items(r.u32(), keep ? &keep->items : nullptr);
+            break;
+        case Type::ack:
+            m.seq = r.u64();
             break;
     }
     return r.ok() && r.left() == 0;
@@ -367,33 +329,17 @@ void encode(const Msg& m, std::string& out) {
             put(out, m.round, 4);
             put(out, m.count, 8);
             break;
-        case Type::propose:
-            put_stamp(out, m.id);
-            put(out, m.code, 1);
-            put_items(out, m);
-            break;
-        case Type::verdict:
-        case Type::outcome:
-            put_stamp(out, m.id);
-            put(out, m.code, 1);
-            break;
-        case Type::commit:
-            put_stamp(out, m.id);
-            put(out, m.members.size(), 1);
-            for (uint16_t voter : m.members) put(out, voter, 2);
-            break;
-        case Type::abort:
-        case Type::done:
-        case Type::query:
-            put_stamp(out, m.id);
-            break;
         case Type::write:
+            put(out, m.seq, 8);
             put(out, item_count(m), 2);
             put_items(out, m);
             break;
         case Type::touches:
             put(out, item_count(m), 4);
             put_items(out, m);
+            break;
+        case Type::ack:
+            put(out, m.seq, 8);
             break;
     }
 }
@@ -408,7 +354,7 @@ bool decode(const unsigned char* data, size_t length, size_t frame_limit, Msg& o
     if (!parse(data, length, plain, &m)) return false;
     m.type = static_cast<Type>(plain.type);
     m.store = plain.store;
-    m.id = plain.id;
+    m.seq = plain.seq;
     m.code = plain.code;
     m.flags = plain.flags;
     m.node = plain.node;

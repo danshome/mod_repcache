@@ -7,15 +7,13 @@
 #include <utility>
 #include <vector>
 
-#include "rs_types.hpp"
-
 namespace rl {
 
 // The first byte of every frame.
 enum class Type : uint8_t {
     hello = 64, refuse, ping, pong, view, bye, rehandshake, rehandshake_ack, key_offer, key_ack,
     store_hello = 80, store_refuse, store_state, xbegin, xchunk, xend,
-    propose = 90, verdict, commit, abort, done, write, query, outcome, touches };
+    write = 95, touches = 98, ack = 99 };
 
 constexpr uint16_t protocol = 1;
 // min_item is the shortest encoding an item can have; an item on the wire is
@@ -26,15 +24,15 @@ constexpr size_t max_members = 64, max_stores = 256, max_name = 64, min_item = 6
 struct Msg {
     Type type{};
     uint16_t store = 0;                     // every type from 80 up
-    rs::Stamp id;                           // propose, verdict, commit, abort, done, query, outcome
-    uint8_t code = 0;                       // reason, answer, state, mode, kind, verdict code or outcome code
+    uint64_t seq = 0;                       // write, ack
+    uint8_t code = 0;                       // reason, answer, state or mode
     uint8_t flags = 0;                      // hello, store_hello
     uint16_t node = 0, proto = 0, stores = 0;   // hello
     uint64_t generation = 0, wall_ms = 0;   // hello; wall_ms also ping and pong
     uint32_t tolerance_s = 0, chunk_bytes = 0;  // hello
     uint32_t round = 0;                     // store_hello, xbegin, xchunk, xend
     uint64_t count = 0;                     // store_hello: records; xend: items sent
-    std::vector<uint16_t> members;          // hello: the member list; commit: the voters
+    std::vector<uint16_t> members;          // hello: the member list
     std::vector<std::pair<uint16_t, uint8_t>> view;
     std::string name;                       // store_hello
     std::array<uint64_t, 7> shape{};        // store_hello
@@ -58,7 +56,7 @@ void encode(const Msg&, std::string& out);
 // A code is held to the values its type defines, with two exceptions that are
 // left to the receiver because it answers them by rule rather than by dropping
 // the frame: the reason of `refuse`, and node numbers (the `node` and members
-// of `hello`, the voters of `commit`, the nodes of `view`), where 0 decodes
+// of `hello`, the nodes of `view`), where 0 decodes
 // although no node has that number.
 //
 // Memory. A frame that is refused takes nothing from the heap: the whole frame

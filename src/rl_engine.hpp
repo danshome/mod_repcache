@@ -3,10 +3,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "rs_store.hpp"
@@ -27,25 +27,38 @@ enum class State : uint8_t { failed = 0, joining = 1, serving = 2, frozen = 3 };
 enum class Result : uint8_t { ok, missing, exists, conflict, no_room, too_large, invalid, unavailable };
 enum class Cause : uint8_t {
     none, start, config, link_allowance, merged, quorum, alone, by_operator, peer_lost, no_majority,
-    partial_link, relinked, stale_copy, unsynced, leave,                         // state changes
+    partial_link, relinked, stale_copy, unsynced, leave, deletion_file,          // state changes
     lost, closed, planned, version, node, members, clock, setting, pin, hello_timeout, peer_wait,
-    proposal_timeout, outcome_timeout, exchange_stalled, keepalive, bad_frame, bad_item,
+    exchange_stalled, keepalive, bad_frame, bad_item,
     resume_failed, rotation_conflict, queue_full,                                // link down or refused
     absent, shape_binding, shape_budget, shape_value, shape_limits, shape_retention,
     shape_lifetime, shape_tolerance };                                           // store refused on a link
 enum class Event : uint8_t {
     link_up, link_down, link_refused, store_refused, exchange_begin, exchange_end, item_refused,
-    copy_discarded, started_empty, recovered, swept, committed, aborted, in_doubt, resolved,
+    copy_discarded, started_empty, recovered, swept, delete_unsaved, deletes_acked,
     peer_timeout, peer_left, touch_resync, rehandshake_begin, rehandshake_end, by_operator, dropped_frame };
-// Every bound is in milliseconds and none may be 0.
+// Every bound is in milliseconds and none may be 0. send_interval is the
+// longest a write or a touch waits before it goes to the peer.
 struct Timing {
     uint32_t peer_wait = 800, startup_wait = 30000, backoff_min = 200, backoff_max = 5000,
-             touch_batch = 250, keepalive = 5000, refresh = 86400000, refresh_stagger = 60000,
-             resume_wait = 3000, exchange_stall = 10000, busy_retry = 20, sweep = 1000;
+             send_interval = 100, keepalive = 5000, refresh = 86400000, refresh_stagger = 60000,
+             resume_wait = 3000, exchange_stall = 10000, sweep = 1000;
 };
 // link_allowance is what the store may use for its links, beside its budget;
 // 0 takes the larger of 1 MiB and an eighth of the budget.
-struct StoreSpec { std::string name; rs::Config config; uint64_t link_allowance = 0; };
+//
+// kept_deletes are the deletion entries the host read back at start, with
+// their ids, ascending. Each is merged into the new store before the store
+// first reports its state, and the ids given to new entries continue after
+// the largest. deletes_damaged says the host could not read them all: the
+// store is then Failed with cause deletion_file and serves and links nothing.
+struct StoreSpec {
+    std::string name;
+    rs::Config config;
+    uint64_t link_allowance = 0;
+    std::vector<std::pair<uint64_t, rs::Item>> kept_deletes;
+    bool deletes_damaged = false;
+};
 struct NodeSpec {
     uint16_t node = 0;
     std::vector<uint16_t> members;          // every enrolled node number, this node's included
@@ -60,7 +73,9 @@ struct NodeSpec {
 // fit. fixed + used never exceeds allowance.
 struct LinkUsage { uint64_t allowance = 0, fixed = 0, used = 0, peak = 0, refused = 0; };
 struct Read { Result result = Result::unavailable; int32_t version = 0; int64_t expires = 0; std::string value; };
-using Done = std::function<void(Result, int32_t version)>;
+// The answer to a local write. version is the record's after a create or an
+// update that is ok, and 0 otherwise.
+struct Written { Result result = Result::unavailable; int32_t version = 0; };
 
 // What the engine asks of whoever drives it. Called from inside engine calls,
 // on the caller's thread. A Host must not call back into the engine from
@@ -80,7 +95,20 @@ using Done = std::function<void(Result, int32_t version)>;
 //   copy_discarded   a: how many records were given up
 //   recovered        a: how many records the store serves
 //   swept            a: 1 when every other member was linked and in step, else 0
+//   delete_unsaved   a delete was refused no_room because keep_delete returned false
+//   deletes_acked    a: the id through which the peer holds every deletion entry
 // An event of a link names store 0.
+//
+// Deletion entries. On a node with two members, linked or not, every remove
+// and remove_context the store would apply is given the store's next entry
+// id, from 1, and handed to keep_delete with its tombstone or context
+// tombstone before it is applied and answered. When keep_delete returns false
+// the delete is answered no_room and the store is not changed. Ids are
+// acknowledged as a prefix: drop_deletes is called each time the prefix
+// grows, and only then, when an ack covers the write that carried an entry or
+// when a round ends in which this node streamed its covers, for every entry
+// given out before that pass began. A node that is its own only member keeps
+// no entries.
 struct Host {
     virtual ~Host() = default;
     virtual void ready(uint16_t peer) = 0;                                   // next_frame(peer) may now give a frame
@@ -88,6 +116,11 @@ struct Host {
     virtual void state(unsigned store, State, Cause, uint64_t records) = 0;  // every state change
     virtual void store(unsigned store, std::shared_ptr<rs::Store>) = 0;      // the store readers must use from now on
     virtual void event(Event, unsigned store, uint16_t peer, uint64_t a, uint64_t b) = 0;
+    // Called before a delete is applied and answered. True only when the entry is kept
+    // so that it survives the loss of this server.
+    virtual bool keep_delete(unsigned store, uint64_t id, const rs::Item&) = 0;
+    // Every entry with an id <= through is held by the peer and may be forgotten.
+    virtual void drop_deletes(unsigned store, uint64_t through) = 0;
 };
 
 // Dropping a link. The engine and whatever carries its frames keep one
@@ -159,7 +192,10 @@ public:
     bool next_frame(uint16_t peer, std::string& out, Now);  // false: nothing to send to this peer now
     void tick(Now);
     uint64_t next_deadline() const;                         // mono_ms of the earliest timer, UINT64_MAX if none
-    void submit(unsigned store, rs::Op, Done, Now);         // create, update, remove, remove_context; stamp is ignored
+    // A create, update, remove or remove_context, applied and answered at
+    // once; its change goes to the peer in the background. The stamp is
+    // ignored. A store that is not Serving answers unavailable.
+    Written submit(unsigned store, rs::Op, Now);
     Result touch(unsigned store, std::string_view context, int64_t expires, Now);
     void serve_alone(Now);
     void leave(Now);                                        // planned leave

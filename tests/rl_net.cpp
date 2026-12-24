@@ -224,6 +224,9 @@ struct Recorder : rl::Host, rl::Sink {
             down_times.push_back(steady_ms());
         }
     }
+    // These tests do not follow deletion entries: each is taken as kept.
+    bool keep_delete(unsigned, uint64_t, const rs::Item&) override { return true; }
+    void drop_deletes(unsigned, uint64_t) override {}
     void line(const char* label, uint16_t, unsigned, const rl::Counter* fields, size_t count) override {
         std::lock_guard<std::mutex> lock(lines_mutex);
         ++labels[label];
@@ -242,6 +245,8 @@ struct NullHost : rl::Host {
     void state(unsigned, rl::State, rl::Cause, uint64_t) override {}
     void store(unsigned, std::shared_ptr<rs::Store>) override {}
     void event(rl::Event, unsigned, uint16_t, uint64_t, uint64_t) override {}
+    bool keep_delete(unsigned, uint64_t, const rs::Item&) override { return true; }
+    void drop_deletes(unsigned, uint64_t) override {}
 };
 
 class Cluster {
@@ -406,10 +411,8 @@ public:
             op.key = key;
             op.value = value;
             op.expires = static_cast<int64_t>(now.wall_ms / 1000) + 900;
-            n.engine->submit(0, std::move(op), [w](rl::Result r, int32_t) {
-                w->result = r;
-                w->done = true;
-            }, now);
+            w->result = n.engine->submit(0, std::move(op), now).result;
+            w->done = true;
         }
         n.net->wake();
         return w;

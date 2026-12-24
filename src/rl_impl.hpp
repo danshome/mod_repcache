@@ -6,8 +6,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "rl_engine.hpp"
@@ -25,6 +28,12 @@ constexpr uint64_t min_frame_limit = 1024;
 constexpr uint32_t default_tolerance_s = 5;
 constexpr int no_store = -1;
 constexpr uint64_t never = UINT64_MAX;
+// A write frame before its items: type 1, store 2, seq 8, count 2.
+constexpr uint64_t write_head = 13;
+// The most items a write frame counts: its count is two bytes.
+constexpr uint32_t max_write_items = 65535;
+// What a context waiting in the dirty touch map is charged beside its name.
+constexpr uint64_t dirty_cost = 16;
 
 // The flags of a store hello, the only two. Seeded: the store has been
 // Serving since its rs::Store was last made. Fresh: it has been out of step
@@ -114,7 +123,15 @@ struct Round {
     bool finished = false;          // both xend are through and that was reported
     uint64_t in_at = 0;             // mono_ms the peer last sent something of this round
     uint64_t out_at = 0;            // mono_ms this node's stream began
+    // This node's covers pass began, when the last deletion entry given out
+    // had the id `entries_before`. Once the round is finished the peer holds
+    // every entry up to it.
+    bool covers = false;
+    uint64_t entries_before = 0;
 };
+
+// A touch waiting to go to the peer: the latest of its context.
+struct DirtyTouch { int64_t expires = 0; rs::Stamp stamp; };
 
 // What one store knows about one peer's link. It lasts as long as the link.
 struct StoreLink {
@@ -127,6 +144,22 @@ struct StoreLink {
     Round round;                    // the current round
     bool reopen = false;            // this node opens the next round as soon as it may
     bool synced = false;            // see Hosted::synced_at
+    // The background send, rl_write.cpp. The open batch holds its items
+    // already length-prefixed and is charged as the write frame it becomes.
+    std::string batch;
+    uint32_t batch_count = 0;
+    uint64_t batch_charge = 0;
+    uint64_t batch_at = 0;          // mono_ms its first item came
+    uint64_t sent_seq = 0;          // the seq of the last write frame queued; 0 before the first
+    uint64_t acked_seq = 0;         // the highest seq the peer has acknowledged
+    uint64_t got_seq = 0;           // the seq of the last write frame taken from the peer
+    bool owe_ack = false;           // ack(got_seq) has still to be sent
+    // (seq, entry id) of each delete sent on this link and not yet
+    // acknowledged, in the order sent.
+    std::deque<std::pair<uint64_t, uint64_t>> carried;
+    std::map<std::string, DirtyTouch> dirty;   // touches waiting, by context
+    uint64_t dirty_at = 0;          // mono_ms the first of them came
+    bool touches_due = false;       // they go out now, as the carrier asks
 };
 
 // One store of the specification, at the same position as there.
@@ -151,6 +184,11 @@ struct Hosted {
     // xend through); otherwise the mono_ms that last held, or the engine's
     // start when it never did. Taking a copy sets it to that moment.
     std::vector<uint64_t> synced_at;
+    // Deletion entries: the id last given out, the prefix the peer is known
+    // to hold, and the ids above that prefix it holds too.
+    uint64_t entries = 0;
+    uint64_t acked = 0;
+    std::set<uint64_t> acked_above;
 };
 
 struct Impl {
@@ -260,12 +298,14 @@ struct Impl {
     bool on_xbegin(Peer&, const Msg&, Now);
     bool on_xchunk(Peer&, const Msg&, Now);
     bool on_xend(Peer&, const Msg&, Now);
+    // A write or a touches frame.
     bool on_write(Peer&, const Msg&, Now);
-    // Merges items a peer sent, in a stream or as a write. With `covers_only`
-    // records and touches are passed over, or, in a stream, drop the link.
-    // False when an item made this node drop the link.
+    // Merges items a peer sent, in a stream, a write or a touches frame.
+    // With `covers_only` records and touches are passed over, or, in a
+    // stream, drop the link. With `touches_only` anything but a touch drops
+    // the link. False when an item made this node drop the link.
     bool merge_items(size_t store, Peer&, const std::vector<std::string>& items, bool stream, bool covers_only,
-                     Now);
+                     bool touches_only, Now);
     // Reports the round once both xend are through.
     void finish(size_t store, Peer&, Now);
     // The peer has sent something of the round.
@@ -283,8 +323,43 @@ struct Impl {
     void join_tick(Now);
     uint64_t join_deadline() const;
     bool rounds_closed() const;
-    void submit(size_t store, rs::Op, Done, Now);
+
+    // The background send and the deletion entries: rl_write.cpp.
+
+    Written submit(size_t store, rs::Op, Now);
     Result touch(size_t store, std::string_view context, int64_t expires, Now);
+    // Puts a created or updated item in the open batch of each link it goes to.
+    void queue_item(size_t store, const std::string& item, Now);
+    // Sends a delete at once, in a write frame of its own after the batch.
+    // `entry` is its deletion entry id, or 0 when it has none.
+    void queue_delete(size_t store, const std::string& item, uint64_t entry, Now);
+    void queue_touch(size_t store, const rs::Item& touch, Now);
+    // Seals the open batch of the store on the link into a write frame.
+    void seal(size_t store, Peer&, Now);
+    // The same for every store, before a frame the batches must not follow.
+    void seal_all(Peer&, Now);
+    // Gives up the batch and the dirty touches of the store on the link,
+    // with their charges.
+    void give_up(size_t store, Peer&);
+    // A change that cannot be charged: what the link held of the store is
+    // given up and a new round carries it.
+    void cannot_queue(size_t store, Peer&);
+    // The peer took a write frame: it is owed ack(seq). False when the seq is
+    // not the next one.
+    bool took_write(size_t store, Peer&, uint64_t seq);
+    bool on_ack(Peer&, const Msg&, Now);
+    // An owed ack, or the next touches frame once they are due.
+    bool write_frame(size_t store, Peer&, std::string& out);
+    // The peer holds the entry, or every entry up to `through`. Each time the
+    // prefix grows the host and the events are told.
+    void acknowledge(size_t store, uint64_t entry);
+    void acknowledge_through(size_t store, uint64_t through);
+    void write_tick(Now);
+    uint64_t write_deadline() const;
+    // Something of the background send waits on a link that is up.
+    bool sending() const;
+    // Merges the deletion entries read back at start.
+    void load_deletes(size_t store, Now);
 };
 
 }  // namespace rl

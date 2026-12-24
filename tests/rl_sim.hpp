@@ -78,12 +78,6 @@ inline rl::NodeSpec spec_of(unsigned node, const SimOptions& options = SimOption
 // numbers, whatever node number an edit gave the peer's own configuration.
 class Sim {
 public:
-    struct Op {
-        bool done = false;
-        rl::Result result{};
-        int32_t version = 0;
-        uint64_t at = 0;
-    };
     // One call the engine made to its host. For a state change, a holds the
     // record count. For link_down, link_refused and store_refused, cause is
     // the cause the event carries in a.
@@ -117,16 +111,24 @@ public:
     // Changes what the node is started with. Before start(node).
     void edit(unsigned node, const std::function<void(rl::NodeSpec&)>& change) { change(at(node).spec); }
 
-    // A new engine with a new generation and empty stores. It links at once
-    // with every live node it is not cut from.
+    // A new engine with a new generation and empty stores, given what the
+    // node's deletion file holds. It links at once with every live node it is
+    // not cut from.
     void start(unsigned node) {
         Node& n = at(node);
         CHECK(!n.engine);
         rl::NodeSpec spec = n.spec;
         spec.generation = generator_.next() | 1;
+        for (size_t i = 0; i < spec.stores.size(); ++i) {
+            if (i < n.deletes.size())
+                for (const auto& entry : n.deletes[i]) spec.stores[i].kept_deletes.push_back(entry);
+            spec.stores[i].deletes_damaged = n.damaged;
+        }
+        n.damaged = false;
         n.stores.clear();
         n.states.clear();
         n.seen.clear();
+        n.calls.clear();
         n.leaving = false;
         n.engine = std::make_unique<rl::Engine>(std::move(spec), n.host, now_of(node));
         for (unsigned other = 1; other <= options_.nodes; ++other) {
@@ -148,7 +150,6 @@ public:
             p.relink_at = never;
         }
         n.engine.reset();
-        n.ops.clear();
         n.leaving = false;
     }
 
@@ -269,8 +270,7 @@ public:
     }
 
     // Runs until, at one instant: no frame is in flight, held back or waiting
-    // to be handed over; every operation submitted on a live node is done;
-    // every pair of live nodes that is not cut is linked; no engine has a
+    // to be handed over; every pair of live nodes that is not cut is linked; no engine has a
     // frame to send; and every live engine is idle. False when that does not
     // happen within the limit.
     bool settle(uint64_t limit_ms = 120000) {
@@ -305,8 +305,9 @@ public:
     // The configuration the node is, or will be, started with, edits included.
     const rl::NodeSpec& spec(unsigned node) const { return at(node).spec; }
 
-    std::shared_ptr<Op> create(unsigned node, const std::string& ctx, const std::string& key,
-                               const std::string& value, int64_t ttl = 900, unsigned store = 0) {
+    // Local writes, answered when the call returns.
+    rl::Written create(unsigned node, const std::string& ctx, const std::string& key, const std::string& value,
+                       int64_t ttl = 900, unsigned store = 0) {
         rs::Op op;
         op.kind = rs::Op::create;
         op.context = ctx;
@@ -315,9 +316,8 @@ public:
         op.expires = seconds(node) + ttl;
         return submit(node, store, std::move(op));
     }
-    std::shared_ptr<Op> update(unsigned node, const std::string& ctx, const std::string& key,
-                               const std::string& value, int32_t expected = 0, int64_t ttl = 900,
-                               unsigned store = 0) {
+    rl::Written update(unsigned node, const std::string& ctx, const std::string& key, const std::string& value,
+                       int32_t expected = 0, int64_t ttl = 900, unsigned store = 0) {
         rs::Op op;
         op.kind = rs::Op::update;
         op.context = ctx;
@@ -327,15 +327,14 @@ public:
         op.expires = seconds(node) + ttl;
         return submit(node, store, std::move(op));
     }
-    std::shared_ptr<Op> remove(unsigned node, const std::string& ctx, const std::string& key,
-                               unsigned store = 0) {
+    rl::Written remove(unsigned node, const std::string& ctx, const std::string& key, unsigned store = 0) {
         rs::Op op;
         op.kind = rs::Op::remove;
         op.context = ctx;
         op.key = key;
         return submit(node, store, std::move(op));
     }
-    std::shared_ptr<Op> remove_context(unsigned node, const std::string& ctx, unsigned store = 0) {
+    rl::Written remove_context(unsigned node, const std::string& ctx, unsigned store = 0) {
         rs::Op op;
         op.kind = rs::Op::remove_context;
         op.context = ctx;
@@ -389,6 +388,21 @@ public:
     // told would have left them unsent.
     uint64_t unannounced() const { return unannounced_; }
 
+    // The node's deletion file, in memory. It lasts across kill and start.
+    // How many entries it holds for the store.
+    size_t kept(unsigned node, unsigned store = 0) const {
+        const Node& n = at(node);
+        return store < n.deletes.size() ? n.deletes[store].size() : 0;
+    }
+    // While set, keep_delete returns false and keeps nothing.
+    void fail_deletes(unsigned node, bool on) { at(node).fail_deletes = on; }
+    // The next start passes deletes_damaged for every store.
+    void damage_deletes(unsigned node) { at(node).damaged = true; }
+    // The node's calls of keep_delete ("keep") and drop_deletes ("drop"), and
+    // the moments a local write returned ("answer"), oldest first, since the
+    // node was last started.
+    const std::vector<std::string>& calls(unsigned node) const { return at(node).calls; }
+
 private:
     static constexpr uint64_t never = UINT64_MAX;
 
@@ -422,6 +436,21 @@ private:
                 if (p.up) p.accepted[side(node, peer)] = true;
             }
         }
+        bool keep_delete(unsigned store, uint64_t id, const rs::Item& item) override {
+            Node& n = sim->nodes_[node];
+            n.calls.push_back("keep");
+            if (n.fail_deletes) return false;
+            if (n.deletes.size() <= store) n.deletes.resize(store + 1);
+            n.deletes[store][id] = item;
+            return true;
+        }
+        void drop_deletes(unsigned store, uint64_t through) override {
+            Node& n = sim->nodes_[node];
+            n.calls.push_back("drop");
+            if (store >= n.deletes.size()) return;
+            auto& entries = n.deletes[store];
+            entries.erase(entries.begin(), entries.upper_bound(through));
+        }
     };
 
     struct Node {
@@ -431,7 +460,9 @@ private:
         std::vector<std::shared_ptr<rs::Store>> stores;
         std::vector<rl::State> states;
         std::vector<Seen> seen;
-        std::vector<std::shared_ptr<Op>> ops;    // submitted and not yet seen done
+        std::vector<std::string> calls;
+        std::vector<std::map<uint64_t, rs::Item>> deletes;   // the deletion file, by store
+        bool fail_deletes = false, damaged = false;
         int64_t skew = 0;
         bool leaving = false;
     };
@@ -490,20 +521,12 @@ private:
         return reinterpret_cast<const unsigned char*>(s.data());
     }
 
-    std::shared_ptr<Op> submit(unsigned node, unsigned store, rs::Op op) {
+    rl::Written submit(unsigned node, unsigned store, rs::Op op) {
         Node& n = at(node);
         CHECK(n.engine);
-        auto result = std::make_shared<Op>();
-        n.ops.push_back(result);
-        n.engine->submit(store, std::move(op),
-                         [this, result](rl::Result r, int32_t version) {
-                             result->done = true;
-                             result->result = r;
-                             result->version = version;
-                             result->at = now_;
-                         },
-                         now_of(node));
-        return result;
+        const rl::Written written = n.engine->submit(store, std::move(op), now_of(node));
+        n.calls.push_back("answer");
+        return written;
     }
 
     void on_ready(unsigned node, unsigned peer) {
@@ -766,14 +789,8 @@ private:
                 }
             }
         }
-        for (unsigned n = 1; n <= options_.nodes; ++n) {
-            Node& node = nodes_[n];
-            if (!node.engine) continue;
-            node.ops.erase(std::remove_if(node.ops.begin(), node.ops.end(),
-                                          [](const std::shared_ptr<Op>& op) { return op->done; }),
-                           node.ops.end());
-            if (!node.ops.empty() || !node.engine->idle()) calm = false;
-        }
+        for (unsigned n = 1; n <= options_.nodes; ++n)
+            if (nodes_[n].engine && !nodes_[n].engine->idle()) calm = false;
         return calm;
     }
 
@@ -835,7 +852,7 @@ inline rl::Cause last_cause(const Sim& sim, unsigned node, unsigned store = 0) {
 inline void fill(Sim& sim, unsigned node, int n, unsigned store = 0) {
     for (int i = 0; i < n; ++i) {
         const auto op = sim.create(node, "c", "k" + std::to_string(i), "v" + std::to_string(i), 900, store);
-        CHECK(sim.settle() && op->done && op->result == rl::Result::ok);
+        CHECK(sim.settle() && op.result == rl::Result::ok);
     }
 }
 
@@ -844,9 +861,8 @@ inline void fill(Sim& sim, unsigned node, int n, unsigned store = 0) {
 inline unsigned fill_until_no_room(Sim& sim, unsigned node, const std::string& context, unsigned store = 0) {
     for (unsigned i = 0; i < 100000; ++i) {
         const auto op = sim.create(node, context, "f" + std::to_string(i), std::string(1000, 'f'), 900, store);
-        CHECK(op->done);
-        if (op->result == rl::Result::no_room) return i;
-        CHECK(op->result == rl::Result::ok);
+        if (op.result == rl::Result::no_room) return i;
+        CHECK(op.result == rl::Result::ok);
     }
     CHECK(false);
     return 0;

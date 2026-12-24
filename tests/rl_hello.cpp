@@ -216,7 +216,7 @@ void clean_pair() {
         Sim lone(1, {}); lone.start(1); lone.run(100);                     // a store that is Joining answers nothing
         CHECK(lone.state(1) == State::joining && lone.engine(1).reason(0) == Cause::start);
         CHECK(lone.read(1, "c", "k").result == rl::Result::unavailable);
-        CHECK(lone.create(1, "c", "k", "v")->result == rl::Result::unavailable);
+        CHECK(lone.create(1, "c", "k", "v").result == rl::Result::unavailable);
         CHECK(lone.touch(1, "c", 60) == rl::Result::unavailable);
     }
     {   // a pair settles once both hellos and every store hello are through, and every frame was announced
@@ -645,6 +645,8 @@ void engine_alone() {
             void state(unsigned, State, Cause, uint64_t) override {}
             void store(unsigned, std::shared_ptr<rs::Store> given) override { held = std::move(given); }
             void event(Event, unsigned, uint16_t, uint64_t, uint64_t) override {}
+            bool keep_delete(unsigned, uint64_t, const rs::Item&) override { return true; }
+            void drop_deletes(unsigned, uint64_t) override {}
         } host;
         rl::NodeSpec spec = spec_of(1);
         spec.generation = 0x1122334455667788ull;
@@ -885,13 +887,12 @@ void configuration() {
         CHECK(refused([](rl::NodeSpec& n) { n.timing.startup_wait = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.backoff_min = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.backoff_max = 0; }));
-        CHECK(refused([](rl::NodeSpec& n) { n.timing.touch_batch = 0; }));
+        CHECK(refused([](rl::NodeSpec& n) { n.timing.send_interval = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.keepalive = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.refresh = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.refresh_stagger = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.resume_wait = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.exchange_stall = 0; }));
-        CHECK(refused([](rl::NodeSpec& n) { n.timing.busy_retry = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.sweep = 0; }));
         CHECK(!refused([](rl::NodeSpec& n) { n.timing.resume_wait = 6 * n.timing.peer_wait - 1; }));
     }
@@ -971,10 +972,9 @@ void hostile_frames() {
         CHECK(none.count(1, Event::dropped_frame) == 1 && last_of(none, 1, Event::dropped_frame).a == 0 && last_of(none, 1, Event::dropped_frame).b == 0);
         Sim k(1, {}); k.start(1); k.start(2); k.run(100); k.stall(2, 1, true); k.run(10500); CHECK(downs(k, 1, Cause::keepalive) == 1);
         CHECK(k.count(1, Event::link_down) == 1 && downs(k, 2, Cause::clock) == 0);
-        rl::NodeSpec slow = spec_of(1); slow.timing.resume_wait = 6 * slow.timing.peer_wait; CHECK(rl::Engine::validate(slow) == Cause::config);
-        Sim h(1, {}); h.edit(1, [](rl::NodeSpec& n) { n.stores[0].config.tombstone_seconds = 40; n.stores[0].config.sweep_grace = 1; });   // half of 40 s is under the 23 s the default timings need
+        Sim h(1, {}); h.edit(1, [](rl::NodeSpec& n) { n.stores[0].config.tombstone_seconds = 40; n.stores[0].config.sweep_grace = 1; });   // half of 40 s is under the 23.1 s the default timings need
         h.start(1); CHECK(h.state(1) == State::failed && h.engine(1).reason(0) == Cause::config);
-        Sim edge(1, {});                            // 23 s is not enough and a second more is
+        Sim edge(1, {});                            // 23 s is not enough and 23.5 s is
         edge.edit(1, [](rl::NodeSpec& n) { n.stores[0].config.tombstone_seconds = 46; n.stores[0].config.sweep_grace = 1; });
         edge.edit(2, [](rl::NodeSpec& n) { n.stores[0].config.tombstone_seconds = 47; n.stores[0].config.sweep_grace = 1; });
         edge.start(1); edge.start(2); CHECK(edge.state(1) == State::failed && edge.state(2) == State::joining);

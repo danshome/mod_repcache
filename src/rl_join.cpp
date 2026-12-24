@@ -220,6 +220,9 @@ void Impl::discard_copy(size_t store, Peer& p, Now now) {
     const bool gives_up = s.seeded || records != 0;
     if (s.state == State::serving) set_state(store, State::joining, Cause::stale_copy, now);
     if (gives_up) host.event(Event::copy_discarded, static_cast<unsigned>(store), p.node, records, 0);
+    // What is still waiting to go to the keeper is of the copy given up, and
+    // would reach it after this side's xbegin, where it is merged.
+    for (Peer& other : peers) give_up(store, other);
     // Its deletes still in force are kept and sent to the keeper, so nothing
     // it deleted returns (spec 4.5 rule 6). Husks, touches and records go.
     const int64_t seconds = static_cast<int64_t>(now.wall_ms / 1000);
@@ -239,6 +242,7 @@ void Impl::discard_copy(size_t store, Peer& p, Now now) {
 
 void Impl::forget(size_t store, Peer& p) {
     Hosted& s = stores[store];
+    give_up(store, p);
     StoreLink& l = s.links[slot(p)];
     if (l.synced) s.synced_at[slot(p)] = at.mono_ms;
     if (l.owe_state) --p.owed;
@@ -311,7 +315,7 @@ bool Impl::on_xchunk(Peer& p, const Msg& m, Now now) {
     heard(p, r, now);
     // The side that takes this store's copy sends its covers only.
     const bool from_taker = r.mode == Mode::copy && r.keeper;
-    merge_items(static_cast<size_t>(mine), p, m.items, true, from_taker, now);
+    merge_items(static_cast<size_t>(mine), p, m.items, true, from_taker, false, now);
     return true;
 }
 
@@ -330,7 +334,11 @@ bool Impl::on_xend(Peer& p, const Msg& m, Now now) {
 bool Impl::on_write(Peer& p, const Msg& m, Now now) {
     const int mine = exchanged_store(p, m);
     if (mine == no_store || m.items.empty() || !chunk_rule(m, spec.chunk_bytes)) return false;
-    Round& r = stores[static_cast<size_t>(mine)].links[slot(p)].round;
+    const size_t store = static_cast<size_t>(mine);
+    // A write carries the link's next sequence number, which its ack names.
+    const bool write = m.type == Type::write;
+    if (write && !took_write(store, p, m.seq)) return false;
+    Round& r = stores[store].links[slot(p)].round;
     // What the peer writes while its stream is on its way is part of what
     // it sends.
     if (streams(r) && !over(r)) heard(p, r, now);
@@ -344,12 +352,17 @@ bool Impl::on_write(Peer& p, const Msg& m, Now now) {
     // that store hello was merged before this node's stream began, and is
     // sent with it.
     const bool covers_only = r.mode == Mode::copy && r.keeper && !r.begin_got;
-    merge_items(static_cast<size_t>(mine), p, m.items, false, covers_only, now);
+    if (!merge_items(store, p, m.items, false, covers_only, !write, now)) return true;
+    // A touches frame owes nothing.
+    if (write) {
+        stores[store].links[slot(p)].owe_ack = true;
+        host.ready(p.node);
+    }
     return true;
 }
 
 bool Impl::merge_items(size_t store, Peer& p, const std::vector<std::string>& items, bool stream,
-                       bool covers_only, Now now) {
+                       bool covers_only, bool touches_only, Now now) {
     Hosted& s = stores[store];
     const rs::Config& c = spec.stores[store].config;
     const int64_t seconds = static_cast<int64_t>(now.wall_ms / 1000);
@@ -369,6 +382,10 @@ bool Impl::merge_items(size_t store, Peer& p, const std::vector<std::string>& it
         if (read != rs::Status::ok || used != bytes.size() ||
             !clock.observe(item.stamp, now.wall_ms, tolerance) ||
             !clock.observe(item.incarnation, now.wall_ms, tolerance)) {
+            drop(p, Cause::bad_item, now);
+            return false;
+        }
+        if (touches_only && item.kind != rs::Item::touch) {
             drop(p, Cause::bad_item, now);
             return false;
         }
@@ -404,6 +421,9 @@ void Impl::finish(size_t store, Peer& p, Now) {
     r.finished = true;
     s.sweep_now = true;
     host.event(Event::exchange_end, static_cast<unsigned>(store), p.node, r.got, mode_code(r));
+    // The peer has merged this node's covers: it holds every delete given
+    // out before they were sent.
+    if (r.covers) acknowledge_through(store, r.entries_before);
 }
 
 bool Impl::store_frame(size_t store, Peer& p, std::string& out, Now now) {
@@ -421,6 +441,7 @@ bool Impl::store_frame(size_t store, Peer& p, std::string& out, Now now) {
         return true;
     }
     if (!accepted(s, p)) return false;
+    if (write_frame(store, p, out)) return true;
     Round& r = l.round;
     m.round = r.number;
     // A merge stream and the keeper's run three passes: covers, touches,
@@ -436,6 +457,10 @@ bool Impl::store_frame(size_t store, Peer& p, std::string& out, Now now) {
                 m.code = mode_code(r);
                 r.out = Out::covers;
                 r.cursor = rs::Cursor{};
+                // Every delete given out so far is in the store now, and in
+                // the covers pass that follows.
+                r.covers = true;
+                r.entries_before = s.entries;
                 break;
             case Out::covers:
             case Out::touches:
@@ -640,75 +665,6 @@ bool Impl::rounds_closed() const {
     for (int wire : by_wire)
         if (any_open(stores[static_cast<size_t>(wire)])) return false;
     return true;
-}
-
-void Impl::submit(size_t store, rs::Op op, Done done, Now now) {
-    Hosted& s = stores[store];
-    const int64_t seconds = static_cast<int64_t>(now.wall_ms / 1000);
-    op.stamp = clock.next(now.wall_ms);
-    // The write is charged while it is in hand.
-    const uint64_t cost = static_cast<uint64_t>(op.context.size()) + op.key.size() + op.value.size() + 64;
-    if (!charge(s, cost)) {
-        if (done) done(Result::no_room, 0);
-        return;
-    }
-    rs::Prepared prepared = s.store->prepare(op, seconds);
-    rs::Status status = prepared.status;
-    if (status == rs::Status::ok) {
-        for (const rs::Item& item : prepared.items) {
-            status = s.store->commit(item, prepared.hold, seconds);
-            if (status != rs::Status::ok) break;
-        }
-    }
-    s.store->release(prepared.hold);
-    release(s, cost);
-    if (status == rs::Status::ok) {
-        const rs::Config& c = spec.stores[store].config;
-        for (const rs::Item& item : prepared.items) {
-            Msg m;
-            m.type = Type::write;
-            m.store = static_cast<uint16_t>(s.wire);
-            m.items.emplace_back();
-            rs::encode(c.binding, item, m.items.back());
-            for (Peer& p : peers) {
-                if (!accepted(s, p)) continue;
-                StoreLink& l = s.links[slot(p)];
-                // The peer the store is exchanged with is sent every write,
-                // whatever it last said of itself and wherever its round
-                // stands. A stream may already be past the place, and a peer
-                // whose round is over becomes Serving on that round without
-                // another, at a moment this node learns of only later. A peer
-                // whose store hello has still to come is sent it by the
-                // stream, which begins after that hello. Only a Frozen peer is
-                // left out: by its own account it is out of step, and it is
-                // put in step by a round once it has thawed.
-                if (l.peer_state == frozen) continue;
-                Frame f;
-                f.type = Type::write;
-                encode(m, f.bytes);
-                f.store = static_cast<int>(store);
-                f.charged = f.bytes.size();
-                if (!charge(s, f.charged)) {
-                    // What cannot wait in the queue is sent by a new round,
-                    // opened as soon as its store hello fits.
-                    l.reopen = true;
-                    continue;
-                }
-                send(p, std::move(f), now);
-            }
-        }
-    }
-    if (done) done(result_of(status), status == rs::Status::ok ? prepared.version : 0);
-}
-
-Result Impl::touch(size_t store, std::string_view context, int64_t expires, Now now) {
-    Hosted& s = stores[store];
-    rs::Op op;
-    op.kind = rs::Op::touch;
-    op.context = std::string(context);
-    op.expires = expires;
-    op.stamp = clock.next(now.wall_ms);
-    return result_of(s.store->apply(op, static_cast<int64_t>(now.wall_ms / 1000)));
 }
 
 }  // namespace rl

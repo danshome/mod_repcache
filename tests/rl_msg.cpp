@@ -51,9 +51,7 @@ const Type all_types[] = {
     Type::hello,       Type::refuse,       Type::ping,        Type::pong,   Type::view,
     Type::bye,         Type::rehandshake,  Type::rehandshake_ack, Type::key_offer, Type::key_ack,
     Type::store_hello, Type::store_refuse, Type::store_state, Type::xbegin, Type::xchunk,
-    Type::xend,        Type::propose,     Type::verdict, Type::commit,
-    Type::abort,       Type::done,         Type::write,       Type::query,  Type::outcome,
-    Type::touches};
+    Type::xend,        Type::write,        Type::touches,     Type::ack};
 
 bool known(int t) {
     for (Type k : all_types)
@@ -74,7 +72,6 @@ rl::Msg sample(Type type) {
     rl::Msg m;
     m.type = type;
     if (static_cast<int>(type) >= 80) m.store = 0x0203;
-    const rs::Stamp id{0x1112131415161718ull, 0x191a1b1cu, 0x1d1e};
     const std::vector<std::string> two = {blob(70, 3), blob(300, 5)};
     switch (type) {
         case Type::hello:
@@ -122,34 +119,18 @@ rl::Msg sample(Type type) {
             m.round = 0x81828384u;
             m.count = 0xa1a2a3a4a5a6a7a8ull;
             break;
-        case Type::propose:
-            m.id = id;
-            m.code = 4;
-            m.items = {blob(70, 3)};  // a proposal carries exactly one item
-            break;
-        case Type::verdict:
-            m.id = id;
-            m.code = 8;
-            break;
-        case Type::commit:
-            m.id = id;
-            m.members = {0x0102, 0x2122, 0x7172};
-            break;
-        case Type::abort:
-        case Type::done:
-        case Type::query: m.id = id; break;
-        case Type::outcome:
-            m.id = id;
-            m.code = 3;
-            break;
         case Type::write:
+            m.seq = 0xb1b2b3b4b5b6b7b8ull;
+            m.items = two;
+            break;
         case Type::touches: m.items = two; break;
+        case Type::ack: m.seq = 0xc1c2c3c4c5c6c7c8ull; break;
     }
     return m;
 }
 
 bool same(const rl::Msg& x, const rl::Msg& y) {
-    return x.type == y.type && x.store == y.store && x.id == y.id && x.code == y.code &&
+    return x.type == y.type && x.store == y.store && x.seq == y.seq && x.code == y.code &&
            x.flags == y.flags && x.node == y.node && x.proto == y.proto && x.stores == y.stores &&
            x.generation == y.generation && x.wall_ms == y.wall_ms &&
            x.tolerance_s == y.tolerance_s && x.chunk_bytes == y.chunk_bytes &&
@@ -242,14 +223,13 @@ void every_type() {
 
 void exact_layout() {
     // exact layout of one message, so the encoding is fixed and byte-order independent
-    rl::Msg v;
-    v.type = Type::verdict;
-    v.store = 0x0102;
-    v.id = {0x0a0b0c0d0e0f1011ull, 0x12131415u, 0x1617};
-    v.code = 5;
-    std::string vb;
-    rl::encode(v, vb);
-    CHECK(vb == std::string("\x5b\x01\x02\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x05", 18));
+    rl::Msg a;
+    a.type = Type::ack;
+    a.store = 0x0102;
+    a.seq = 0x0a0b0c0d0e0f1011ull;
+    std::string ab;
+    rl::encode(a, ab);
+    CHECK(ab == std::string("\x63\x01\x02\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11", 11));
 
     // The hand-written hello and the encoder agree on every field's place and width.
     rl::Msg h;
@@ -279,10 +259,11 @@ void exact_layout() {
     rl::Msg w;
     w.type = Type::write;
     w.store = 2;
+    w.seq = 7;
     w.items = {blob(65, 1)};
     std::string wb;
     rl::encode(w, wb);
-    CHECK(wb == std::string(1, static_cast<char>(Type::write)) + be16(2) + be16(1) + be32(65) + blob(65, 1));
+    CHECK(wb == std::string(1, static_cast<char>(Type::write)) + be16(2) + be(7, 8) + be16(1) + be32(65) + blob(65, 1));
 }
 
 void hostile_counts() {
@@ -318,7 +299,7 @@ void hostile_counts() {
     CHECK(!decodes(head + be32(1) + be32(64) + blob(64, 1)));
     CHECK(!decodes(head + be32(1) + be32(0)));
 
-    const std::string whead = std::string(1, static_cast<char>(Type::write)) + be16(0);
+    const std::string whead = std::string(1, static_cast<char>(Type::write)) + be16(0) + be(1, 8);
     CHECK(decodes(whead + be16(1) + item));
     CHECK(!decodes(whead + be16(0xFFFF)));
     CHECK(!decodes(whead + be16(2) + item));
@@ -327,18 +308,14 @@ void hostile_counts() {
     CHECK(!decodes(thead + be32(0xFFFFFFFFu)));
     CHECK(!decodes(thead + be32(2) + item));
 
-    // a view or a voter list longer than the bytes that follow
+    // a view longer than the bytes that follow
     CHECK(!decodes(std::string(1, static_cast<char>(Type::view)) + be16(64)));
     CHECK(!decodes(std::string(1, static_cast<char>(Type::view)) + be16(0xFFFF)));
-    const std::string chead = std::string(1, static_cast<char>(Type::commit)) + be16(0) + std::string(14, '\1');
-    CHECK(decodes(chead + std::string(1, '\0')));
-    CHECK(!decodes(chead + std::string(1, '\x3f')));
-    CHECK(!decodes(chead + std::string(1, '\xff')));
 
     // a failed decode leaves the caller's message as it was
-    rl::Msg kept = sample(Type::verdict);
-    CHECK(!checked(bytes(x), x.size(), big, kept) && same(kept, sample(Type::verdict)));
-    CHECK(!checked(nullptr, 0, big, kept) && same(kept, sample(Type::verdict)));
+    rl::Msg kept = sample(Type::ack);
+    CHECK(!checked(bytes(x), x.size(), big, kept) && same(kept, sample(Type::ack)));
+    CHECK(!checked(nullptr, 0, big, kept) && same(kept, sample(Type::ack)));
     // and a good one replaces every field of it, leaving nothing of the earlier message
     std::string p;
     rl::encode(sample(Type::ping), p);
@@ -382,18 +359,6 @@ void ranges() {
     m.members = {5, 5};
     CHECK(refused(m));
     m.members = {5, 6, 6};
-    CHECK(refused(m));
-
-    m = sample(Type::commit);
-    m.members = ascending(63);
-    CHECK(accepted(m));
-    m.members = ascending(64);
-    CHECK(refused(m));
-    m.members = {};
-    CHECK(accepted(m));
-    m.members = {9, 9};
-    CHECK(refused(m));
-    m.members = {9, 8};
     CHECK(refused(m));
 
     m = sample(Type::view);
@@ -470,41 +435,17 @@ void ranges() {
     CHECK(decodes(end_bytes));
     for (unsigned extra : {0u, 1u, 0x80u}) CHECK(!decodes(end_bytes + static_cast<char>(extra)));
 
-    m = sample(Type::propose);
-    m.code = 0;
-    CHECK(refused(m));
-    m.code = 5;
-    CHECK(refused(m));
-    for (uint8_t kind = 1; kind <= 4; ++kind) {
-        m.code = kind;
-        CHECK(accepted(m));
+    // a sequence number is carried whole, at either end of its range
+    for (Type type : {Type::write, Type::ack}) {
+        for (uint64_t seq : {uint64_t{0}, uint64_t{1}, UINT64_MAX}) {
+            m = sample(type);
+            m.seq = seq;
+            CHECK(accepted(m));
+        }
     }
-    m = sample(Type::propose);
-    m.items.clear();
-    CHECK(refused(m));
-    m.items = {blob(70, 1), blob(70, 2)};
-    CHECK(refused(m));
-    m.items = {blob(64, 1)};
-    CHECK(refused(m));
-    m.items = {blob(65, 1)};
-    CHECK(accepted(m));
-
-    m = sample(Type::verdict);
-    m.code = 9;
-    CHECK(refused(m));
-    for (uint8_t code = 0; code <= 8; ++code) {
-        m.code = code;
-        CHECK(accepted(m));
-    }
-
-    m = sample(Type::outcome);
-    m.code = 0;
-    CHECK(refused(m));
-    m.code = 4;
-    CHECK(refused(m));
-    for (uint8_t code = 1; code <= 3; ++code) {
-        m.code = code;
-        CHECK(accepted(m));
+    {   // an ack is its store and its sequence, and not a byte more or less
+        const std::string ack = std::string(1, static_cast<char>(Type::ack)) + be16(0) + be(5, 8);
+        CHECK(decodes(ack) && !decodes(ack + '\0') && !decodes(ack.substr(0, ack.size() - 1)));
     }
 
     m = sample(Type::rehandshake_ack);
@@ -538,6 +479,11 @@ void ranges() {
     CHECK(decodes(std::string("\x46\x01", 2)) && !decodes(std::string("\x46\x00", 2)));
     // type 86, once xfail, is no type any more
     CHECK(!decodes(std::string("\x56\x00\x00\x00\x00\x00\x01\x01", 8)));
+    // nor are 90 to 94, 96 and 97, once propose, verdict, commit, abort,
+    // done, query and outcome, with the fields any of them had
+    for (int t : {90, 91, 92, 93, 94, 96, 97})
+        for (size_t tail : {size_t{2}, size_t{16}, size_t{17}, size_t{30}, size_t{200}})
+            CHECK(!decodes(std::string(1, static_cast<char>(t)) + std::string(tail, '\1')));
 
     // Left to the receiver, which answers each by rule: any reason of a refusal,
     // and the node number 0 wherever a node number stands.
@@ -550,9 +496,6 @@ void ranges() {
     m.node = 0;
     CHECK(accepted(m));
     m.members = {0, 1, 2};
-    CHECK(accepted(m));
-    m = sample(Type::commit);
-    m.members = {0, 4};
     CHECK(accepted(m));
     m = sample(Type::view);
     m.view = {{0, 1}};
@@ -655,7 +598,7 @@ void memory() {
     const std::string small = items_of(many, rl::min_item);
     const std::string xhead = header(Type::xchunk, 0, 1);
     const std::string thead = std::string(1, static_cast<char>(Type::touches)) + be16(0);
-    const std::string whead = std::string(1, static_cast<char>(Type::write)) + be16(0);
+    const std::string whead = std::string(1, static_cast<char>(Type::write)) + be16(0) + be(1, 8);
     CHECK(within(xhead + be32(many) + small, many, true));
     CHECK(within(thead + be32(many) + small, many, true));
     CHECK(within(whead + be16(many) + small, many, true));
@@ -671,19 +614,6 @@ void memory() {
     CHECK(refused_free(whead + be16(many) + small + '\0'));
     CHECK(refused_free(xhead + be32(1) + items_of(1, 300000) + '\0'));
     CHECK(refused_free(xhead + be32(2) + items_of(1, 300000) + be32(64) + blob(64, 1)));
-    {   // a proposal of an unknown kind, and one followed by a second item
-        rl::Msg bad = sample(Type::propose);
-        bad.items = {blob(300000, 9)};
-        bad.code = 5;
-        std::string frame;
-        rl::encode(bad, frame);
-        CHECK(refused_free(frame));
-        bad.code = 1;
-        bad.items.push_back(blob(70, 1));
-        frame.clear();
-        rl::encode(bad, frame);
-        CHECK(refused_free(frame));
-    }
     {   // lists that are sound until their last entry, and a name with a fault after it
         std::vector<uint16_t> members = ascending(64);
         members[63] = members[62];
@@ -692,13 +622,8 @@ void memory() {
         stores[stores.size() - 2] = '\x01';
         stores[stores.size() - 1] = '\x01';
         CHECK(refused_free(stores));
-        rl::Msg bad = sample(Type::commit);
-        bad.members = ascending(63);
-        bad.members[62] = bad.members[61];
+        rl::Msg bad = sample(Type::view);
         std::string frame;
-        rl::encode(bad, frame);
-        CHECK(refused_free(frame));
-        bad = sample(Type::view);
         bad.view.clear();
         for (uint16_t i = 0; i < 64; ++i) bad.view.push_back({static_cast<uint16_t>(i + 1), 1});
         bad.view[63].second = 8;
@@ -722,11 +647,7 @@ void memory() {
     CHECK(within(xhead + be32(1) + items_of(1, 300000), 1, true));
     CHECK(within(thead + be32(3) + items_of(3, 100000), 3, true));
     CHECK(within(whead + be16(3) + items_of(3, 100000), 3, true));
-    rl::Msg large = sample(Type::propose);
-    large.items = {blob(300000, 9)};
-    std::string proposal;
-    rl::encode(large, proposal);
-    CHECK(within(proposal, 1, true));
+    CHECK(within(whead + be16(1) + items_of(1, 300000), 1, true));
     // a spread of sizes
     for (uint64_t seed = 1; seed <= 50; ++seed) {
         Generator g(seed);
@@ -746,9 +667,6 @@ void memory() {
     CHECK(refused_free(std::string(1, static_cast<char>(Type::view)) + be16(65) + std::string(65 * 3, '\1')));
     CHECK(refused_free(std::string(1, static_cast<char>(Type::view)) + be16(64) + std::string(64 * 3 - 1, '\1')));
     CHECK(refused_free(hello_with_members(65)));
-    const std::string chead = std::string(1, static_cast<char>(Type::commit)) + be16(0) + std::string(14, '\1');
-    CHECK(refused_free(chead + std::string(1, '\x40') + std::string(128, '\1')));
-    CHECK(refused_free(chead + std::string(1, '\x3f') + std::string(125, '\1')));
     // over the frame limit: nothing is read at all
     const std::string full = xhead + be32(many) + small;
     rl::Msg out;
@@ -765,11 +683,6 @@ void memory() {
     rl::encode(m, buf);
     CHECK(within(buf, 0, true));
     CHECK(within(hello_with_members(64), 0, true));
-    m = sample(Type::commit);
-    m.members = ascending(63);
-    buf.clear();
-    rl::encode(m, buf);
-    CHECK(within(buf, 0, true));
     m = sample(Type::store_hello);
     m.name = std::string(64, 'n');
     buf.clear();
