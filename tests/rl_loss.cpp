@@ -197,6 +197,23 @@ void failed_while_running() {
         CHECK(s.state(1, 0) == State::failed && tap.named == 0);
         s.on_frame = nullptr;
     }
+    if (wanted("fail_strict_relink")) {   // the link closed by fail is made again at once, without the back-off
+        SimOptions o = two_stores(true);
+        o.timing.backoff_min = 4000;      // any back-off would wait 2 s or more
+        o.timing.backoff_max = 20000;
+        Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+        fill(s, 1, 3, 1); CHECK(s.settle());
+        const unsigned ups = s.count(1, Event::link_up), frozen1 = count_states(s, 1, State::frozen, 1),
+                       frozen2 = count_states(s, 2, State::frozen, 1);
+        const uint64_t at = s.now_of(1).mono_ms;
+        s.engine(1).fail(0, Cause::deletion_file, s.now_of(1));
+        CHECK(s.run_until([&] { return s.count(1, Event::link_up) == ups + 1 && s.linked(1, 2); }));
+        CHECK(s.now_of(1).mono_ms - at < o.timing.backoff_min / 2);
+        // Both servers' other store took the loss once, froze, and serves again after the merge.
+        CHECK(s.run_until([&] { return s.state(1, 1) == State::serving && s.state(2, 1) == State::serving; }));
+        CHECK(count_states(s, 1, State::frozen, 1) == frozen1 + 1 && count_states(s, 2, State::frozen, 1) == frozen2 + 1);
+        CHECK(s.count(2, Event::peer_lost, 1) >= 1 && same(s, 1, 2, 1) && s.state(1, 0) == State::failed);
+    }
     if (wanted("fail_in_gap")) {   // a fail in a planned gap: the link does not resume, and the peer sees resume_failed
         Sim s(1, two_stores(false)); s.start(1); s.start(2); CHECK(s.settle());
         const unsigned lost = s.count(2, Event::peer_lost, 1);

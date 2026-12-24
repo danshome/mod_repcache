@@ -229,8 +229,11 @@ public:
     // deletion file gives at start: it serves and links nothing, and stays so
     // until the process restarts. Every link to a peer closes as a loss,
     // without a bye, so the peer handles it as any loss in its setting, and
-    // the links made after it send no store hello for this store: the peer
-    // finds it absent. Nothing for a store that is Failed already, or that
+    // is made again at once, without the back-off. The loss is the whole
+    // link's: every other Serving store on both nodes reports peer_lost, and
+    // in the strict setting is Frozen until the relink's merge. The links
+    // made after it send no store hello for this store: the peer finds it
+    // absent. Nothing for a store that is Failed already, or that
     // does not exist. Not to be called from a Host callback.
     void fail(unsigned store, Cause, Now);
     // The planned leave, called once no client is left. From then on submit

@@ -60,12 +60,14 @@ void Impl::fail(size_t store, Cause cause, Now now) {
     s.cause = cause;
     // Every link closes as a loss, without a bye: the peer handles it as any
     // loss in its setting. A link in a planned gap does not resume, because
-    // the hellos of the next link no longer hold this store.
+    // the hellos of the next link no longer hold this store. Every other
+    // store of the link takes that loss too (spec 4.6), so a live link is
+    // made again at once, without the back-off, to keep it short.
     for (Peer& p : peers) {
         if (p.upkeep == Upkeep::gap)
             resume_failed(p, now);
         else if (live(p.phase))
-            drop(p, cause, now);
+            drop(p, cause, now, true);
     }
     unhost(store, cause);
     host.store(static_cast<unsigned>(store), nullptr);

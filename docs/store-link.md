@@ -151,6 +151,13 @@ peer after this server is lost or restarted.
   delete, so applying it late is the safe side. A sync that fails after a
   rewrite or a removal is not an error: at worst a crash brings back entries
   that were already acknowledged.
+- **What that failure costs the other stores.** The link it closes is the
+  link of every store the two servers share, so every other Serving store on
+  both servers reports `peer_lost` once. In the strict setting those stores
+  are Frozen until the relink and its merge finish; the relink is made at
+  once, without the back-off. The delete that tripped the failure is answered
+  `no_room`, and every later read, write and touch of the failed store
+  answers `unavailable`.
 - **A setting or clock change.** A store can also be Failed with cause
   `deletion_file` when a kept entry cannot be put back into the new store
   because a setting changed between restarts: a smaller budget,
