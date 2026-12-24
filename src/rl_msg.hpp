@@ -14,7 +14,7 @@ namespace rl {
 // The first byte of every frame.
 enum class Type : uint8_t {
     hello = 64, refuse, ping, pong, view, bye, rehandshake, rehandshake_ack, key_offer, key_ack,
-    store_hello = 80, store_refuse, store_state, xbegin, xchunk, xend, xfail,
+    store_hello = 80, store_refuse, store_state, xbegin, xchunk, xend,
     propose = 90, verdict, commit, abort, done, write, query, outcome, touches };
 
 constexpr uint16_t protocol = 1;
@@ -28,11 +28,11 @@ struct Msg {
     uint16_t store = 0;                     // every type from 80 up
     rs::Stamp id;                           // propose, verdict, commit, abort, done, query, outcome
     uint8_t code = 0;                       // reason, answer, state, mode, kind, verdict code or outcome code
-    uint8_t flags = 0;                      // hello, store_hello, xend
+    uint8_t flags = 0;                      // hello, store_hello
     uint16_t node = 0, proto = 0, stores = 0;   // hello
     uint64_t generation = 0, wall_ms = 0;   // hello; wall_ms also ping and pong
     uint32_t tolerance_s = 0, chunk_bytes = 0;  // hello
-    uint32_t round = 0;                     // store_hello, xbegin, xchunk, xend, xfail
+    uint32_t round = 0;                     // store_hello, xbegin, xchunk, xend
     uint64_t count = 0;                     // store_hello: records; xend: items sent
     std::vector<uint16_t> members;          // hello: the member list; commit: the voters
     std::vector<std::pair<uint16_t, uint8_t>> view;

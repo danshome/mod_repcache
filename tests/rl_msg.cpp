@@ -51,7 +51,7 @@ const Type all_types[] = {
     Type::hello,       Type::refuse,       Type::ping,        Type::pong,   Type::view,
     Type::bye,         Type::rehandshake,  Type::rehandshake_ack, Type::key_offer, Type::key_ack,
     Type::store_hello, Type::store_refuse, Type::store_state, Type::xbegin, Type::xchunk,
-    Type::xend,        Type::xfail,        Type::propose,     Type::verdict, Type::commit,
+    Type::xend,        Type::propose,     Type::verdict, Type::commit,
     Type::abort,       Type::done,         Type::write,       Type::query,  Type::outcome,
     Type::touches};
 
@@ -105,7 +105,7 @@ rl::Msg sample(Type type) {
             m.name = "sample-store";
             for (size_t i = 0; i < m.shape.size(); ++i) m.shape[i] = 0x9192939495969798ull + i * 0x0101;
             m.code = 2;
-            m.flags = 0x3f;
+            m.flags = 0x03;
             m.count = 0xa1a2a3a4a5a6a7a8ull;
             break;
         case Type::store_refuse: m.code = 8; break;
@@ -121,11 +121,6 @@ rl::Msg sample(Type type) {
         case Type::xend:
             m.round = 0x81828384u;
             m.count = 0xa1a2a3a4a5a6a7a8ull;
-            m.flags = 1;
-            break;
-        case Type::xfail:
-            m.round = 0x81828384u;
-            m.code = 1;
             break;
         case Type::propose:
             m.id = id;
@@ -431,12 +426,16 @@ void ranges() {
         CHECK(accepted(m));
     }
     m = sample(Type::store_hello);
-    m.flags = 0x40;
+    for (int bit = 2; bit < 8; ++bit) {   // seeded and fresh are the only two flags
+        m.flags = static_cast<uint8_t>(1u << bit);
+        CHECK(refused(m));
+    }
+    m.flags = 0x04;
     CHECK(refused(m));
-    m.flags = 0x80;
-    CHECK(refused(m));
-    m.flags = 0;
-    CHECK(accepted(m));
+    for (uint8_t flags = 0; flags <= 3; ++flags) {
+        m.flags = flags;
+        CHECK(accepted(m));
+    }
 
     m = sample(Type::store_refuse);
     m.code = 0;
@@ -464,13 +463,12 @@ void ranges() {
         CHECK(accepted(m));
     }
 
-    m = sample(Type::xend);
-    for (int bit = 1; bit < 8; ++bit) {
-        m.flags = static_cast<uint8_t>(1u << bit);
-        CHECK(refused(m));
-    }
-    m.flags = 0;
-    CHECK(accepted(m));
+    m = sample(Type::xend);   // no flags: one byte more than its fields does not decode
+    std::string end_bytes;
+    rl::encode(m, end_bytes);
+    CHECK(end_bytes == header(Type::xend, 0x0203, 0x81828384u) + be(0xa1a2a3a4a5a6a7a8ull, 8));
+    CHECK(decodes(end_bytes));
+    for (unsigned extra : {0u, 1u, 0x80u}) CHECK(!decodes(end_bytes + static_cast<char>(extra)));
 
     m = sample(Type::propose);
     m.code = 0;
@@ -535,19 +533,11 @@ void ranges() {
         CHECK(accepted(m));
     }
 
-    m = sample(Type::xfail);
-    for (uint8_t reason : {0, 2, 200, 255}) {
-        m.code = reason;
-        CHECK(refused(m));
-    }
-    m.code = 1;
-    CHECK(accepted(m));
-
-    // the same three as bytes on the wire: the reason is the last byte of each
+    // the same two as bytes on the wire: the reason is the last byte of each
     CHECK(decodes(std::string("\x45\x03", 2)) && !decodes(std::string("\x45\x09", 2)));
     CHECK(decodes(std::string("\x46\x01", 2)) && !decodes(std::string("\x46\x00", 2)));
-    CHECK(decodes(std::string("\x56\x00\x00\x00\x00\x00\x01\x01", 8)));
-    CHECK(!decodes(std::string("\x56\x00\x00\x00\x00\x00\x01\xc8", 8)));
+    // type 86, once xfail, is no type any more
+    CHECK(!decodes(std::string("\x56\x00\x00\x00\x00\x00\x01\x01", 8)));
 
     // Left to the receiver, which answers each by rule: any reason of a refusal,
     // and the node number 0 wherever a node number stands.

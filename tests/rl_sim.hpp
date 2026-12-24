@@ -39,6 +39,7 @@
 #include "rl_msg.hpp"
 #include "rs_check.hpp"
 #include "rs_store.hpp"
+#include "rs_wire.hpp"
 
 // A budget of 1 MiB with values up to 4096 bytes, the name as binding.
 inline rl::StoreSpec plain(const std::string& name) {
@@ -222,6 +223,12 @@ public:
     void corrupt_next(unsigned from, unsigned to, rl::Type type) {
         dir(from, to).corrupt.insert(static_cast<uint8_t>(type));
     }
+    // Flips one byte inside the integrity tag of the first item of the next
+    // frame of that type sent from one node to the other. The frame still
+    // decodes; the item fails its check.
+    void corrupt_next_item(unsigned from, unsigned to, rl::Type type) {
+        dir(from, to).damage_tag.insert(static_cast<uint8_t>(type));
+    }
 
     // Hands a raw frame to engine `to` at once, as if `from` had sent it, with
     // no delay. While the engine cannot take a frame it waits, in order, and is
@@ -243,6 +250,22 @@ public:
             now_ = t;
         }
         now_ = end;
+    }
+
+    // Runs until the predicate holds, checked after everything due at each
+    // instant was done. True when it held within the limit.
+    bool run_until(const std::function<bool()>& holds, uint64_t limit_ms = 60000) {
+        const uint64_t end = now_ + limit_ms;
+        for (;;) {
+            pump();
+            if (holds()) return true;
+            const uint64_t t = next_time();
+            if (t > end) {
+                now_ = end;
+                return false;
+            }
+            now_ = t;
+        }
     }
 
     // Runs until, at one instant: no frame is in flight, held back or waiting
@@ -273,6 +296,8 @@ public:
 
     // Virtual mono_ms.
     uint64_t now() const { return now_; }
+    // The time the node's engine is called with now.
+    rl::Now now_of(unsigned node) const { return rl::Now{wall(node), now_}; }
     // The node's wall_ms: wall_base + now() + the node's skew.
     uint64_t wall(unsigned node) const {
         return static_cast<uint64_t>(static_cast<int64_t>(wall_base + now_) + at(node).skew);
@@ -418,7 +443,7 @@ private:
         uint64_t due = 0;
         bool want = false;                       // the sender may have a frame to give
         bool stalled = false;
-        std::set<uint8_t> held, corrupt;
+        std::set<uint8_t> held, corrupt, damage_tag;
         std::deque<std::string> injected;
         std::map<uint8_t, size_t> delivered;
     };
@@ -460,7 +485,6 @@ private:
     Dir& dir(unsigned from, unsigned to) { return pair(from, to).dir[side(from, to)]; }
     const Dir& dir(unsigned from, unsigned to) const { return pair(from, to).dir[side(from, to)]; }
 
-    rl::Now now_of(unsigned node) const { return rl::Now{wall(node), now_}; }
     int64_t seconds(unsigned node) const { return static_cast<int64_t>(wall(node) / 1000); }
     static const unsigned char* bytes(const std::string& s) {
         return reinterpret_cast<const unsigned char*>(s.data());
@@ -619,6 +643,16 @@ private:
             d.corrupt.erase(damaged);
             frame.back() = static_cast<char>(frame.back() ^ 1);
         }
+        const auto tagged = d.damage_tag.find(static_cast<uint8_t>(frame[0]));
+        if (tagged != d.damage_tag.end()) {
+            d.damage_tag.erase(tagged);
+            rl::Msg m;
+            CHECK(rl::decode(bytes(frame), frame.size(), frame.size(), m) && !m.items.empty());
+            // The tag is the last eight bytes of an item.
+            m.items[0].back() = static_cast<char>(m.items[0].back() ^ 1);
+            frame.clear();
+            rl::encode(m, frame);
+        }
         uint64_t delay = p.delay_min;
         if (p.delay_max > p.delay_min) delay += generator_.below(uint64_t{p.delay_max} - p.delay_min + 1);
         d.frame = std::move(frame);
@@ -750,3 +784,87 @@ private:
     std::vector<Node> nodes_;
     std::vector<Pair> pairs_;
 };
+
+// Helpers the engine tests share.
+
+// A freshness horizon of 10 seconds, with timings that still fit under it.
+inline SimOptions short_retention() {
+    SimOptions o;
+    o.stores[0].config.tombstone_seconds = 20;
+    o.stores[0].config.sweep_grace = 1;
+    o.timing.exchange_stall = 2000;
+    o.timing.keepalive = 2000;
+    o.timing.resume_wait = 1000;
+    return o;
+}
+
+// The cause of the node's latest link_down, or none when it saw none.
+inline rl::Cause last_down(const Sim& sim, unsigned node) {
+    rl::Cause cause = rl::Cause::none;
+    for (const Sim::Seen& s : sim.seen(node))
+        if (!s.is_state && s.event == rl::Event::link_down) cause = static_cast<rl::Cause>(s.a);
+    return cause;
+}
+
+// How many of the node's link_down events carried that cause.
+inline unsigned downs(const Sim& sim, unsigned node, rl::Cause cause) {
+    unsigned total = 0;
+    for (const Sim::Seen& s : sim.seen(node))
+        if (!s.is_state && s.event == rl::Event::link_down && static_cast<rl::Cause>(s.a) == cause) ++total;
+    return total;
+}
+
+// The node's latest event of that kind for the store; events of a link name
+// store 0. All zero when there was none.
+inline Sim::Seen last_of(const Sim& sim, unsigned node, rl::Event event, unsigned store = 0) {
+    Sim::Seen found{};
+    for (const Sim::Seen& s : sim.seen(node))
+        if (!s.is_state && s.event == event && s.store == store) found = s;
+    return found;
+}
+
+// The cause of the latest state change of the node's store.
+inline rl::Cause last_cause(const Sim& sim, unsigned node, unsigned store = 0) {
+    rl::Cause cause = rl::Cause::none;
+    for (const Sim::Seen& s : sim.seen(node))
+        if (s.is_state && s.store == store) cause = s.cause;
+    return cause;
+}
+
+// Creates k0 .. k(n-1) in context c with values v0 .. and waits for each.
+inline void fill(Sim& sim, unsigned node, int n, unsigned store = 0) {
+    for (int i = 0; i < n; ++i) {
+        const auto op = sim.create(node, "c", "k" + std::to_string(i), "v" + std::to_string(i), 900, store);
+        CHECK(sim.settle() && op->done && op->result == rl::Result::ok);
+    }
+}
+
+// Creates records in the context until one is refused for want of room. The
+// number stored.
+inline unsigned fill_until_no_room(Sim& sim, unsigned node, const std::string& context, unsigned store = 0) {
+    for (unsigned i = 0; i < 100000; ++i) {
+        const auto op = sim.create(node, context, "f" + std::to_string(i), std::string(1000, 'f'), 900, store);
+        CHECK(op->done);
+        if (op->result == rl::Result::no_room) return i;
+        CHECK(op->result == rl::Result::ok);
+    }
+    CHECK(false);
+    return 0;
+}
+
+// The encodings of every item the node's store holds, sorted.
+inline std::vector<std::string> items_of(Sim& sim, unsigned node, unsigned store = 0) {
+    const std::string binding = sim.spec(node).stores[store].config.binding;
+    std::vector<std::string> items;
+    sim.store(node, store).for_each_item([&](const rs::Item& item) {
+        items.emplace_back();
+        rs::encode(binding, item, items.back());
+    });
+    std::sort(items.begin(), items.end());
+    return items;
+}
+
+// The two nodes' stores hold the same items.
+inline bool same(Sim& sim, unsigned a, unsigned b, unsigned store = 0) {
+    return items_of(sim, a, store) == items_of(sim, b, store);
+}

@@ -26,29 +26,6 @@ void inject(Sim& sim, unsigned from, unsigned to, const std::string& frame) { si
 
 uint64_t wall_of(const Sim& sim, unsigned node) { return sim.wall(node); }
 
-// The cause of the node's latest link_down, or none when it saw none.
-Cause last_down(const Sim& sim, unsigned node) {
-    Cause cause = Cause::none;
-    for (const Sim::Seen& s : sim.seen(node))
-        if (!s.is_state && s.event == Event::link_down) cause = static_cast<Cause>(s.a);
-    return cause;
-}
-
-unsigned downs(const Sim& sim, unsigned node, Cause cause) {
-    unsigned total = 0;
-    for (const Sim::Seen& s : sim.seen(node))
-        if (!s.is_state && s.event == Event::link_down && static_cast<Cause>(s.a) == cause) ++total;
-    return total;
-}
-
-// The node's latest event of that kind.
-Sim::Seen last_of(const Sim& sim, unsigned node, Event event) {
-    Sim::Seen found{};
-    for (const Sim::Seen& s : sim.seen(node))
-        if (!s.is_state && s.event == event) found = s;
-    return found;
-}
-
 // The cause of the node's latest store refusal, or none when it saw none.
 Cause last_store_refusal(const Sim& sim, unsigned node) {
     const Sim::Seen found = last_of(sim, node, Event::store_refused);
@@ -356,7 +333,7 @@ void clocks() {
         CHECK(spent.engine(1).reason(0) == Cause::link_allowance && spent.linked(1, 2) && spent.count(2, Event::link_refused) == 0);
         SimOptions lone; lone.nodes = 1;            // a node that is the only member has no clock to differ from
         Sim a(1, lone); a.edit(1, exact); a.start(1);
-        CHECK(a.state(1) == State::joining && a.engine(1).reason(0) == Cause::start && a.settle());
+        CHECK(a.state(1) == State::serving && a.engine(1).reason(0) == Cause::alone && a.settle());
     }
     {   // a frame that waited in a slow link reads old, and is not taken for a wrong clock
         const auto tight = [](rl::NodeSpec& n) { n.stores[0].config.clock_tolerance = 2; };
@@ -695,8 +672,8 @@ void engine_alone() {
         got = rl::Msg{};
         CHECK(rl::decode(reinterpret_cast<const unsigned char*>(frame.data()), frame.size(), engine.frame_limit(), got));
         CHECK(got.type == rl::Type::store_hello && got.store == 0 && got.round == 1 && got.name == "s");
-        // Joining; not out of step for long, and never exchanged.
-        CHECK(got.code == 1 && got.flags == 0x0a && got.count == 2 && got.shape == rl::shape_of(spec.stores[0].config));
+        // Joining, not held, and not out of step for long.
+        CHECK(got.code == 1 && got.flags == 0x02 && got.count == 2 && got.shape == rl::shape_of(spec.stores[0].config));
         CHECK(!engine.next_frame(2, frame, now));
         // And of its clock: once it has sent nothing for the keepalive time it
         // queues a ping, which carries the time it was queued at.

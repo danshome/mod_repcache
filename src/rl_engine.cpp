@@ -207,10 +207,16 @@ Impl::Impl(NodeSpec given, Host& h, Now now)
         by_wire.push_back(static_cast<int>(i));
         s.links.resize(peers.size());
         s.synced_at.assign(peers.size(), now.mono_ms);
-        s.follow.assign(peers.size(), follow_none);
         s.swept_at = now.mono_ms;
         s.reset_at = now.mono_ms;
         s.wait_until = now.mono_ms + spec.timing.startup_wait;
+        if (peers.empty()) {
+            // The only member has no peer to wait for, or to merge with.
+            s.state = State::serving;
+            s.cause = Cause::alone;
+            s.seeded = true;
+            s.wait_until = never;
+        }
         const uint32_t tolerance = static_cast<uint32_t>(std::min<int64_t>(c.clock_tolerance, UINT32_MAX));
         tolerance_s = any ? std::min(tolerance_s, tolerance) : tolerance;
         any = true;
@@ -284,23 +290,7 @@ void Impl::lose(Peer& p, bool farewell) {
         Hosted& s = stores[static_cast<size_t>(i)];
         // From here on the two stores are no longer in step.
         if (s.links[slot(p)].synced) s.synced_at[slot(p)] = at.mono_ms;
-        parted(s, s.links[slot(p)]);
-        // A copy that was being taken over this link stays a part of one.
-        // The store then holds less than the peers that were to take it
-        // after, so nothing is asked of them any more and their records are
-        // merged again, in a round of their own.
-        const Round& r = s.links[slot(p)].round;
-        if (r.number != 0 && r.mode == Mode::copy && !r.keeper && !r.finished) {
-            for (size_t k = 0; k < peers.size(); ++k) {
-                if (s.follow[k] == follow_none) continue;
-                s.follow[k] = follow_none;
-                s.links[k].reopen = true;
-            }
-        }
         s.links[slot(p)] = StoreLink{};
-        // A copy round the peer was asked for went with the link, and is
-        // asked for again on the next.
-        if (s.follow[slot(p)] == follow_told) s.follow[slot(p)] = follow_due;
     }
     p.owed = 0;
     p.announced = 0;
@@ -467,6 +457,7 @@ Engine::Engine(NodeSpec spec, Host& host, Now now)
     for (size_t i = 0; i < e.stores.size(); ++i) {
         e.host.store(static_cast<unsigned>(i), e.stores[i].store);
         e.host.state(static_cast<unsigned>(i), e.stores[i].state, e.stores[i].cause, 0);
+        if (e.stores[i].state == State::serving) e.host.event(Event::started_empty, static_cast<unsigned>(i), 0, 0, 0);
     }
 }
 
@@ -581,9 +572,6 @@ void Engine::received(uint16_t peer, const unsigned char* frame, size_t length, 
                 break;
             case Type::xend:
                 allowed = e.on_xend(*p, m, now);
-                break;
-            case Type::xfail:
-                allowed = e.on_xfail(*p, m, now);
                 break;
             case Type::write:
                 allowed = e.on_write(*p, m, now);

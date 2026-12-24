@@ -26,9 +26,10 @@ constexpr uint32_t default_tolerance_s = 5;
 constexpr int no_store = -1;
 constexpr uint64_t never = UINT64_MAX;
 
-// The flags of a store hello.
-constexpr uint8_t flag_seeded = 0x01, flag_fresh = 0x02, flag_force = 0x04, flag_never = 0x08,
-                  flag_source = 0x10, flag_tainted = 0x20;
+// The flags of a store hello, the only two. Seeded: the store has been
+// Serving since its rs::Store was last made. Fresh: it has been out of step
+// with the peer for no longer than half the tombstone retention.
+constexpr uint8_t flag_seeded = 0x01, flag_fresh = 0x02;
 
 // Where the link to one peer stands.
 enum class Phase : uint8_t {
@@ -94,8 +95,9 @@ enum class Mode : uint8_t {
 };
 
 // Where this node's stream of a round stands. xbegin is sent at begin, chunks
-// at covers and records, xend at end and xfail at fail.
-enum class Out : uint8_t { idle, begin, covers, records, end, fail, done };
+// at covers, touches and records, xend at end. The side that takes a copy
+// sends its covers only.
+enum class Out : uint8_t { idle, begin, covers, touches, records, end, done };
 
 // One exchange for one store on one link.
 struct Round {
@@ -105,16 +107,10 @@ struct Round {
     uint8_t peer_state = 0, peer_flags = 0;   // what the peer's said
     Mode mode = Mode::unknown;
     bool keeper = false;            // copy: this side keeps its copy
-    bool sourced = false;           // none because this side has a source and the peer's copy is stale
     Out out = Out::idle;
     rs::Cursor cursor;              // where the pass being sent has got to
     uint64_t sent = 0, got = 0;     // items
     bool begin_got = false, end_sent = false, end_got = false;
-    bool provisional_got = false;   // the peer's xend was provisional
-    // A merge found no room, here or on the peer. Each side still sends every
-    // cover it holds and ends its stream with xfail, so the side that keeps
-    // its copy in the round that follows has every delete the other knew.
-    bool failed = false, fail_sent = false, fail_got = false;
     bool finished = false;          // both xend are through and that was reported
     uint64_t in_at = 0;             // mono_ms the peer last sent something of this round
     uint64_t out_at = 0;            // mono_ms this node's stream began
@@ -129,13 +125,7 @@ struct StoreLink {
     uint8_t peer_state = 0;         // the peer's latest: from its store hello or a store_state
     uint8_t peer_flags = 0;         // the flags of the peer's latest store hello
     Round round;                    // the current round
-    bool ended = false;             // an xend has come on this link
-    bool provisional = false;       // this node's latest xend on this link was provisional, or was made so since
-    bool late = false;              // an item from another link was stored while this node's stream was on its way
-    bool revoked = false;           // this node's xend of the round said all was sent, and that no longer holds
-    bool gave = false;              // an item this peer sent over this link is held by the store
     bool reopen = false;            // this node opens the next round as soon as it may
-    bool force = false;             // and its next store hello asks for a copy
     bool synced = false;            // see Hosted::synced_at
 };
 
@@ -149,37 +139,19 @@ struct Hosted {
     std::array<uint64_t, 7> shape{};
     int wire = no_store;                // its position among this node's store hellos
     std::vector<StoreLink> links;       // one for each peer, in the order of Impl::peers
-    bool seeded = false;                // it has been Serving since it was last made empty
-    bool tainted = false;               // unseeded, it merged with a copy that was out of step too long
-    bool exchanged = false;             // a round has completed since the rs::Store was made
+    bool seeded = false;                // held: it has been Serving since its rs::Store was last made
     bool merged = false;                // an item from a peer was stored since the rs::Store was made
     bool sweep_now = false;             // a sweep is due as soon as no round is open
     uint64_t swept_at = 0;              // mono_ms of the last sweep
     uint64_t reset_at = 0;              // mono_ms the rs::Store was made
     uint64_t thawed_at = 0;             // mono_ms the store last left Frozen
     uint64_t wait_until = never;        // mono_ms the startup wait ends, while that is still ahead
-    // The mono_ms at which a link was first lost that had brought the store
-    // items, while no round has completed since the rs::Store was made;
-    // never otherwise. From then on the store holds a part of a peer's copy
-    // that nothing keeps in step.
-    uint64_t adrift_at = never;
     // For each peer: while the link's `synced` is set, the two stores are in
     // step (the link is up, neither is Frozen and the current round has both
     // xend through); otherwise the mono_ms that last held, or the engine's
-    // start when it never did.
+    // start when it never did. Taking a copy sets it to that moment.
     std::vector<uint64_t> synced_at;
-    // For each peer: whether it has still to take this store's copy, because
-    // it was in step with a served copy this store gave up for another
-    // peer's. What it holds is of the copy given up, so until it has begun
-    // to take the new one the records it streams are passed over. It
-    // outlasts the link.
-    std::vector<uint8_t> follow;
 };
-
-// The values of Hosted::follow.
-constexpr uint8_t follow_none = 0;   // nothing is asked of the peer
-constexpr uint8_t follow_due = 1;    // it is asked for a copy round as soon as this store is Serving
-constexpr uint8_t follow_told = 2;   // this node's store hello of that round is sent
 
 struct Impl {
     Impl(NodeSpec, Host&, Now);
@@ -259,31 +231,27 @@ struct Impl {
     // This node's store for a frame that names one of the peer's by its
     // position, or no_store when the two do not exchange it on this link.
     int exchanged_store(const Peer&, const Msg&) const;
-    // How long the store has been out of step with the peer, in ms.
+    // How long the store has been out of step with the peer, in ms: from the
+    // later of the last moment the two were in step and the moment the
+    // rs::Store was made.
     uint64_t gap(const Hosted&, const Peer&) const;
-    uint8_t flags_of(size_t store, const Peer&, bool force) const;
+    uint8_t flags_of(size_t store, const Peer&) const;
     // Opens the next round with the peer by sending this node's store hello
     // of it. False when the link was dropped instead.
     bool start_round(size_t store, Peer&, Now);
     // Queues this node's store hello of the link's current round. False when
     // it could not be charged and the link was dropped.
-    bool send_store_hello(size_t store, Peer&, bool force, Now);
+    bool send_store_hello(size_t store, Peer&, Now);
     // The peer's store hello of the current round has come.
     void got_hello(size_t store, Peer&, const Msg&, Now);
     // Both store hellos of the round are known: decides how it is run and
     // begins this node's part of it.
     void begin_round(size_t store, Peer&, Now);
-    // The store gives up what it holds for the peer's copy.
+    // The store gives up what it holds for the peer's copy, all but its
+    // deletes that are still in force.
     void discard_copy(size_t store, Peer&, Now);
     // Forgets the round and everything else of the store on this link.
     void forget(size_t store, Peer&);
-    // The store's link to a peer is about to be forgotten: notes the time if
-    // that leaves the store with a part of a copy and no completed round.
-    void parted(Hosted&, const StoreLink&);
-    // The store has completed no round, and the part of a peer's copy it
-    // holds has been out of step for longer than half the tombstone
-    // retention: it may hold records whose deletes the peer has forgotten.
-    bool adrift(size_t store, Now) const;
     // Whether the store's link allowance has room for a store hello now.
     bool hello_fits(size_t store) const;
     // These return false for a frame that is not allowed where it came.
@@ -292,30 +260,18 @@ struct Impl {
     bool on_xbegin(Peer&, const Msg&, Now);
     bool on_xchunk(Peer&, const Msg&, Now);
     bool on_xend(Peer&, const Msg&, Now);
-    bool on_xfail(Peer&, const Msg&, Now);
     bool on_write(Peer&, const Msg&, Now);
-    // Merges items a peer sent, in a stream or as a write. False when one of
-    // them made this node drop the link.
-    bool merge_items(size_t store, Peer&, const std::vector<std::string>& items, bool stream, Now);
-    // A merge of the round found no room, on this side when `here`.
-    void fail_round(size_t store, Peer&, bool here, Now);
+    // Merges items a peer sent, in a stream or as a write. With `covers_only`
+    // records and touches are passed over, or, in a stream, drop the link.
+    // False when an item made this node drop the link.
+    bool merge_items(size_t store, Peer&, const std::vector<std::string>& items, bool stream, bool covers_only,
+                     Now);
     // Reports the round once both xend are through.
     void finish(size_t store, Peer&, Now);
     // The peer has sent something of the round.
     void heard(Peer&, Round&, Now);
-    // Whether this node's next store hello to the peer asks for a copy. The
-    // answer is taken: what was noted for the link is cleared.
-    bool take_force(size_t store, const Peer&);
-    // The store is taking a peer's copy in a round that is still open.
-    bool taking(const Hosted&) const;
-    // A Joining store has stored an item that came from this peer: the
-    // streams it sent to its other peers that do not serve lack it.
-    void stored_from(size_t store, const Peer&);
     // The next frame the store has for the peer beside what is queued.
     bool store_frame(size_t store, Peer&, std::string& out, Now);
-    // Whether the store's xend to this peer would have to be provisional:
-    // some other link may still bring it something.
-    bool awaiting_other(size_t store, const Peer&) const;
     bool any_open(const Hosted&) const;
     void set_state(size_t store, State, Cause, Now);
     // Makes a Joining store Serving when the rules allow. True when it did.

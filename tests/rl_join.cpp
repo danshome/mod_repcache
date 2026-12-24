@@ -18,37 +18,6 @@ using rl::Cause;
 using rl::Event;
 using rl::State;
 
-// The cause of the node's latest link_down, or none when it saw none.
-Cause last_down(const Sim& sim, unsigned node) {
-    Cause cause = Cause::none;
-    for (const Sim::Seen& s : sim.seen(node))
-        if (!s.is_state && s.event == Event::link_down) cause = static_cast<Cause>(s.a);
-    return cause;
-}
-
-unsigned downs(const Sim& sim, unsigned node, Cause cause) {
-    unsigned total = 0;
-    for (const Sim::Seen& s : sim.seen(node))
-        if (!s.is_state && s.event == Event::link_down && static_cast<Cause>(s.a) == cause) ++total;
-    return total;
-}
-
-// The node's latest event of that kind for store 0.
-Sim::Seen last_of(const Sim& sim, unsigned node, Event event) {
-    Sim::Seen found{};
-    for (const Sim::Seen& s : sim.seen(node))
-        if (!s.is_state && s.event == event && s.store == 0) found = s;
-    return found;
-}
-
-// The cause of the latest state change of the node's store.
-Cause last_cause(const Sim& sim, unsigned node, unsigned store = 0) {
-    Cause cause = Cause::none;
-    for (const Sim::Seen& s : sim.seen(node))
-        if (s.is_state && s.store == store) cause = s.cause;
-    return cause;
-}
-
 // Every state the node's first store was reported in, oldest first.
 std::vector<State> states_of(const Sim& sim, unsigned node) {
     std::vector<State> states;
@@ -104,41 +73,6 @@ bool sweep_right_after_end(const Sim& sim, unsigned node) {
         if (!swept) return false;
     }
     return ends > 0;
-}
-
-// Creates k0 .. k(n-1) in context c with values v0 .. and waits for each.
-void fill(Sim& sim, unsigned node, int n, unsigned store = 0) {
-    for (int i = 0; i < n; ++i) {
-        const auto op = sim.create(node, "c", "k" + std::to_string(i), "v" + std::to_string(i), 900, store);
-        CHECK(sim.settle() && op->done && op->result == rl::Result::ok);
-    }
-}
-
-std::vector<std::string> items_of(Sim& sim, unsigned node, unsigned store = 0) {
-    const std::string binding = sim.spec(node).stores[store].config.binding;
-    std::vector<std::string> items;
-    sim.store(node, store).for_each_item([&](const rs::Item& item) {
-        items.emplace_back();
-        rs::encode(binding, item, items.back());
-    });
-    std::sort(items.begin(), items.end());
-    return items;
-}
-
-// The two stores hold the same items.
-bool same(Sim& sim, unsigned a, unsigned b, unsigned store = 0) {
-    return items_of(sim, a, store) == items_of(sim, b, store);
-}
-
-// A freshness horizon of 10 seconds, with timings that still fit under it.
-SimOptions short_retention() {
-    SimOptions o;
-    o.stores[0].config.tombstone_seconds = 20;
-    o.stores[0].config.sweep_grace = 1;
-    o.timing.exchange_stall = 2000;
-    o.timing.keepalive = 2000;
-    o.timing.resume_wait = 1000;
-    return o;
 }
 
 // Node 1 creates keys, while nothing is taken from it for node 2, until one
@@ -213,7 +147,7 @@ struct Solo {
         m.stores = 1;
         return m;
     }
-    rl::Msg store_hello(uint32_t round, uint8_t state = 1, uint8_t flags = 0x0a) const {
+    rl::Msg store_hello(uint32_t round, uint8_t state = 1, uint8_t flags = 0x02) const {
         rl::Msg m;
         m.type = rl::Type::store_hello;
         m.round = round;
@@ -225,7 +159,7 @@ struct Solo {
     }
     // The link is brought up and both hellos and both store hellos of round
     // 1 cross. What the engine sent is thrown away.
-    void link(uint8_t state = 1, uint8_t flags = 0x0a) {
+    void link(uint8_t state = 1, uint8_t flags = 0x02) {
         engine().link_up(2, now());
         hand(hello());
         hand(store_hello(1, state, flags));
@@ -253,6 +187,18 @@ struct Solo {
         item.stamp = rs::Stamp{s.wall(1) + ahead_ms, 0, 2};
         item.incarnation = item.stamp;
         item.expires = static_cast<int64_t>(s.wall(1) / 1000) + 600;
+        std::string out;
+        rs::encode(s.spec(1).stores[0].config.binding, item, out);
+        return out;
+    }
+    // A record tombstone as node 2 would have written it now.
+    std::string tombstone(const std::string& key) const {
+        rs::Item item;
+        item.kind = rs::Item::tombstone;
+        item.context = "c";
+        item.key = key;
+        item.stamp = rs::Stamp{s.wall(1), 0, 2};
+        item.keep_until = static_cast<int64_t>(s.wall(1) / 1000) + 600;
         std::string out;
         rs::encode(s.spec(1).stores[0].config.binding, item, out);
         return out;
@@ -303,25 +249,16 @@ void starting() {
         Sim gone(1, {}); gone.start(1); gone.start(2); gone.run(0); gone.kill(2); gone.run(120000);
         CHECK(gone.state(1) == State::joining);                            // nor is one that was there and went
     }
-    {   // a node that is the only member waits as long, and then serves
+    {   // a node that is the only member serves at once, with cause alone; Strict needs two members
         SimOptions lone; lone.nodes = 1;
-        Sim s(1, lone); s.start(1); s.run(29999); CHECK(s.state(1) == State::joining && s.settle());
-        s.run(1); CHECK(s.state(1) == State::serving && last_cause(s, 1) == Cause::alone);
-    }
-    {   // three nodes, all down: all three serve an empty store, each merged with both others
-        SimOptions o; o.nodes = 3; Sim s(1, o); s.start(1); s.start(2); s.start(3); CHECK(s.settle() && s.now() < 1000);
-        for (unsigned n : {1u, 2u, 3u}) {
-            CHECK(s.state(n) == State::serving && last_cause(s, n) == Cause::quorum && s.count(n, Event::started_empty) == 1);
-            CHECK(s.count(n, Event::link_down) == 0 && s.count(n, Event::dropped_frame) == 0);
-        }
-        auto w = s.create(2, "c", "k", "v"); CHECK(s.settle() && w->result == rl::Result::ok);
-        CHECK(s.read(1, "c", "k").value == "v" && s.read(3, "c", "k").value == "v" && same(s, 1, 2) && same(s, 1, 3));
-    }
-    {   // three nodes of which two are up: a majority, and still they wait for the third, which may hold more
-        SimOptions o; o.nodes = 3; Sim s(1, o); s.start(1); s.start(2); s.run(29000);
-        CHECK(s.linked(1, 2) && s.state(1) == State::joining && s.state(2) == State::joining);
-        s.run(2000); CHECK(s.state(1) == State::serving && s.state(2) == State::serving && last_cause(s, 1) == Cause::quorum);
-        Sim one(1, o); one.start(1); one.run(120000); CHECK(one.state(1) == State::joining);   // one of three is no majority
+        Sim s(1, lone); s.start(1);
+        CHECK(s.state(1) == State::serving && last_cause(s, 1) == Cause::alone && s.count(1, Event::started_empty) == 1);
+        CHECK(states_of(s, 1) == std::vector<State>({State::serving}) && s.engine(1).reason(0) == Cause::alone);
+        auto w = s.create(1, "c", "k", "v"); CHECK(s.settle() && s.now() == 0 && w->result == rl::Result::ok);
+        CHECK(s.read(1, "c", "k").value == "v");
+        lone.strict = true;
+        Sim st(1, lone); st.start(1);
+        CHECK(st.state(1) == State::failed && st.engine(1).reason(0) == Cause::config);
     }
 }
 
@@ -450,269 +387,80 @@ void splits() {
             CHECK(last_of(s, 1, Event::exchange_begin).b == (merged ? 1u : 2u) && last_of(s, 2, Event::exchange_begin).b == (merged ? 1u : 3u));
         }
     }
-    {   // a part of a peer's copy, left by a round that was cut short and then out of step for longer than the horizon, is given up for that copy
-        for (int variant = 0; variant < 4; ++variant) {
-            const bool served = (variant & 1) != 0;  // the node with the part served alone before, or never served
-            const bool lasting = (variant & 2) == 0; // the two are apart for longer than the horizon, or not
-            SimOptions o = short_retention(); o.chunk_bytes = 1024; o.stores[0].config.max_lifetime = 15;
-            Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
-            for (int i = 0; i < 200; ++i) s.create(2, "c", "k" + std::to_string(i), "v" + std::to_string(i), 15);
-            CHECK(s.settle() && s.store(1).records() == 200);
-            s.kill(1); s.cut(1, 2); s.start(1);
-            if (served) {
-                for (int i = 0; i < 7; ++i) { s.run(4500); CHECK(s.touch(2, "c", 15) == rl::Result::ok); }
-                CHECK(s.state(1) == State::serving && s.count(1, Event::started_empty) == 1);
-            }
-            s.delay(1, 2, 3, 3); s.heal(1, 2); s.run(40); s.cut(1, 2);   // the round is cut short
-            const uint64_t part = s.store(1).records();
-            CHECK(part > 20 && part < 200 && s.count(1, Event::exchange_end) == 0 && s.count(1, Event::copy_discarded) == 0);
-            std::string key;                        // a record of node 2's that node 1 now holds
-            s.store(1).for_each_item([&](const rs::Item& item) {
-                if (item.kind == rs::Item::record && key.empty()) key = item.key;
-            });
-            CHECK(!key.empty() && s.remove(2, "c", key)->result == rl::Result::ok);
-            for (int i = 0; i < (lasting ? 10 : 1); ++i) {   // both keep what they hold alive; node 2 forgets the delete, or still knows of it
-                s.run(4500);
-                CHECK(s.touch(2, "c", 15) == rl::Result::ok && s.touch(1, "c", 15) == (served ? rl::Result::ok : rl::Result::unavailable));
-            }
-            CHECK((s.store(2).tombstone_count() == 0) == lasting);
-            CHECK(s.state(1) == (served ? State::serving : State::joining));
-            if (served) CHECK(s.read(1, "c", key).result == rl::Result::ok);   // merged as it stands, the record would be back on both
-            s.delay(1, 2, 1, 1); s.heal(1, 2); CHECK(s.settle());
-            CHECK(s.read(1, "c", key).result == rl::Result::missing && s.read(2, "c", key).result == rl::Result::missing);
-            CHECK(s.state(1) == State::serving && s.state(2) == State::serving && same(s, 1, 2));
-            CHECK(s.read(1, "c", "k199").value == "v199" || key == "k199");
-            CHECK(s.count(2, Event::copy_discarded) == 0 && count_states(s, 2, State::joining) == 1);   // node 2 kept its copy and served throughout
-            CHECK(s.count(1, Event::copy_discarded) == (lasting ? 1u : 0u));
-            if (lasting) CHECK(last_of(s, 1, Event::copy_discarded).peer == 2);
-            if (lasting && served) CHECK(last_of(s, 1, Event::copy_discarded).a == part);
-            CHECK(last_cause(s, 1) == (served && !lasting ? Cause::alone : Cause::merged));
-            CHECK(s.store(2).records() == s.store(1).records() && s.store(1).records() == 199);
-            bool left = false;                      // a node that served says that it no longer does while it starts again
-            for (const Sim::Seen& seen : s.seen(1)) left = left || (seen.is_state && seen.cause == Cause::stale_copy);
-            CHECK(left == (served && lasting));
-        }
-    }
-    {   // a node that starts alone and empty never makes its peer discard a long-lived copy
-        Sim s(1, short_retention()); s.start(1); s.start(2); s.settle(); fill(s, 2, 50);
-        s.kill(1); s.cut(1, 2); s.run(15000); s.start(1); s.run(31000);    // past H; node 1 serves alone and empty
-        CHECK(s.state(1) == State::serving && s.count(1, Event::started_empty) == 1);
-        s.heal(1, 2); CHECK(s.settle());
-        CHECK(s.count(1, Event::copy_discarded) + s.count(2, Event::copy_discarded) == 0);
-        CHECK(s.store(2).records() == 50 && same(s, 1, 2) && s.read(1, "c", "k7").value == "v7");
-    }
-    {   // a merge whose union does not fit: the round fails, a copy follows, and what one side deleted stays deleted
-        for (uint64_t seed = 1; seed <= 20; ++seed) {
-            SimOptions o; o.chunk_bytes = 1024; o.stores[0].config.budget = 16384;
-            Sim s(seed, o); s.start(1); s.start(2); s.settle();
-            auto shared = s.create(1, "c", "shared", "v"); CHECK(s.settle() && shared->result == rl::Result::ok);
-            for (int i = 0; i < 30; ++i) s.create(1, "c", "s" + std::to_string(i), "v");   // more deletes than one chunk carries
-            CHECK(s.settle() && s.store(2).records() == 31);
-            s.cut(1, 2); s.run(100);
-            CHECK(s.remove(2, "c", "shared")->result == rl::Result::ok);
-            for (int i = 0; i < 30; ++i) CHECK(s.remove(2, "c", "s" + std::to_string(i))->result == rl::Result::ok);
-            unsigned kept = 0;
-            for (int i = 0; i < 1000; ++i) {
-                const std::string key = std::to_string(i);
-                if (s.create(1, "c", "a" + key, std::string(200, 'a'))->result == rl::Result::ok) ++kept;
-                s.create(2, "c", "b" + key, std::string(200, 'b'));
-            }
-            CHECK(kept > 10 && kept < 100 && s.read(1, "c", "shared").value == "v");
-            if (seed > 1) s.delay(1, 2, 1, 1 + static_cast<uint32_t>(seed));   // the two streams cross in every order
-            s.heal(1, 2); CHECK(s.settle());
-            CHECK(s.count(1, Event::exchange_failed) + s.count(2, Event::exchange_failed) >= 1);
-            CHECK(s.count(2, Event::copy_discarded) == 1 && s.count(1, Event::copy_discarded) == 0 && same(s, 1, 2));
-            CHECK(s.read(1, "c", "shared").result == rl::Result::missing && s.read(2, "c", "shared").result == rl::Result::missing);
-            for (int i = 0; i < 30; ++i) {
-                const std::string key = "s" + std::to_string(i);
-                CHECK(s.read(1, "c", key).result == rl::Result::missing && s.read(2, "c", key).result == rl::Result::missing);
-            }
-            CHECK(s.frames(2, 1, rl::Type::xfail) + s.frames(1, 2, rl::Type::xfail) >= 1);
-            CHECK(s.read(2, "c", "a0").value == std::string(200, 'a'));
-            // Node 1 lost nothing but what was deleted, and took at most what the deletes made room for.
-            CHECK(s.store(1).records() >= kept && s.store(1).records() <= kept + 8 && s.store(2).records() == s.store(1).records());
-            CHECK(s.state(1) == State::serving && s.state(2) == State::serving);
-            CHECK(last_of(s, 1, Event::exchange_end).b == 2 && last_of(s, 2, Event::exchange_end).b == 3);
-            CHECK(count_states(s, 1, State::joining) == 1 && s.count(1, Event::link_down) == 1);   // the cut, and nothing since
-        }
-    }
-    {   // what the side that takes a copy wrote before it learned so: on both nodes or on neither
-        unsigned tried = 0, kept = 0, given_up = 0;
-        for (uint64_t after = 20; after <= 45; ++after) {
-            SimOptions o; o.chunk_bytes = 1024; o.stores[0].config.budget = 16384;
-            Sim s(1, o); s.start(1); s.start(2); s.settle();
-            s.create(1, "c", "both", "v1"); CHECK(s.settle());
-            s.cut(1, 2); s.run(100);
-            for (int i = 0; i < 1000; ++i) {
-                const std::string key = std::to_string(i);
-                s.create(1, "c", "a" + key, std::string(200, 'a'));
-                s.create(2, "c", "b" + key, std::string(200, 'b'));
-            }
+    {   // what the side that takes a copy writes before it learns so is on neither node, except its deletes, on both
+        unsigned tried = 0;
+        for (uint64_t after = 1; after <= 20; ++after) {
+            Sim s(1, short_retention()); s.start(1); s.start(2); CHECK(s.settle());
+            s.create(1, "c", "both", "v1"); s.create(1, "c", "gone", "v"); CHECK(s.settle());
+            s.cut(1, 2); s.run(15000);              // past the horizon: node 2, the higher, takes node 1's copy
             s.delay(1, 2, 5, 5); s.heal(1, 2); s.run(after);
             if (s.state(2) != State::serving || s.count(2, Event::copy_discarded) != 0) continue;
             ++tried;
-            const auto w = s.update(2, "c", "both", "v2");                 // node 2 still serves and says ok
-            CHECK(w->done && w->result == rl::Result::ok && w->version == 2);
-            s.hold_type(2, 1, rl::Type::write, true); s.run(400);          // node 1's stream is past the key when it comes
-            s.hold_type(2, 1, rl::Type::write, false);
-            CHECK(s.settle()); s.run(20000);
-            const rl::Read r1 = s.read(1, "c", "both"), r2 = s.read(2, "c", "both");
+            const auto u = s.update(2, "c", "both", "v2"), r = s.remove(2, "c", "gone");   // node 2 still serves and says ok
+            CHECK(u->done && u->result == rl::Result::ok && r->done && r->result == rl::Result::ok);
+            CHECK(s.settle());
             CHECK(s.state(1) == State::serving && s.state(2) == State::serving && s.count(2, Event::copy_discarded) == 1);
-            CHECK(r1.result == rl::Result::ok && r2.result == rl::Result::ok && r1.value == r2.value && r1.version == r2.version);
+            CHECK(s.read(1, "c", "both").value == "v1" && s.read(2, "c", "both").value == "v1");
+            CHECK(s.read(1, "c", "gone").result == rl::Result::missing && s.read(2, "c", "gone").result == rl::Result::missing);
             CHECK(same(s, 1, 2) && s.count(1, Event::link_down) == 1 && s.count(2, Event::link_down) == 1);
-            if (r1.value == "v2") ++kept; else ++given_up;
         }
-        CHECK(tried >= 10 && kept >= 1 && given_up >= 1);                   // both sides of the moment were met
+        CHECK(tried >= 3);
     }
 }
 
-void three_nodes() {
-    {   // three nodes: two restart together and find each other first; neither starts empty while the third holds the data
-        SimOptions o; o.nodes = 3; Sim s(1, o); s.start(1); s.start(2); s.start(3); s.settle(); fill(s, 1, 50);
-        s.kill(2); s.kill(3); s.cut(1, 2); s.cut(1, 3); s.start(2); s.start(3); s.run(2000);
-        CHECK(s.linked(2, 3) && s.state(2) == State::joining && s.state(3) == State::joining);
-        s.heal(1, 2); s.heal(1, 3); CHECK(s.settle());
-        for (unsigned n : {2u, 3u})
-            CHECK(s.state(n) == State::serving && s.count(n, Event::recovered) == 1 && s.count(n, Event::started_empty) == 0 && same(s, 1, n));
-        CHECK(states_of(s, 1) == std::vector<State>({State::joining, State::serving}));
+// Rounds between two servers: the round table, taking a copy, and items a
+// store does not take.
+void rounds() {
+    {   // restart: the returning node takes the serving node's copy and keeps nothing else
+        Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle()); fill(s, 1, 50);
+        s.kill(2); s.start(2); CHECK(s.settle());
+        CHECK(last_of(s, 2, Event::exchange_begin).b == 3 && last_of(s, 1, Event::exchange_begin).b == 2);
+        CHECK(s.state(2) == State::serving && last_cause(s, 2) == Cause::merged && last_of(s, 2, Event::recovered).a == 50 && same(s, 1, 2));
     }
-    {   // three nodes: a joiner that reaches only another joiner waits for that one to finish
-        SimOptions o; o.nodes = 3; Sim s(1, o); s.start(1); s.start(2); s.start(3); s.settle(); fill(s, 1, 50);
-        s.kill(2); s.kill(3); s.cut(1, 2); s.delay(1, 3, 200, 200); s.start(2); s.start(3); s.run(150);
-        CHECK(s.state(2) == State::joining);                               // has 3's provisional stream only
-        CHECK(s.settle() && s.state(2) == State::serving && same(s, 1, 2) && same(s, 1, 3));
-        CHECK(s.count(2, Event::exchange_end) == 2 && last_cause(s, 2) == Cause::merged && s.store(2).records() == 50);
+    {   // short split: a merge, deletes and writes of both sides on both
+        Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle()); fill(s, 1, 3);   // k0 k1 k2
+        s.cut(1, 2); s.remove(2, "c", "k0"); s.update(1, "c", "k1", "v2"); s.create(2, "c", "n", "v"); s.run(2000); s.heal(1, 2); CHECK(s.settle());
+        CHECK(last_of(s, 1, Event::exchange_begin).b == 1 && s.read(1, "c", "k0").result == rl::Result::missing && s.read(2, "c", "k1").value == "v2");
+        CHECK(s.read(1, "c", "n").result == rl::Result::ok && same(s, 1, 2));
     }
-    {   // a joiner kept from serving by a member that refuses the store is sent what the serving node writes meanwhile
-        SimOptions o; o.nodes = 3; Sim s(1, o);
-        s.edit(3, [](rl::NodeSpec& n) { n.stores[0].config.binding = "other"; });
-        s.start(1); s.start(2); s.run(31000);
-        CHECK(s.state(1) == State::serving && s.state(2) == State::serving);
-        s.kill(2); s.run(100); s.start(3); s.run(1000); s.start(2); s.run(2000);
-        CHECK(s.state(2) == State::joining && s.linked(1, 2) && s.linked(2, 3) && s.count(2, Event::exchange_end) == 1);
-        CHECK(s.engine(2).reason(0) == Cause::shape_binding && s.engine(1).idle());   // its round with node 1 is long over
-        auto w = s.create(1, "c", "k", "v"); s.run(2000);
-        CHECK(w->result == rl::Result::ok && s.frames(1, 2, rl::Type::write) == 1 && s.state(2) == State::joining);
-        CHECK(s.read(2, "c", "k").result == rl::Result::unavailable && s.count(2, Event::exchange_end) == 1);
-        s.kill(3); s.run(5000);
-        CHECK(s.state(2) == State::serving && last_cause(s, 2) == Cause::merged && s.read(2, "c", "k").value == "v" && same(s, 1, 2));
+    {   // long split: the lower node keeps, the taker's deletes hold on both, its other writes are given up
+        Sim s(1, short_retention()); s.start(1); s.start(2); CHECK(s.settle());
+        s.create(1, "c", "a", "v"); s.create(1, "c", "b", "v"); s.create(1, "c", "keep", "v"); CHECK(s.settle());
+        s.cut(1, 2); s.remove(1, "c", "a"); s.remove(2, "c", "b"); s.create(2, "c", "d", "v"); s.run(15000); s.heal(1, 2); CHECK(s.settle());
+        CHECK(last_of(s, 2, Event::exchange_begin).b == 3 && s.count(2, Event::copy_discarded) == 1 && s.count(1, Event::copy_discarded) == 0);
+        for (unsigned n : {1u, 2u}) CHECK(s.read(n, "c", "a").result == rl::Result::missing && s.read(n, "c", "b").result == rl::Result::missing &&
+                                          s.read(n, "c", "d").result == rl::Result::missing && s.read(n, "c", "keep").result == rl::Result::ok);
+        CHECK(same(s, 1, 2));
     }
-    {   // nor is it missed because another serving node's stream to the joiner is still on its way
-        SimOptions o; o.nodes = 3; o.chunk_bytes = 1024;
-        Sim s(1, o); s.start(1); s.start(2); s.start(3); s.settle(); fill(s, 1, 200);
-        s.kill(2); s.run(100); s.delay(2, 3, 20, 20);                       // node 3's stream takes some hundred milliseconds
-        const uint64_t restart = s.now(); const size_t chunks = s.frames(3, 2, rl::Type::xchunk);
-        const size_t written = s.frames(1, 2, rl::Type::write);
-        s.start(2);
-        for (int ms = 0; s.frames(3, 2, rl::Type::xchunk) < chunks + 6; ++ms) { CHECK(ms < 5000); s.run(1); }   // and is about half through
-        unsigned ended = 0;                         // node 1's round with node 2 is over by now
-        for (const Sim::Seen& e : s.seen(1))
-            if (!e.is_state && e.event == Event::exchange_end && e.peer == 2 && e.at >= restart) ++ended;
-        CHECK(ended == 1 && s.state(2) == State::joining && s.count(2, Event::exchange_end) == 1);
-        std::vector<std::shared_ptr<Sim::Op>> writes;
-        for (int i = 0; i < 20; ++i) writes.push_back(s.update(1, "c", "k" + std::to_string(i), "changed"));
-        for (int i = 20; i < 40; ++i) writes.push_back(s.remove(1, "c", "k" + std::to_string(i)));
-        for (int i = 0; i < 20; ++i) writes.push_back(s.create(1, "c", "late" + std::to_string(i), "x"));
-        CHECK(s.settle()); s.run(20000);
-        for (const auto& w : writes) CHECK(w->done && w->result == rl::Result::ok);
-        for (unsigned n : {2u, 3u}) {
-            CHECK(s.state(n) == State::serving && same(s, 1, n) && s.store(n).records() == 200);
-            for (int i = 0; i < 20; ++i) {
-                CHECK(s.read(n, "c", "k" + std::to_string(i)).value == "changed");
-                CHECK(s.read(n, "c", "k" + std::to_string(20 + i)).result == rl::Result::missing);
-                CHECK(s.read(n, "c", "late" + std::to_string(i)).value == "x");
-            }
-        }
-        // Each write went to the joiner as it was made; its first round with
-        // node 1 was provisional and was run again after node 3's stream.
-        CHECK(s.frames(1, 2, rl::Type::write) == written + 60 && s.count(2, Event::exchange_end) == 3);
+    {   // the old Task 4 finding: a first round cut short, a remove, a long wait: the removed record never returns
+        Sim s(1, short_retention()); s.cut(1, 2); s.start(1); s.start(2); s.run(31000); fill(s, 1, 200);
+        s.hold_type(1, 2, rl::Type::xend, true); s.heal(1, 2); CHECK(s.run_until([&] { return s.store(2).records() >= 50; })); s.cut(1, 2); s.hold_type(1, 2, rl::Type::xend, false);
+        s.remove(1, "c", "k0"); s.run(45000); s.heal(1, 2); CHECK(s.settle());
+        CHECK(s.read(1, "c", "k0").result == rl::Result::missing && s.read(2, "c", "k0").result == rl::Result::missing && same(s, 1, 2));
     }
-    {   // two restart and end their round with each other before one of them reaches the node that holds the data
-        SimOptions o; o.nodes = 3; Sim s(1, o); s.start(1); s.start(2); s.start(3); s.settle(); fill(s, 1, 50);
-        s.kill(2); s.kill(3); s.cut(1, 2); s.cut(1, 3); s.start(2); s.start(3); s.run(2000);
-        CHECK(s.linked(2, 3) && s.state(2) == State::joining && s.state(3) == State::joining);
-        CHECK(s.engine(2).idle() && s.engine(3).idle() && s.count(3, Event::exchange_end) == 1);   // that round is over
-        s.heal(1, 2);                               // node 3 still cannot reach node 1
-        CHECK(s.settle() && !s.linked(1, 3) && s.state(2) == State::serving && s.state(3) == State::serving);
-        CHECK(s.count(3, Event::started_empty) == 0 && s.count(3, Event::recovered) == 1 && recovered_records(s, 3) == 50);
-        CHECK(last_cause(s, 3) == Cause::merged && s.read(3, "c", "k7").value == "v7" && same(s, 1, 2) && same(s, 1, 3));
-        CHECK(count_states(s, 3, State::serving) == 1 && s.count(3, Event::exchange_end) == 2);   // it served once, after a second round
-        s.run(120000);
-        CHECK(s.store(3).records() == 50 && s.engine(2).idle() && s.engine(3).idle());
-        // The same with nothing to learn: the round the two had stands.
-        Sim e(1, o); e.start(1); e.start(2); e.start(3); e.settle();
-        e.kill(2); e.kill(3); e.cut(1, 2); e.cut(1, 3); e.start(2); e.start(3); e.run(2000);
-        e.heal(1, 2);
-        CHECK(e.settle() && e.state(3) == State::serving && e.count(3, Event::started_empty) == 1 && e.count(3, Event::exchange_end) == 1);
+    {   // a touch made while apart reaches the peer through the merge
+        Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle()); fill(s, 1, 1);
+        s.cut(1, 2); CHECK(s.touch(1, "c", 900) == rl::Result::ok); s.run(1000); s.heal(1, 2); CHECK(s.settle());
+        CHECK(s.read(2, "c", "k0").expires == s.read(1, "c", "k0").expires && same(s, 1, 2));
     }
-    {   // the same when the end of that round is still on its way to the node that then learns everything
-        for (uint64_t seed = 1; seed <= 3; ++seed) {
-            for (uint64_t heal_at = 300; heal_at <= 1300; heal_at += 20) {
-                SimOptions o; o.nodes = 3; Sim s(seed, o); s.start(1); s.start(2); s.start(3); CHECK(s.settle());
-                for (int i = 0; i < 50; ++i) s.create(1, "c", "k" + std::to_string(i), "v");
-                CHECK(s.settle() && s.store(3).records() == 50);
-                s.kill(2); s.kill(3); s.cut(1, 2); s.cut(1, 3);
-                s.delay(2, 3, 120, 280);            // the two ends of a round between nodes 2 and 3 arrive far apart
-                s.start(2); s.start(3); s.run(heal_at);
-                s.heal(1, 3);                       // node 2 never reaches node 1
-                for (int ms = 0; ms < 3000; ++ms) {
-                    s.run(1);                       // at no moment does node 2 serve less than node 3 could give it
-                    CHECK(s.state(2) != State::serving || s.store(2).records() == 50);
-                }
-                CHECK(s.settle() && s.state(2) == State::serving && s.state(3) == State::serving && same(s, 1, 3) && same(s, 2, 3));
-                CHECK(s.count(2, Event::started_empty) == 0 && s.count(2, Event::recovered) == 1 && recovered_records(s, 2) == 50);
-                CHECK(s.create(2, "c", "k7", "other")->result == rl::Result::exists && count_states(s, 2, State::serving) == 1);
-            }
-        }
+    {   // a damaged item in a stream is dropped and counted; the link and the round go on
+        Sim s(1, {}); s.start(1); s.run(31000); fill(s, 1, 20); s.corrupt_next_item(1, 2, rl::Type::xchunk); s.start(2); CHECK(s.settle());
+        CHECK(s.count(2, Event::item_refused) == 1 && last_of(s, 2, Event::item_refused).a == 2 && s.count(2, Event::link_down) == 0);
+        CHECK(last_of(s, 2, Event::item_refused).b == 1 && last_of(s, 2, Event::item_refused).peer == 1);
+        CHECK(s.state(2) == State::serving && s.store(2).records() == 19);
     }
-    {   // a long split with two nodes on the side that takes: no deleted record returns, whichever of them is told first
-        const uint32_t delays[4][2] = {{1, 1}, {20, 1}, {1, 20}, {5, 3}};
-        for (const auto& d : delays) {
-            SimOptions o = short_retention(); o.nodes = 3; o.stores[0].config.max_lifetime = 15;
-            Sim s(1, o); s.start(1); s.start(2); s.start(3); s.settle(); s.create(1, "c", "k", "v1", 15); CHECK(s.settle());
-            s.cut(1, 2); s.cut(1, 3); s.run(100);
-            auto gone = s.remove(1, "c", "k"); s.run(100); CHECK(gone->result == rl::Result::ok);
-            for (int i = 0; i < 5; ++i) {           // nodes 2 and 3 keep their copies of k alive
-                s.run(5000);
-                CHECK(s.touch(2, "c", 15) == rl::Result::ok && s.touch(3, "c", 15) == rl::Result::ok);
-            }
-            CHECK(s.store(1).tombstone_count() == 0 && s.read(2, "c", "k").value == "v1" && s.read(3, "c", "k").value == "v1");
-            auto kept = s.create(1, "c", "from1", "x", 15), lost = s.create(2, "c", "from2", "y", 15); s.run(100);
-            CHECK(kept->result == rl::Result::ok && lost->result == rl::Result::ok && s.read(3, "c", "from2").value == "y");
-            s.delay(1, 2, d[0], d[0]); s.delay(1, 3, d[1], d[1]);
-            s.heal(1, 2); s.heal(1, 3); CHECK(s.settle()); s.run(2000);
-            for (unsigned n : {1u, 2u, 3u}) {
-                CHECK(s.state(n) == State::serving && s.engine(n).idle());
-                CHECK(s.read(n, "c", "k").result == rl::Result::missing && s.read(n, "c", "from1").value == "x");
-                CHECK(s.read(n, "c", "from2").result == rl::Result::missing);
-            }
-            CHECK(same(s, 1, 2) && same(s, 1, 3) && s.count(1, Event::copy_discarded) == 0);
-            CHECK(s.count(2, Event::copy_discarded) >= 1 && s.count(3, Event::copy_discarded) >= 1);
-            CHECK(count_states(s, 1, State::joining) == 1 && s.count(1, Event::link_down) == 2);   // node 1 kept its copy and served throughout
-        }
-    }
-    {   // a copy that is cut short is not served as it stands: the node falls back on the peer it was in step with
-        SimOptions o = short_retention(); o.nodes = 3; o.chunk_bytes = 1024;
-        Sim s(1, o); s.start(1); s.start(2); s.start(3); s.settle(); fill(s, 1, 200);
-        s.cut(1, 2); s.cut(1, 3); s.run(12000);     // past the horizon
-        s.delay(1, 2, 5, 5); s.heal(1, 2);
-        for (int ms = 0; s.count(2, Event::copy_discarded) == 0; ++ms) { CHECK(ms < 1000); s.run(1); }
-        s.run(12);                                  // some of node 1's copy is through
-        CHECK(s.state(2) == State::joining && s.store(2).records() > 0 && s.store(2).records() < 200);
-        s.cut(1, 2); CHECK(s.settle());
-        CHECK(s.state(2) == State::serving && s.store(2).records() == 200 && same(s, 2, 3) && s.state(3) == State::serving);
-        CHECK(s.count(3, Event::copy_discarded) == 0 && s.count(2, Event::copy_discarded) == 1 && s.read(2, "c", "k199").value == "v199");
+    {   // no room on the receiving side: counted, the record is missing there, the link stays
+        Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle()); s.cut(1, 2);
+        fill_until_no_room(s, 2, "full"); fill(s, 1, 5); s.heal(1, 2);
+        const unsigned downs_before = s.count(2, Event::link_down);   // the cut's
+        CHECK(s.settle());
+        CHECK(s.count(2, Event::item_refused) >= 1 && last_of(s, 2, Event::item_refused).a == 1 && s.count(2, Event::link_down) == downs_before);
+        CHECK(downs(s, 2, Cause::bad_item) == 0 && last_of(s, 2, Event::item_refused).b == 1);
+        CHECK(s.state(1) == State::serving && s.state(2) == State::serving && s.linked(1, 2));
     }
 }
 
 void failures() {
-    {   // a corrupted item in a stream: the link is dropped, nothing from it is served, the join restarts
-        Sim s(1, {}); s.start(1); s.settle(); s.run(31000); fill(s, 1, 10);
-        s.corrupt_next(1, 2, rl::Type::xchunk); s.start(2); s.run(50);
-        CHECK(last_down(s, 2) == Cause::corrupt_item && s.state(2) == State::joining);
-        CHECK(s.settle() && same(s, 1, 2) && s.store(2).corrupt_count() == 0);
-        CHECK(s.count(2, Event::dropped_frame) == 0 && downs(s, 1, Cause::closed) == 1 && s.state(1) == State::serving);
-    }
     {   // store independence: a mismatch in one store leaves the other serving and intact
         SimOptions o; o.stores = {plain("s"), plain("t")};
         Sim s(1, o); s.edit(2, [](rl::NodeSpec& n) { n.stores[1].config.binding = "other"; });
@@ -793,8 +541,8 @@ void frames() {
         Solo p; p.link();
         std::vector<rl::Msg> sent = p.drain();
         CHECK(types(sent) == std::vector<Type>({Type::hello, Type::store_hello, Type::xbegin, Type::xend}));
-        CHECK(sent[1].round == 1 && sent[1].code == 1 && sent[1].flags == 0x0a);   // Joining; fresh and never exchanged
-        CHECK(sent[2].round == 1 && sent[2].code == 1 && sent[3].round == 1 && sent[3].count == 0 && sent[3].flags == 0);
+        CHECK(sent[1].round == 1 && sent[1].code == 1 && sent[1].flags == 0x02);   // Joining, not held, fresh
+        CHECK(sent[2].round == 1 && sent[2].code == 1 && sent[3].round == 1 && sent[3].count == 0);
         CHECK(p.s.state(1) == State::joining && !p.engine().idle() && p.s.count(1, Event::exchange_end) == 0);
         p.empty_stream(1);
         CHECK(p.s.state(1) == State::serving && p.s.count(1, Event::exchange_end) == 1 && p.s.count(1, Event::swept) == 1);
@@ -843,7 +591,7 @@ void frames() {
         // Frames of the round before were on their way: they are passed over.
         Solo late; second(late);
         rl::Msg chunk = Solo::msg(Type::xchunk, 1); chunk.items = {late.record("a", "1")};
-        late.hand(chunk); late.hand(Solo::msg(Type::xbegin, 1, 1)); late.hand(Solo::msg(Type::xend, 1)); late.hand(Solo::msg(Type::xfail, 1, 1));
+        late.hand(chunk); late.hand(Solo::msg(Type::xbegin, 1, 1)); late.hand(Solo::msg(Type::xend, 1));
         CHECK(late.s.count(1, Event::link_down) == 0 && late.s.count(1, Event::dropped_frame) == 0 && late.s.store(1).records() == 0);
         late.empty_stream(2);                       // and the round itself goes on
         CHECK(late.s.count(1, Event::exchange_end) == 2 && late.s.count(1, Event::link_down) == 0 && late.engine().idle());
@@ -858,7 +606,6 @@ void frames() {
         };
         CHECK(refused([](Solo& p) { rl::Msg c = Solo::msg(Type::xchunk, 1); c.items = {p.record("a", "1")}; p.hand(c); }));   // before xbegin
         CHECK(refused([](Solo& p) { p.hand(Solo::msg(Type::xend, 1)); }));
-        CHECK(refused([](Solo& p) { p.hand(Solo::msg(Type::xfail, 1, 1)); }));
         CHECK(refused([](Solo& p) { p.hand(Solo::msg(Type::xbegin, 1, 1)); p.hand(Solo::msg(Type::xbegin, 1, 1)); }));
         CHECK(refused([](Solo& p) { p.hand(Solo::msg(Type::xbegin, 1, 1)); p.hand(Solo::msg(Type::xchunk, 1)); }));   // a chunk of nothing
         CHECK(refused([](Solo& p) { p.empty_stream(1); p.hand(Solo::msg(Type::xend, 1)); }));
@@ -881,7 +628,7 @@ void frames() {
         chunk.items = {one.record("a", std::string(500, 'x')), one.record("b", std::string(500, 'y'))};
         one.hand(chunk);
         CHECK(one.dropped_for(Cause::bad_frame) && one.s.store(1).records() == 1);
-        Solo write(o); write.link(2, 0x03); write.empty_stream(1);
+        Solo write(o); write.link(2, 0x03); write.empty_stream(1, 2);
         rl::Msg w = Solo::msg(Type::write, 0); w.items = {write.record("a", std::string(500, 'x')), write.record("b", std::string(500, 'y'))};
         write.hand(w);
         CHECK(write.dropped_for(Cause::bad_frame) && write.s.store(1).records() == 0);
@@ -898,48 +645,68 @@ void frames() {
         Solo damaged; damaged.link(); damaged.hand(Solo::msg(Type::xbegin, 1, 1));
         std::string item = damaged.record("a", "1"); item.back() = static_cast<char>(item.back() ^ 1);
         chunk.items = {damaged.record("b", "2"), item};
-        damaged.hand(chunk);
-        CHECK(damaged.dropped_for(Cause::corrupt_item) && damaged.s.state(1) == State::joining);
+        damaged.hand(chunk);                        // a damaged item is passed over and counted, and the round goes on
+        CHECK(damaged.s.count(1, Event::link_down) == 0 && damaged.s.store(1).records() == 1 && damaged.s.count(1, Event::item_refused) == 1);
+        CHECK(last_of(damaged.s, 1, Event::item_refused).a == 2 && last_of(damaged.s, 1, Event::item_refused).b == 1);
+        rl::Msg ended = Solo::msg(Type::xend, 1); ended.count = 2; damaged.hand(ended); damaged.drain();
+        CHECK(damaged.s.state(1) == State::serving && damaged.s.read(1, "c", "b").value == "2");
         Solo other; other.link(); other.hand(Solo::msg(Type::xbegin, 1, 1));   // an item that is no item
         chunk.items = {std::string(80, '\x07')};
         other.hand(chunk);
         CHECK(other.dropped_for(Cause::bad_item) && other.s.store(1).records() == 0);
-        Solo write; write.link(2, 0x03); write.empty_stream(1);            // a write is merged as a stream item is
+        Solo write; write.link(2, 0x03); write.empty_stream(1, 2);         // a write is merged as a stream item is
         rl::Msg w = Solo::msg(Type::write, 0); w.items = {write.record("a", "1")};
         write.hand(w);
         CHECK(write.s.count(1, Event::link_down) == 0 && write.s.store(1).records() == 1);
+        item = write.record("c", "3"); item.back() = static_cast<char>(item.back() ^ 1);
+        w.items = {item};                           // a damaged one too, counted as of a write
+        write.hand(w);
+        CHECK(write.s.count(1, Event::link_down) == 0 && write.s.store(1).records() == 1 && write.s.count(1, Event::item_refused) == 1);
+        CHECK(last_of(write.s, 1, Event::item_refused).a == 2 && last_of(write.s, 1, Event::item_refused).b == 0);
         w.items = {write.record("b", "2", 6000)};
         write.hand(w);
         CHECK(write.dropped_for(Cause::bad_item) && write.s.store(1).records() == 1);
     }
     {   // copy rounds: who keeps, and what each side may send
-        Solo keep; keep.link(); keep.empty_stream(1); keep.drain();        // the engine is Serving; the peer asks for a copy
-        keep.hand(keep.store_hello(2, 1, 0x06));
+        Solo keep; keep.link(); keep.empty_stream(1); keep.drain();        // the engine is Serving; the peer is not held
+        keep.hand(keep.store_hello(2, 1, 0x02));
         std::vector<rl::Msg> sent = keep.drain();
         CHECK(types(sent) == std::vector<Type>({Type::store_hello, Type::xbegin, Type::xend}) && sent[1].code == 2);
         CHECK(keep.s.count(1, Event::copy_discarded) == 0 && keep.s.state(1) == State::serving);
         keep.hand(Solo::msg(Type::xbegin, 2, 3)); keep.hand(Solo::msg(Type::xend, 2));
         CHECK(keep.s.count(1, Event::link_down) == 0 && last_of(keep.s, 1, Event::exchange_end).b == 2);
-        Solo lie; lie.link(); lie.empty_stream(1); lie.drain();            // the side that takes the copy sends no items
-        lie.hand(lie.store_hello(2, 1, 0x06)); lie.hand(Solo::msg(Type::xbegin, 2, 3));
-        rl::Msg chunk = Solo::msg(Type::xchunk, 2); chunk.items = {lie.record("a", "1")};
+        // The side that takes the copy sends its covers, which the keeper
+        // merges, and nothing else.
+        Solo covers; covers.link(); covers.empty_stream(1); covers.drain();
+        CHECK(covers.s.create(1, "c", "a", "1")->result == rl::Result::ok && covers.s.create(1, "c", "b", "1")->result == rl::Result::ok);
+        covers.drain(); covers.s.run(10);
+        covers.hand(covers.store_hello(2, 1, 0x02)); covers.drain(); covers.hand(Solo::msg(Type::xbegin, 2, 3));
+        rl::Msg chunk = Solo::msg(Type::xchunk, 2); chunk.items = {covers.tombstone("a")};
+        covers.hand(chunk);
+        CHECK(covers.s.count(1, Event::link_down) == 0 && covers.s.read(1, "c", "a").result == rl::Result::missing);
+        rl::Msg end = Solo::msg(Type::xend, 2); end.count = 1; covers.hand(end);
+        CHECK(covers.s.state(1) == State::serving && covers.s.read(1, "c", "b").value == "1" && covers.engine().idle());
+        Solo lie; lie.link(); lie.empty_stream(1); lie.drain();
+        lie.hand(lie.store_hello(2, 1, 0x02)); lie.hand(Solo::msg(Type::xbegin, 2, 3));
+        chunk.items = {lie.record("a", "1")};
         lie.hand(chunk);
-        CHECK(lie.dropped_for(Cause::bad_frame) && lie.s.store(1).records() == 0);
+        CHECK(lie.dropped_for(Cause::bad_item) && lie.s.store(1).records() == 0);
         Solo mode; mode.link(); mode.empty_stream(1); mode.drain();        // nor may it claim to keep
-        mode.hand(mode.store_hello(2, 1, 0x06)); mode.hand(Solo::msg(Type::xbegin, 2, 2));
+        mode.hand(mode.store_hello(2, 1, 0x02)); mode.hand(Solo::msg(Type::xbegin, 2, 2));
         CHECK(mode.dropped_for(Cause::bad_frame));
-        Solo fail; fail.link(); fail.empty_stream(1); fail.drain();        // and a copy cannot fail for want of room
-        fail.hand(fail.store_hello(2, 1, 0x06)); fail.hand(Solo::msg(Type::xbegin, 2, 3)); fail.hand(Solo::msg(Type::xfail, 2, 1));
-        CHECK(fail.dropped_for(Cause::bad_frame));
         // What the side that takes the copy wrote before it gave its own up
-        // comes before its xbegin, and is given up with it.
+        // comes before its xbegin: its records are given up with it, its
+        // deletes are kept.
         Solo given; given.link(); given.empty_stream(1); given.drain();
-        given.hand(given.store_hello(2, 2, 0x07));  // the peer serves too: the lower node keeps
+        given.hand(given.store_hello(2, 2, 0x01));  // the peer serves too and is out of step too long: the lower node keeps
         rl::Msg written = Solo::msg(Type::write, 0); written.items = {given.record("before", "1")};
         given.hand(written);
         CHECK(given.s.count(1, Event::link_down) == 0 && given.s.store(1).records() == 0 && !given.engine().idle());
-        sent = given.drain();
-        CHECK(types(sent) == std::vector<Type>({Type::store_hello, Type::xbegin, Type::xend}) && sent[1].code == 2 && sent[2].count == 0);
+        written.items = {given.tombstone("x")};
+        given.hand(written);
+        CHECK(given.s.count(1, Event::link_down) == 0 && given.s.store(1).tombstone_count() == 1);
+        sent = given.drain();                       // the delete is part of the copy that is kept
+        CHECK(types(sent) == std::vector<Type>({Type::store_hello, Type::xbegin, Type::xchunk, Type::xend}) && sent[1].code == 2 && sent[3].count == 1);
         given.hand(Solo::msg(Type::xbegin, 2, 3));
         written.items = {given.record("after", "2")};                      // from then on it writes on the copy it took
         given.hand(written);
@@ -950,56 +717,29 @@ void frames() {
         SimOptions small; small.chunk_bytes = 1024;
         Solo rule(small); rule.link(); rule.empty_stream(1); rule.drain(); // a frame that is passed over is held to the chunk rule
         written.items = {rule.record("a", std::string(500, 'x')), rule.record("b", std::string(500, 'y'))};
-        rule.hand(rule.store_hello(2, 2, 0x07)); rule.hand(written);
+        rule.hand(rule.store_hello(2, 2, 0x01)); rule.hand(written);
         CHECK(rule.dropped_for(Cause::bad_frame));
         // The engine, still Joining with part of a stream merged, takes the
-        // copy of a peer that is Serving and asks for one.
+        // copy of a peer that is held. It keeps its deletes.
         Solo take; take.link(); take.drain(); take.hand(Solo::msg(Type::xbegin, 1, 1));
-        chunk = Solo::msg(Type::xchunk, 1); chunk.items = {take.record("old", "1")}; take.hand(chunk);
-        CHECK(take.s.store(1).records() == 1 && take.s.state(1) == State::joining);
-        take.hand(take.store_hello(2, 2, 0x07));
-        CHECK(take.s.state(1) == State::joining && take.s.store(1).records() == 0);
+        chunk = Solo::msg(Type::xchunk, 1); chunk.items = {take.record("old", "1"), take.tombstone("gone")}; take.hand(chunk);
+        CHECK(take.s.store(1).records() == 1 && take.s.store(1).tombstone_count() == 1 && take.s.state(1) == State::joining);
+        take.hand(take.store_hello(2, 2, 0x03));
+        CHECK(take.s.state(1) == State::joining && take.s.store(1).records() == 0 && take.s.store(1).tombstone_count() == 1);
         CHECK(take.s.count(1, Event::copy_discarded) == 1 && last_of(take.s, 1, Event::copy_discarded).a == 1);
-        sent = take.drain();
-        CHECK(types(sent) == std::vector<Type>({Type::store_hello, Type::xbegin, Type::xend}));
-        CHECK(sent[0].code == 1 && sent[0].flags == 0x0a && sent[1].code == 3 && sent[2].count == 0);
+        sent = take.drain();                        // its stream is its covers only
+        CHECK(types(sent) == std::vector<Type>({Type::store_hello, Type::xbegin, Type::xchunk, Type::xend}));
+        CHECK(sent[0].code == 1 && sent[0].flags == 0x02 && sent[1].code == 3 && sent[3].count == 1);
         take.hand(Solo::msg(Type::xbegin, 2, 2));
         chunk = Solo::msg(Type::xchunk, 2); chunk.items = {take.record("new", "2")}; take.hand(chunk);
-        rl::Msg end = Solo::msg(Type::xend, 2); end.count = 1; take.hand(end);
+        end = Solo::msg(Type::xend, 2); end.count = 1; take.hand(end);
         CHECK(take.s.state(1) == State::serving && last_cause(take.s, 1) == Cause::merged && take.s.read(1, "c", "new").value == "2");
         CHECK(take.s.read(1, "c", "old").result == rl::Result::missing && last_of(take.s, 1, Event::exchange_end).b == 3);
+        CHECK(take.s.store(1).tombstone_count() == 1);
     }
-    {   // a merge that finds no room on the peer: both ask for a copy in the next round
-        Solo p; p.link(); p.hand(Solo::msg(Type::xbegin, 1, 1)); p.drain();
-        p.hand(Solo::msg(Type::xfail, 1, 1));
-        CHECK(p.s.count(1, Event::exchange_failed) == 0 && p.s.count(1, Event::exchange_end) == 0 && p.s.state(1) == State::joining);   // the peer's to report
-        std::vector<rl::Msg> sent = p.drain();
-        CHECK(types(sent) == std::vector<Type>({Type::store_hello}) && sent[0].round == 2 && (sent[0].flags & 0x04) != 0);
-        p.hand(p.store_hello(2, 1, 0x0e));
-        sent = p.drain();                           // neither was ever Serving: the lower node keeps
-        CHECK(types(sent) == std::vector<Type>({Type::xbegin, Type::xend}) && sent[0].code == 2 && p.s.count(1, Event::link_down) == 0);
-        Solo twice; twice.link(); twice.hand(Solo::msg(Type::xbegin, 1, 1)); twice.hand(Solo::msg(Type::xfail, 1, 1));
-        twice.hand(Solo::msg(Type::xfail, 1, 1));   // said once
-        CHECK(twice.dropped_for(Cause::bad_frame));
-        // A write that comes before the peer's hello of the copy round was
-        // made before the peer said it; it is in the copy that is kept.
-        Solo early; early.link(); early.hand(Solo::msg(Type::xbegin, 1, 1)); early.drain();
-        early.hand(Solo::msg(Type::xfail, 1, 1));
-        rl::Msg written = Solo::msg(Type::write, 0); written.items = {early.record("early", "1")};
-        early.hand(written);
-        CHECK(early.s.store(1).records() == 1);
-        sent = early.drain();
-        CHECK(types(sent) == std::vector<Type>({Type::store_hello}) && sent[0].round == 2);
-        early.hand(early.store_hello(2, 1, 0x0e));
-        written.items = {early.record("late", "2")};
-        early.hand(written);                        // and one that comes after it is not
-        CHECK(early.s.store(1).records() == 1 && early.s.count(1, Event::link_down) == 0);
-        sent = early.drain();
-        CHECK(types(sent) == std::vector<Type>({Type::xbegin, Type::xchunk, Type::xend}) && sent[0].code == 2 && sent[2].count == 1);
-    }
-    {   // a write the store has no room for, with no round running: the two are put in step again by a copy
+    {   // a write the store has no room for: counted, missing here, and the link stays
         SimOptions o; o.stores[0].config.budget = 16384;
-        Solo p(o); p.link(2, 0x03); p.empty_stream(1); p.drain();
+        Solo p(o); p.link(2, 0x03); p.empty_stream(1, 2); p.drain();
         CHECK(p.s.state(1) == State::serving && p.engine().idle());
         unsigned held = 0;
         while (p.s.create(1, "c", "k" + std::to_string(held), std::string(200, 'x'))->result == rl::Result::ok) ++held;
@@ -1007,16 +747,15 @@ void frames() {
         CHECK(held > 10 && p.s.store(1).records() == held && p.engine().idle());
         rl::Msg written = Solo::msg(Type::write, 0); written.items = {p.record("more", std::string(200, 'y'))};
         p.hand(written);
-        CHECK(p.s.count(1, Event::exchange_failed) == 1 && last_of(p.s, 1, Event::exchange_failed).peer == 2);
+        CHECK(p.s.count(1, Event::item_refused) == 1 && last_of(p.s, 1, Event::item_refused).a == 1);
+        CHECK(last_of(p.s, 1, Event::item_refused).b == 0 && last_of(p.s, 1, Event::item_refused).peer == 2);
         CHECK(p.s.count(1, Event::link_down) == 0 && p.s.store(1).records() == held && p.s.state(1) == State::serving);
-        const std::vector<rl::Msg> sent = p.drain();
-        CHECK(types(sent) == std::vector<Type>({Type::store_hello}) && sent[0].round == 2 && sent[0].code == 2);
-        CHECK((sent[0].flags & 0x04) != 0 && !p.engine().idle());
+        CHECK(p.s.read(1, "c", "more").result == rl::Result::missing && p.drain().empty() && p.engine().idle());
     }
     {   // fresh: the time out of step is counted from the moment the two stopped being in step, and stands still while they are
         SimOptions o = short_retention();           // the horizon is 10 seconds
         const auto in_step = [](Solo& p, uint64_t ms) {   // linked, round 1 through, and then that long in step
-            p.link(2, 0x03); p.empty_stream(1); p.drain();
+            p.link(2, 0x03); p.empty_stream(1, 2); p.drain();
             for (uint64_t at = 0; at < ms; at += 1000) {
                 p.s.run(1000);
                 rl::Msg ping; ping.type = Type::ping; ping.wall_ms = p.s.wall(1); p.hand(ping);
@@ -1103,120 +842,6 @@ void frames() {
         CHECK(p.dropped_for(Cause::exchange_stalled));
         CHECK(p.s.state(1, 1) == State::joining && p.s.state(1, 0) == State::serving);
     }
-    {   // an xend is provisional while another link may still bring something, and is sent again when it cannot
-        SimOptions o; o.nodes = 3; o.timing.keepalive = 30000;
-        Solo p(o); p.link(); p.engine().link_up(3, p.now());
-        std::vector<rl::Msg> sent = p.drain();
-        CHECK(types(sent) == std::vector<Type>({Type::hello, Type::store_hello, Type::xbegin, Type::xend}) && sent[3].flags == 1);
-        p.empty_stream(1);
-        CHECK(p.s.state(1) == State::joining && p.drain().empty() && p.s.count(1, Event::exchange_end) == 1);
-        p.engine().link_down(3, Cause::lost, p.now());
-        sent = p.drain();
-        CHECK(types(sent) == std::vector<Type>({Type::store_hello}) && sent[0].round == 2 && sent[0].flags == 0x02);
-        p.hand(p.store_hello(2, 1, 0x02));
-        sent = p.drain();
-        CHECK(types(sent) == std::vector<Type>({Type::xbegin, Type::xend}) && sent[1].flags == 0);
-        Solo lone(o); lone.link();                  // with no other link it is final at once
-        sent = lone.drain();
-        CHECK(sent.size() == 4 && sent[3].type == Type::xend && sent[3].flags == 0);
-        // And a peer's provisional xend does not make this node Serving.
-        Solo got(o); got.link(); got.drain(); got.hand(Solo::msg(Type::xbegin, 1, 1));
-        rl::Msg end = Solo::msg(Type::xend, 1); end.flags = 1; got.hand(end);
-        got.s.run(31000);
-        CHECK(got.s.state(1) == State::joining && got.s.count(1, Event::exchange_end) == 1);
-        got.hand(got.store_hello(2, 1, 0x02)); got.drain(); got.empty_stream(2);
-        CHECK(got.s.state(1) == State::serving && last_cause(got.s, 1) == Cause::quorum);
-    }
-    {   // a peer that is Serving: this node serves once it has merged with it, whatever else is refused
-        SimOptions o; o.nodes = 3; o.timing.keepalive = 30000;
-        Solo p(o); p.engine().link_down(3, Cause::pin, p.now());            // the third member's key is refused
-        CHECK(p.engine().reason(0) == Cause::pin);
-        p.link(2, 0x03); p.drain();
-        rl::Msg chunk = Solo::msg(Type::xchunk, 1); chunk.items = {p.record("a", "1")};
-        p.hand(Solo::msg(Type::xbegin, 1, 1)); p.hand(chunk);
-        CHECK(p.s.state(1) == State::joining && p.s.read(1, "c", "a").result == rl::Result::unavailable);
-        rl::Msg end = Solo::msg(Type::xend, 1); end.count = 1; p.hand(end);
-        CHECK(p.s.state(1) == State::serving && last_cause(p.s, 1) == Cause::merged && p.s.read(1, "c", "a").value == "1");
-        Solo q(o); q.engine().link_down(3, Cause::pin, q.now());            // with a peer that is only Joining it does not
-        q.link(); q.drain(); q.empty_stream(1); q.s.run(50000);
-        CHECK(q.s.state(1) == State::joining && q.engine().reason(0) == Cause::pin);
-        Solo later(o); later.link(); later.drain(); later.empty_stream(1);  // a peer that becomes Serving says so
-        CHECK(later.s.state(1) == State::joining);
-        later.hand(Solo::msg(Type::store_state, 0, 2));
-        CHECK(later.s.state(1) == State::serving && last_cause(later.s, 1) == Cause::merged);
-    }
-    {   // what a Serving peer sends after this node's stream to a Joining one has ended is sent to that one in a new round
-        SimOptions o; o.nodes = 3; o.timing.keepalive = 30000;
-        const auto first = [](Solo& p) {            // the round with node 3, which is Joining and holds nothing, is run to its end
-            p.engine().link_up(3, p.now()); p.hand(p.hello(3), 3); p.hand(p.store_hello(1), 3);
-            const std::vector<rl::Msg> sent = p.drain(3);
-            CHECK(sent.size() == 4 && sent[3].type == Type::xend && sent[3].flags == 0);   // final: no other link is up
-            p.hand(Solo::msg(Type::xbegin, 1, 1), 3); p.hand(Solo::msg(Type::xend, 1), 3);
-            CHECK(p.s.state(1) == State::joining && p.s.count(1, Event::exchange_end) == 1);
-            p.link(2, 0x03); p.drain(2);            // then node 2 links, and it is Serving
-            p.hand(Solo::msg(Type::xbegin, 1, 1));
-        };
-        Solo p(o); first(p);
-        rl::Msg chunk = Solo::msg(Type::xchunk, 1); chunk.items = {p.record("a", "1")}; p.hand(chunk);
-        std::vector<rl::Msg> sent = p.drain(3);     // node 3 was told that it had been sent everything: the round is opened again at once
-        CHECK(types(sent) == std::vector<Type>({Type::store_hello}) && sent[0].round == 2 && sent[0].code == 1);
-        CHECK(p.s.state(1) == State::joining);
-        chunk.items = {p.record("b", "2")}; p.hand(chunk);
-        CHECK(p.drain(3).empty());                  // and once is enough
-        rl::Msg end = Solo::msg(Type::xend, 1); end.count = 2; p.hand(end);
-        CHECK(p.s.state(1) == State::serving && last_cause(p.s, 1) == Cause::merged);
-        sent = p.drain(3);                          // node 3 is told that this node serves only after that store hello
-        CHECK(types(sent) == std::vector<Type>({Type::store_state}) && sent[0].code == 2);
-        p.hand(p.store_hello(2), 3);
-        sent = p.drain(3);
-        CHECK(types(sent) == std::vector<Type>({Type::xbegin, Type::xchunk, Type::xend}) && sent[2].count == 2 && sent[2].flags == 0);
-        CHECK(p.s.count(1, Event::link_down) == 0);
-        // Nor is node 3's own end of the first round waited for: until it is
-        // through, a word that this node serves would make node 3 serve what
-        // it holds.
-        Solo open(o);
-        open.engine().link_up(3, open.now()); open.hand(open.hello(3), 3); open.hand(open.store_hello(1), 3);
-        sent = open.drain(3);
-        CHECK(sent.size() == 4 && sent[3].type == Type::xend && sent[3].flags == 0);
-        open.hand(Solo::msg(Type::xbegin, 1, 1), 3);                        // its stream has begun and has not ended
-        open.link(2, 0x03); open.drain(2);
-        open.hand(Solo::msg(Type::xbegin, 1, 1));
-        chunk.items = {open.record("a", "1")}; open.hand(chunk);
-        end.count = 1; open.hand(end);
-        CHECK(open.s.state(1) == State::serving && open.s.count(1, Event::exchange_end) == 1);
-        sent = open.drain(3);
-        CHECK(types(sent) == std::vector<Type>({Type::store_hello, Type::store_state}) && sent[0].round == 2 && sent[1].code == 2);
-        open.hand(Solo::msg(Type::xend, 1), 3);     // what was left of the first round is passed over
-        open.hand(open.store_hello(2), 3);
-        sent = open.drain(3);
-        CHECK(types(sent) == std::vector<Type>({Type::xbegin, Type::xchunk, Type::xend}) && sent[2].count == 1 && sent[2].flags == 0);
-        CHECK(open.s.count(1, Event::link_down) == 0 && open.s.count(1, Event::dropped_frame) == 0);
-        end.count = 1;
-        Solo none(o); first(none);                  // a Serving peer that sends nothing leaves the first round standing
-        none.hand(Solo::msg(Type::xend, 1));
-        CHECK(none.s.state(1) == State::serving && types(none.drain(3)) == std::vector<Type>({Type::store_state}));
-        Solo mid(o);                                // and what comes while the stream to node 3 is on its way makes its xend provisional
-        mid.engine().link_up(3, mid.now()); mid.hand(mid.hello(3), 3); mid.hand(mid.store_hello(1), 3);
-        mid.link(2, 0x03); mid.drain(2);
-        mid.hand(Solo::msg(Type::xbegin, 1, 1));
-        rl::Msg taken;
-        for (int i = 0; i < 3; ++i) CHECK(mid.take(taken, 3));              // hello, store hello and xbegin: the stream has begun
-        CHECK(taken.type == Type::xbegin);
-        chunk.items = {mid.record("a", "1")}; mid.hand(chunk);
-        end.count = 1; mid.hand(end);
-        CHECK(mid.s.state(1) == State::serving);
-        sent = mid.drain(3);
-        CHECK(types(sent) == std::vector<Type>({Type::store_state, Type::xchunk, Type::xend}));
-        CHECK(sent[2].count == 1 && sent[2].flags == 1);
-        Solo before(o);                             // while one that had not begun carries the item and ends as it would have
-        before.engine().link_up(3, before.now()); before.hand(before.hello(3), 3); before.hand(before.store_hello(1), 3);
-        before.link(2, 0x03); before.drain(2);
-        before.hand(Solo::msg(Type::xbegin, 1, 1)); chunk.items = {before.record("a", "1")}; before.hand(chunk);
-        before.hand(end);
-        sent = before.drain(3);
-        CHECK(types(sent) == std::vector<Type>({Type::hello, Type::store_hello, Type::store_state, Type::xbegin, Type::xchunk, Type::xend}));
-        CHECK(sent[5].count == 1 && sent[5].flags == 0);
-    }
 }
 
 }  // namespace
@@ -1228,7 +853,7 @@ int main(int argc, char** argv) {
     if (wanted("starting")) starting();
     if (wanted("restarting")) restarting();
     if (wanted("splits")) splits();
-    if (wanted("three_nodes")) three_nodes();
+    if (wanted("rounds")) rounds();
     if (wanted("failures")) failures();
     if (wanted("frames")) frames();
     return 0;

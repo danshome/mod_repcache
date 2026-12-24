@@ -29,12 +29,12 @@ enum class Cause : uint8_t {
     none, start, config, link_allowance, merged, quorum, alone, by_operator, peer_lost, no_majority,
     partial_link, relinked, stale_copy, unsynced, leave,                         // state changes
     lost, closed, planned, version, node, members, clock, setting, pin, hello_timeout, peer_wait,
-    proposal_timeout, outcome_timeout, exchange_stalled, keepalive, bad_frame, bad_item, corrupt_item,
+    proposal_timeout, outcome_timeout, exchange_stalled, keepalive, bad_frame, bad_item,
     resume_failed, rotation_conflict, queue_full,                                // link down or refused
     absent, shape_binding, shape_budget, shape_value, shape_limits, shape_retention,
     shape_lifetime, shape_tolerance };                                           // store refused on a link
 enum class Event : uint8_t {
-    link_up, link_down, link_refused, store_refused, exchange_begin, exchange_end, exchange_failed,
+    link_up, link_down, link_refused, store_refused, exchange_begin, exchange_end, item_refused,
     copy_discarded, started_empty, recovered, swept, committed, aborted, in_doubt, resolved,
     peer_timeout, peer_left, touch_resync, rehandshake_begin, rehandshake_end, by_operator, dropped_frame };
 // Every bound is in milliseconds and none may be 0.
@@ -74,7 +74,9 @@ using Done = std::function<void(Result, int32_t version)>;
 //   dropped_frame    a: the first byte of the frame, 0 when it was empty; b: its length
 //   exchange_begin   a: the round; b: 1 merge, 2 copy and this node keeps its own, 3 copy and it takes the peer's
 //   exchange_end     a: how many items the peer sent in the round; b: as for exchange_begin
-//   exchange_failed  a: the round in which a merge found no room on this node
+//   item_refused     a: 1 the store had no room for it, 2 it failed its integrity check;
+//                    b: 1 it came in a stream, 0 in a write. The item is passed over
+//                    and the link and the round go on.
 //   copy_discarded   a: how many records were given up
 //   recovered        a: how many records the store serves
 //   swept            a: 1 when every other member was linked and in step, else 0
@@ -142,7 +144,8 @@ public:
     // A specification that does not validate is accepted: every store is then
     // Failed with cause config and every link is refused. Otherwise each store
     // starts Joining, or Failed when its own configuration or its link
-    // allowance does not hold. Each store's state, and its rs::Store or null,
+    // allowance does not hold. On a node that is its own only member a store
+    // that would start Joining is Serving at once, with cause alone. Each store's state, and its rs::Store or null,
     // is given to the host before the constructor returns.
     Engine(NodeSpec, Host&, Now);
     ~Engine();

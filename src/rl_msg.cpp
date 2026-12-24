@@ -13,11 +13,11 @@
 //   view             count u16, then node u16 and flags u8 each
 //   key_offer, key_ack    pin, 48 bytes
 //   store_hello      store u16, round u32, name length u8, name, shape 7 x u64, state u8,
-//                    flags u8, records u64
+//                    flags u8 (bit 0 seeded, bit 1 fresh), records u64
 //   store_refuse, store_state    store u16, code u8
-//   xbegin, xfail    store u16, round u32, code u8
+//   xbegin           store u16, round u32, code u8
 //   xchunk           store u16, round u32, count u32, items
-//   xend             store u16, round u32, items sent u64, flags u8
+//   xend             store u16, round u32, items sent u64
 //   propose          store u16, id, kind u8, one item
 //   verdict, outcome store u16, id, code u8
 //   commit           store u16, id, voter count u8, voters u16 each
@@ -171,7 +171,7 @@ private:
 };
 
 bool known(uint8_t type) {
-    return (type >= 64 && type <= 73) || (type >= 80 && type <= 86) || (type >= 90 && type <= 98);
+    return (type >= 64 && type <= 73) || (type >= 80 && type <= 85) || (type >= 90 && type <= 98);
 }
 
 // The fields of a message that live in the message itself. Reading into this
@@ -247,7 +247,7 @@ bool parse(const unsigned char* data, size_t length, Plain& m, Msg* keep) {
             r.name(keep ? &keep->name : nullptr);
             for (uint64_t& word : m.shape) word = r.u64();
             m.code = r.ranged(0, 3);
-            m.flags = r.flags(0x3f);
+            m.flags = r.flags(0x03);
             m.count = r.u64();
             break;
         case Type::store_refuse:
@@ -260,10 +260,6 @@ bool parse(const unsigned char* data, size_t length, Plain& m, Msg* keep) {
             m.round = r.u32();
             m.code = r.ranged(1, 3);
             break;
-        case Type::xfail:
-            m.round = r.u32();
-            m.code = r.ranged(1, 1);
-            break;
         case Type::xchunk:
             m.round = r.u32();
             r.items(r.u32(), keep ? &keep->items : nullptr);
@@ -271,7 +267,6 @@ bool parse(const unsigned char* data, size_t length, Plain& m, Msg* keep) {
         case Type::xend:
             m.round = r.u32();
             m.count = r.u64();
-            m.flags = r.flags(0x01);
             break;
         case Type::propose:
             m.id = r.stamp();
@@ -360,7 +355,6 @@ void encode(const Msg& m, std::string& out) {
             put(out, m.code, 1);
             break;
         case Type::xbegin:
-        case Type::xfail:
             put(out, m.round, 4);
             put(out, m.code, 1);
             break;
@@ -372,7 +366,6 @@ void encode(const Msg& m, std::string& out) {
         case Type::xend:
             put(out, m.round, 4);
             put(out, m.count, 8);
-            put(out, m.flags, 1);
             break;
         case Type::propose:
             put_stamp(out, m.id);
