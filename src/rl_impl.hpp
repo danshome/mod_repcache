@@ -152,10 +152,12 @@ struct Round {
     uint64_t sent = 0, got = 0;     // items
     bool begin_got = false, end_sent = false, end_got = false;
     bool finished = false;          // both xend are through and that was reported
+    bool owe_done = false;          // the peer's xend is accepted and this node's xdone is still to go
+    bool done_got = false;          // the peer's xdone is in
     uint64_t in_at = 0;             // mono_ms the peer last sent something of this round
     uint64_t out_at = 0;            // mono_ms this node's stream began
     // This node's covers pass began, when the last deletion entry given out
-    // had the id `entries_before`. Once the round is finished the peer holds
+    // had the id `entries_before`. Once the peer's xdone is in, it holds
     // every entry up to it.
     bool covers = false;
     uint64_t entries_before = 0;
@@ -335,6 +337,7 @@ struct Impl {
     bool on_store_state(Peer&, const Msg&, Now);
     bool on_xbegin(Peer&, const Msg&, Now);
     bool on_xchunk(Peer&, const Msg&, Now);
+    bool on_xdone(Peer&, const Msg&, Now);
     bool on_xend(Peer&, const Msg&, Now);
     // A write or a touches frame.
     bool on_write(Peer&, const Msg&, Now);
@@ -394,7 +397,7 @@ struct Impl {
     void acknowledge_through(size_t store, uint64_t through);
     void write_tick(Now);
     uint64_t write_deadline() const;
-    // Something of the background send waits on a link that is up.
+    // Something of the background send, or an xdone, waits on a link that is up.
     bool sending() const;
     // Merges the deletion entries read back at start. False when one is
     // refused, by the clock or by the store, other than as past its keep_until.

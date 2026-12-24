@@ -114,10 +114,11 @@ struct Written { Result result = Result::unavailable; int32_t version = 0; };
 // the delete is answered no_room and the store is not changed. Ids are
 // acknowledged as a prefix: drop_deletes is called each time the prefix
 // grows, and only then: when an ack covers the write that carried an entry;
-// when a round ends in which this node streamed its covers, for every entry
-// given out before that pass began; and when the peer answers a leave's bye
-// with bye_ack, for every entry given out before the leave, of each store the
-// two exchange. A node that is its own only member keeps no entries.
+// when the peer's xdone says this node's covers of a round got there, for
+// every entry given out before that pass began; and when the peer answers a
+// leave's bye with bye_ack, for every entry given out before the leave, of
+// each store the two exchange. A node that is its own only member keeps no
+// entries.
 struct Host {
     virtual ~Host() = default;
     virtual void ready(uint16_t peer) = 0;                                   // next_frame(peer) may now give a frame

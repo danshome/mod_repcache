@@ -12,7 +12,7 @@ namespace rl {
 // The first byte of every frame.
 enum class Type : uint8_t {
     hello = 64, refuse, ping, pong, view, bye, rehandshake, rehandshake_ack, key_offer, key_ack, bye_ack,
-    store_hello = 80, store_refuse, store_state, xbegin, xchunk, xend,
+    store_hello = 80, store_refuse, store_state, xbegin, xchunk, xend, xdone,
     write = 95, touches = 98, ack = 99 };
 
 constexpr uint16_t protocol = 1;
@@ -30,7 +30,7 @@ struct Msg {
     uint16_t node = 0, proto = 0, stores = 0;   // hello
     uint64_t generation = 0, wall_ms = 0;   // hello; wall_ms also ping and pong
     uint32_t tolerance_s = 0, chunk_bytes = 0;  // hello
-    uint32_t round = 0;                     // store_hello, xbegin, xchunk, xend
+    uint32_t round = 0;                     // store_hello, xbegin, xchunk, xend, xdone
     uint64_t count = 0;                     // store_hello: records; xend: items sent
     std::vector<uint16_t> members;          // hello: the member list
     std::vector<std::pair<uint16_t, uint8_t>> view;

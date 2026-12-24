@@ -327,7 +327,25 @@ bool Impl::on_xend(Peer& p, const Msg& m, Now now) {
     if (!r.begin_got || r.end_got || m.count != r.got) return false;
     r.end_got = true;
     heard(p, r, now);
+    // The peer learns that its stream got here, covers and all.
+    r.owe_done = true;
+    host.ready(p.node);
     finish(static_cast<size_t>(mine), p, now);
+    return true;
+}
+
+bool Impl::on_xdone(Peer& p, const Msg& m, Now now) {
+    int mine = no_store;
+    const Place place = place_of(*this, p, m, mine);
+    if (place != Place::present) return place == Place::passed;
+    const size_t store = static_cast<size_t>(mine);
+    Round& r = stores[store].links[slot(p)].round;
+    if (!r.end_sent || r.done_got) return false;
+    r.done_got = true;
+    if (!over(r)) heard(p, r, now);
+    // The peer has merged this node's covers: it holds every delete given
+    // out before they were sent.
+    if (r.covers) acknowledge_through(store, r.entries_before);
     return true;
 }
 
@@ -421,9 +439,8 @@ void Impl::finish(size_t store, Peer& p, Now) {
     r.finished = true;
     s.sweep_now = true;
     host.event(Event::exchange_end, static_cast<unsigned>(store), p.node, r.got, mode_code(r));
-    // The peer has merged this node's covers: it holds every delete given
-    // out before they were sent.
-    if (r.covers) acknowledge_through(store, r.entries_before);
+    // The peer's xend says only that its own stream was sent, not that this
+    // node's got there: the covers are acknowledged by its xdone.
 }
 
 bool Impl::store_frame(size_t store, Peer& p, std::string& out, Now now) {
@@ -444,6 +461,13 @@ bool Impl::store_frame(size_t store, Peer& p, std::string& out, Now now) {
     if (write_frame(store, p, out)) return true;
     Round& r = l.round;
     m.round = r.number;
+    if (r.owe_done) {
+        r.owe_done = false;
+        m.type = Type::xdone;
+        out.clear();
+        encode(m, out);
+        return true;
+    }
     // A merge stream and the keeper's run three passes: covers, touches,
     // records. The taker's is its covers only.
     const bool taker = r.mode == Mode::copy && !r.keeper;

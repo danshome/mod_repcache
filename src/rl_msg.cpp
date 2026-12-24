@@ -19,6 +19,7 @@
 //   xbegin           store u16, round u32, code u8
 //   xchunk           store u16, round u32, count u32, items
 //   xend             store u16, round u32, items sent u64
+//   xdone            store u16, round u32
 //   write            store u16, seq u64, count u16, items
 //   touches          store u16, count u32, items
 //   ack              store u16, seq u64
@@ -154,7 +155,7 @@ private:
 };
 
 bool known(uint8_t type) {
-    return (type >= 64 && type <= 74) || (type >= 80 && type <= 85) || type == 95 || type == 98 || type == 99;
+    return (type >= 64 && type <= 74) || (type >= 80 && type <= 86) || type == 95 || type == 98 || type == 99;
 }
 
 // The fields of a message that live in the message itself. Reading into this
@@ -253,6 +254,9 @@ bool parse(const unsigned char* data, size_t length, Plain& m, Msg* keep) {
             m.round = r.u32();
             m.count = r.u64();
             break;
+        case Type::xdone:
+            m.round = r.u32();
+            break;
         case Type::write:
             m.seq = r.u64();
             r.items(r.u16(), keep ? &keep->items : nullptr);
@@ -333,6 +337,9 @@ void encode(const Msg& m, std::string& out) {
         case Type::xend:
             put(out, m.round, 4);
             put(out, m.count, 8);
+            break;
+        case Type::xdone:
+            put(out, m.round, 4);
             break;
         case Type::write:
             put(out, m.seq, 8);

@@ -659,6 +659,9 @@ void Engine::received(uint16_t peer, const unsigned char* frame, size_t length, 
             case Type::xend:
                 allowed = e.on_xend(*p, m, now);
                 break;
+            case Type::xdone:
+                allowed = e.on_xdone(*p, m, now);
+                break;
             case Type::write:
             case Type::touches:
                 allowed = e.on_write(*p, m, now);

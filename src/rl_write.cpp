@@ -340,7 +340,7 @@ bool Impl::sending() const {
         if (p.phase != Phase::up) continue;
         for (int i : by_wire) {
             const StoreLink& l = stores[static_cast<size_t>(i)].links[slot(p)];
-            if (l.batch_count != 0 || !l.dirty.empty() || l.owe_ack) return true;
+            if (l.batch_count != 0 || !l.dirty.empty() || l.owe_ack || l.round.owe_done) return true;
         }
     }
     return false;

@@ -542,8 +542,8 @@ void frames() {
         CHECK(p.s.state(1) == State::joining && !p.engine().idle() && p.s.count(1, Event::exchange_end) == 0);
         p.empty_stream(1);
         CHECK(p.s.state(1) == State::serving && p.s.count(1, Event::exchange_end) == 1 && p.s.count(1, Event::swept) == 1);
-        sent = p.drain();                           // and it says so
-        CHECK(types(sent) == std::vector<Type>({Type::store_state}) && sent[0].code == 2 && p.engine().idle());
+        sent = p.drain();                           // and it says so, and that the peer's stream got here
+        CHECK(types(sent) == std::vector<Type>({Type::store_state, Type::xdone}) && sent[0].code == 2 && sent[1].round == 1 && p.engine().idle());
         CHECK(p.s.count(1, Event::link_down) == 0 && p.s.count(1, Event::dropped_frame) == 0);
     }
     {   // an xend whose count is wrong, an xbegin whose mode is wrong
@@ -589,8 +589,8 @@ void frames() {
         rl::Msg chunk = Solo::msg(Type::xchunk, 1); chunk.items = {late.record("a", "1")};
         late.hand(chunk); late.hand(Solo::msg(Type::xbegin, 1, 1)); late.hand(Solo::msg(Type::xend, 1));
         CHECK(late.s.count(1, Event::link_down) == 0 && late.s.count(1, Event::dropped_frame) == 0 && late.s.store(1).records() == 0);
-        late.empty_stream(2);                       // and the round itself goes on
-        CHECK(late.s.count(1, Event::exchange_end) == 2 && late.s.count(1, Event::link_down) == 0 && late.engine().idle());
+        late.empty_stream(2);                       // and the round itself goes on, and owes its xdone
+        CHECK(late.s.count(1, Event::exchange_end) == 2 && late.s.count(1, Event::link_down) == 0 && types(late.drain()) == std::vector<Type>({Type::xdone}) && late.engine().idle());
         Solo next; second(next);                    // of a round that is not open yet they are refused
         chunk.round = 3; next.hand(chunk);
         CHECK(next.dropped_for(Cause::bad_frame) && next.s.store(1).records() == 0);
@@ -681,7 +681,7 @@ void frames() {
         covers.hand(chunk);
         CHECK(covers.s.count(1, Event::link_down) == 0 && covers.s.read(1, "c", "a").result == rl::Result::missing);
         rl::Msg end = Solo::msg(Type::xend, 2); end.count = 1; covers.hand(end);
-        CHECK(covers.s.state(1) == State::serving && covers.s.read(1, "c", "b").value == "1" && covers.engine().idle());
+        CHECK(covers.s.state(1) == State::serving && covers.s.read(1, "c", "b").value == "1" && types(covers.drain()) == std::vector<Type>({Type::xdone}) && covers.engine().idle());
         Solo lie; lie.link(); lie.empty_stream(1); lie.drain();
         lie.hand(lie.store_hello(2, 1, 0x02)); lie.hand(Solo::msg(Type::xbegin, 2, 3));
         chunk.items = {lie.record("a", "1")};
@@ -709,7 +709,7 @@ void frames() {
         CHECK(given.s.store(1).records() == 1 && given.s.read(1, "c", "after").value == "2");
         CHECK(given.s.read(1, "c", "before").result == rl::Result::missing);
         given.hand(Solo::msg(Type::xend, 2));
-        CHECK(given.s.count(1, Event::link_down) == 0 && given.s.count(1, Event::exchange_end) == 2 && types(given.drain()) == std::vector<Type>({Type::ack}) && given.engine().idle());
+        CHECK(given.s.count(1, Event::link_down) == 0 && given.s.count(1, Event::exchange_end) == 2 && types(given.drain()) == std::vector<Type>({Type::ack, Type::xdone}) && given.engine().idle());
         SimOptions small; small.chunk_bytes = 1024;
         Solo rule(small); rule.link(); rule.empty_stream(1); rule.drain(); // a frame that is passed over is held to the chunk rule
         written.seq = 1; written.items = {rule.record("a", std::string(500, 'x')), rule.record("b", std::string(500, 'y'))};
@@ -732,6 +732,39 @@ void frames() {
         CHECK(take.s.state(1) == State::serving && last_cause(take.s, 1) == Cause::merged && take.s.read(1, "c", "new").value == "2");
         CHECK(take.s.read(1, "c", "old").result == rl::Result::missing && last_of(take.s, 1, Event::exchange_end).b == 3);
         CHECK(take.s.store(1).tombstone_count() == 1);
+    }
+    {   // the deletes given out before a round's covers are acknowledged by the peer's xdone, not by its xend
+        // Linked and Serving, one delete given out and not acknowledged,
+        // and round 2 opened: its stream, covers and xend, is given out and
+        // not yet read by the peer.
+        const auto opened = [](Solo& p) {
+            p.link(); p.empty_stream(1); p.drain();
+            CHECK(p.s.create(1, "c", "k", "v").result == rl::Result::ok && p.s.remove(1, "c", "k").result == rl::Result::ok);
+            p.s.run(110); p.drain();
+            CHECK(p.s.kept(1, 0) == 1);
+            p.hand(p.store_hello(2, 2, 0x03));
+            CHECK(types(p.drain()) == std::vector<Type>({Type::store_hello, Type::xbegin, Type::xchunk, Type::xend}));
+            p.empty_stream(2);                      // the peer's xend says only that its own stream was sent
+            CHECK(p.s.count(1, Event::exchange_end) == 2 && p.s.state(1) == State::serving);
+            CHECK(p.s.kept(1, 0) == 1 && p.s.count(1, Event::deletes_acked) == 0);
+        };
+        Solo p; opened(p);
+        CHECK(types(p.drain()) == std::vector<Type>({Type::xdone}));
+        p.hand(Solo::msg(Type::xdone, 1));          // one of a round that is passed is passed over
+        CHECK(p.s.count(1, Event::link_down) == 0 && p.s.kept(1, 0) == 1);
+        p.hand(Solo::msg(Type::xdone, 2));
+        CHECK(p.s.kept(1, 0) == 0 && last_of(p.s, 1, Event::deletes_acked).a == 1 && p.s.count(1, Event::link_down) == 0);
+        p.hand(Solo::msg(Type::xdone, 2));          // a second one is refused
+        CHECK(p.dropped_for(Cause::bad_frame));
+        Solo cut; opened(cut);                      // a cut before the xdone leaves the entry kept
+        cut.engine().link_down(2, Cause::lost, cut.now()); cut.s.run(10);
+        CHECK(cut.s.kept(1, 0) == 1 && cut.s.count(1, Event::deletes_acked) == 0);
+        Solo early; early.link();                   // an xdone before this node's xend is refused
+        early.hand(Solo::msg(Type::xdone, 1));
+        CHECK(early.dropped_for(Cause::bad_frame));
+        Solo ahead; ahead.link(); ahead.drain();    // and one of a round that is not open
+        ahead.hand(Solo::msg(Type::xdone, 2));
+        CHECK(ahead.dropped_for(Cause::bad_frame));
     }
     {   // a write the store has no room for: counted, missing here, and the link stays
         SimOptions o; o.stores[0].config.budget = 16384;

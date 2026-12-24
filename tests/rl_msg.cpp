@@ -51,7 +51,7 @@ const Type all_types[] = {
     Type::hello,       Type::refuse,       Type::ping,        Type::pong,   Type::view,
     Type::bye,         Type::rehandshake,  Type::rehandshake_ack, Type::key_offer, Type::key_ack,
     Type::bye_ack,     Type::store_hello, Type::store_refuse, Type::store_state, Type::xbegin, Type::xchunk,
-    Type::xend,        Type::write,        Type::touches,     Type::ack};
+    Type::xend,        Type::xdone,        Type::write,       Type::touches, Type::ack};
 
 bool known(int t) {
     for (Type k : all_types)
@@ -120,6 +120,7 @@ rl::Msg sample(Type type) {
             m.round = 0x81828384u;
             m.count = 0xa1a2a3a4a5a6a7a8ull;
             break;
+        case Type::xdone: m.round = 0x81828384u; break;
         case Type::write:
             m.seq = 0xb1b2b3b4b5b6b7b8ull;
             m.items = two;
@@ -446,6 +447,17 @@ void ranges() {
     CHECK(decodes(end_bytes));
     for (unsigned extra : {0u, 1u, 0x80u}) CHECK(!decodes(end_bytes + static_cast<char>(extra)));
 
+    // an xdone is its store and its round, type 86, and not a byte more or less
+    m = sample(Type::xdone);
+    std::string done_bytes;
+    rl::encode(m, done_bytes);
+    CHECK(static_cast<int>(Type::xdone) == 86 && done_bytes == header(Type::xdone, 0x0203, 0x81828384u));
+    rl::Msg done;
+    CHECK(checked(bytes(done_bytes), done_bytes.size(), 1 << 20, done) && done.type == Type::xdone);
+    CHECK(done.store == 0x0203 && done.round == 0x81828384u);
+    for (unsigned extra : {0u, 1u, 0x80u}) CHECK(!decodes(done_bytes + static_cast<char>(extra)));
+    CHECK(!decodes(done_bytes.substr(0, done_bytes.size() - 1)));
+
     // a sequence number is carried whole, at either end of its range
     for (Type type : {Type::write, Type::ack}) {
         for (uint64_t seq : {uint64_t{0}, uint64_t{1}, UINT64_MAX}) {
@@ -488,7 +500,7 @@ void ranges() {
     // the same two as bytes on the wire: the reason is the last byte of each
     CHECK(decodes(std::string("\x45\x03", 2)) && !decodes(std::string("\x45\x09", 2)));
     CHECK(decodes(std::string("\x46\x01", 2)) && !decodes(std::string("\x46\x00", 2)));
-    // type 86, once xfail, is no type any more
+    // type 86, once xfail and now xdone, is refused with the code byte xfail had after its round
     CHECK(!decodes(std::string("\x56\x00\x00\x00\x00\x00\x01\x01", 8)));
     // nor are 90 to 94, 96 and 97, once propose, verdict, commit, abort,
     // done, query and outcome, with the fields any of them had
