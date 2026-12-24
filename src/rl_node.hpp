@@ -46,8 +46,8 @@ struct PeerReport {
 // because one could not be, deletes_acked the times the peer's hold grew.
 // torn is 1 when the file's torn last record was cut off at start. A store
 // whose deletion file failed while running (DeleteFile::failed) is Failed with
-// reason deletion_file from then on, and its reads, writes and touches answer
-// unavailable.
+// reason deletion_file from then on (Engine::fail): its reads, writes and
+// touches answer unavailable and it links nothing until the process restarts.
 struct StoreReport {
     std::string name;
     State state = State::failed;

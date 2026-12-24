@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Losing the peer in each two-node setting, Frozen and its thaw, serve_alone,
-// and the planned leave: bye, bye_ack and the leave's bound.
+// a store failed while running, and the planned leave: bye, bye_ack and the
+// leave's bound.
 #include "rl_impl.hpp"
 
 namespace rl {
@@ -49,6 +50,26 @@ void Impl::serve_alone(Now now) {
         if (empty) host.event(Event::started_empty, static_cast<unsigned>(store), 0, 0, 0);
         s.sweep_now = true;
     }
+}
+
+void Impl::fail(size_t store, Cause cause, Now now) {
+    Hosted& s = stores[store];
+    // Failed before the links close, so that their loss reports no
+    // peer_lost for this store and changes its state no further.
+    s.state = State::failed;
+    s.cause = cause;
+    // Every link closes as a loss, without a bye: the peer handles it as any
+    // loss in its setting. A link in a planned gap does not resume, because
+    // the hellos of the next link no longer hold this store.
+    for (Peer& p : peers) {
+        if (p.upkeep == Upkeep::gap)
+            resume_failed(p, now);
+        else if (live(p.phase))
+            drop(p, cause, now);
+    }
+    unhost(store, cause);
+    host.store(static_cast<unsigned>(store), nullptr);
+    host.state(static_cast<unsigned>(store), State::failed, cause, 0);
 }
 
 void Impl::leave(Now now) {

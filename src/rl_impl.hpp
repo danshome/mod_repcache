@@ -247,6 +247,14 @@ struct Impl {
     uint64_t leave_at = 0;              // mono_ms leave was called
     uint64_t byes_sent = 0, byes_acked = 0;
 
+    // The smallest clock_tolerance of the stores that are not Failed, or the
+    // default when every store is.
+    uint32_t node_tolerance() const;
+    // Makes the store Failed with the cause, as at start: it holds no
+    // rs::Store and no link state, and sends no store hello. The host is not
+    // told; the caller tells it.
+    void unhost(size_t store, Cause);
+
     Peer* find(uint16_t node);
     const Peer* find(uint16_t node) const;
     size_t slot(const Peer& p) const { return static_cast<size_t>(&p - peers.data()); }
@@ -416,6 +424,8 @@ struct Impl {
     // A link to the peer is accepted: every Frozen store becomes Joining.
     void thaw(Now);
     void serve_alone(Now);
+    // A running store becomes Failed: Engine::fail.
+    void fail(size_t store, Cause, Now);
     void leave(Now);
     // These return false for a frame that is not allowed where it came.
     bool on_bye(Peer&, const Msg&, Now);

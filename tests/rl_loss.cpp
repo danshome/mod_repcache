@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Losing the peer in each two-node setting, Frozen and its thaw, serve_alone,
-// the planned leave, and the two-server limit.
+// the planned leave, a store failed while running, and the two-server limit.
 #include <string>
 
 #include "rl_engine.hpp"
@@ -120,6 +120,98 @@ void leaving() {
     }
 }
 
+// Two stores, a then b, so that the one failed is not the link's only store.
+SimOptions two_stores(bool strict) {
+    SimOptions o;
+    o.strict = strict;
+    o.stores = {plain("a"), plain("b")};
+    return o;
+}
+
+// Counts the store hellos for store `name` that `from` gives to `to` from
+// now on, delivered or not.
+struct HelloTap {
+    unsigned named = 0, other = 0;
+    HelloTap(Sim& s, unsigned from, unsigned to, const std::string& name) {
+        s.on_frame = [this, from, to, name](unsigned f, unsigned t, const std::string& frame, bool delivered) {
+            if (delivered || f != from || t != to) return;
+            rl::Msg m;
+            if (!rl::decode(reinterpret_cast<const unsigned char*>(frame.data()), frame.size(), 1 << 20, m) ||
+                m.type != rl::Type::store_hello)
+                return;
+            ++(m.name == name ? named : other);
+        };
+    }
+};
+
+void failed_while_running() {
+    if (wanted("fail_available")) {   // Engine::fail: the store serves and links nothing; the link closes as a loss; the peer serves on
+        Sim s(1, two_stores(false)); s.start(1); s.start(2); CHECK(s.settle());
+        fill(s, 1, 5, 0); fill(s, 1, 5, 1); CHECK(s.settle());
+        const unsigned lost_a = s.count(2, Event::peer_lost, 0), lost_b = s.count(2, Event::peer_lost, 1);
+        const unsigned joined = count_states(s, 1, State::joining, 0), refused = s.count(2, Event::store_refused, 0);
+        HelloTap tap(s, 1, 2, "a");
+        s.engine(1).fail(0, Cause::deletion_file, s.now_of(1));
+        CHECK(s.state(1, 0) == State::failed && last_cause(s, 1, 0) == Cause::deletion_file);
+        CHECK(s.engine(1).reason(0) == Cause::deletion_file && last_down(s, 1) == Cause::deletion_file);
+        CHECK(s.read(1, "c", "k0", 0).result == rl::Result::unavailable);
+        CHECK(s.create(1, "c", "n", "v", 0).result == rl::Result::unavailable);
+        CHECK(s.remove(1, "c", "k0", 0).result == rl::Result::unavailable);
+        CHECK(s.touch(1, "c", 600, 0) == rl::Result::unavailable);
+        // The failed store reports no peer_lost of its own loss.
+        CHECK(s.count(1, Event::peer_lost, 0) == 0);
+        // The peer saw an unexplained loss: Available, both its stores serve on.
+        CHECK(s.run_until([&] { return s.count(2, Event::peer_lost, 0) == lost_a + 1; }));
+        CHECK(s.count(2, Event::peer_lost, 1) == lost_b + 1 && s.count(2, Event::peer_left) == 0);
+        CHECK(s.state(2, 0) == State::serving && s.state(2, 1) == State::serving);
+        CHECK(s.read(2, "c", "k0", 0).result == rl::Result::ok);
+        // The next link holds b only: the peer finds a absent, and a stays Failed.
+        CHECK(s.settle() && s.linked(1, 2));
+        CHECK(s.count(2, Event::store_refused, 0) == refused + 1);
+        CHECK(last_of(s, 2, Event::store_refused, 0).a == static_cast<uint64_t>(Cause::absent));
+        CHECK(tap.named == 0 && tap.other >= 1);
+        s.create(1, "c", "late", "v", 1); CHECK(s.settle() && same(s, 1, 2, 1));
+        s.cut(1, 2); s.run(12000); s.heal(1, 2); CHECK(s.settle() && s.linked(1, 2));   // and after a heal
+        s.run(60000);
+        CHECK(tap.named == 0 && s.state(1, 0) == State::failed && count_states(s, 1, State::joining, 0) == joined);
+        CHECK(s.read(1, "c", "k0", 0).result == rl::Result::unavailable && s.state(1, 1) == State::serving);
+        s.engine(1).fail(0, Cause::deletion_file, s.now_of(1));   // a second call changes nothing
+        CHECK(count_states(s, 1, State::failed, 0) == 1);
+        s.on_frame = nullptr;
+    }
+    if (wanted("fail_strict")) {   // Strict: the peer takes the loss as any loss and freezes, then rejoins without the failed store
+        Sim s(1, two_stores(true)); s.start(1); s.start(2); CHECK(s.settle());
+        fill(s, 1, 3, 0); fill(s, 1, 3, 1); CHECK(s.settle());
+        HelloTap tap(s, 1, 2, "a");
+        s.hold_type(1, 2, rl::Type::hello, true);   // keep the next link from forming, to see the peer's loss
+        s.engine(1).fail(0, Cause::deletion_file, s.now_of(1));
+        CHECK(s.state(1, 0) == State::failed && s.count(1, Event::peer_lost, 0) == 0);
+        CHECK(s.run_until([&] { return s.state(2, 0) == State::frozen && s.state(2, 1) == State::frozen; }));
+        CHECK(last_cause(s, 2, 0) == Cause::peer_lost && last_cause(s, 2, 1) == Cause::peer_lost);
+        CHECK(s.state(1, 1) == State::frozen && last_cause(s, 1, 1) == Cause::peer_lost);   // this side's loss too
+        s.hold_type(1, 2, rl::Type::hello, false);
+        CHECK(s.run_until([&] { return s.state(1, 1) == State::serving && s.state(2, 1) == State::serving; }));
+        CHECK(same(s, 1, 2, 1) && s.state(1, 0) == State::failed && tap.named == 0);
+        CHECK(last_of(s, 2, Event::store_refused, 0).a == static_cast<uint64_t>(Cause::absent));
+        s.run(60000);
+        CHECK(s.state(1, 0) == State::failed && tap.named == 0);
+        s.on_frame = nullptr;
+    }
+    if (wanted("fail_in_gap")) {   // a fail in a planned gap: the link does not resume, and the peer sees resume_failed
+        Sim s(1, two_stores(false)); s.start(1); s.start(2); CHECK(s.settle());
+        const unsigned lost = s.count(2, Event::peer_lost, 1);
+        s.hold_type(2, 1, rl::Type::hello, true);
+        s.engine(1).request_rehandshake(2, 1, s.now_of(1));
+        CHECK(s.run_until([&] { return s.count(1, Event::rehandshake_begin) == 1 && !s.linked(1, 2); }));
+        s.engine(1).fail(0, Cause::deletion_file, s.now_of(1));
+        CHECK(s.state(1, 0) == State::failed && last_down(s, 1) == Cause::resume_failed);
+        s.hold_type(2, 1, rl::Type::hello, false);
+        CHECK(s.settle() && s.linked(1, 2) && s.count(1, Event::rehandshake_end) == 0);
+        CHECK(s.count(2, Event::peer_lost, 1) == lost + 1 && s.state(2, 1) == State::serving);
+        CHECK(s.state(1, 0) == State::failed && s.state(1, 1) == State::serving && same(s, 1, 2, 1));
+    }
+}
+
 void operator_and_limit() {
     if (wanted("serve_alone")) {   // Strict start with the peer silent: Joining until serve_alone, then Serving and empty
         SimOptions o; o.strict = true; Sim s(1, o); s.start(1); s.run(31000); CHECK(s.state(1) == State::joining);
@@ -150,6 +242,7 @@ int main(int argc, char** argv) {
     if (argc > 1) only = argv[1];
     loss();
     leaving();
+    failed_while_running();
     operator_and_limit();
     return 0;
 }

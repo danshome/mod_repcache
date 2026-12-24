@@ -262,7 +262,6 @@ Impl::Impl(NodeSpec given, Host& h, Now now)
     }
 
     const uint64_t fixed = peers.size() * (4 * frame_limit + fixed_per_peer);
-    bool any = false;
     for (size_t i = 0; i < stores.size(); ++i) {
         if (!sound[i]) continue;
         Hosted& s = stores[i];
@@ -285,9 +284,7 @@ Impl::Impl(NodeSpec given, Host& h, Now now)
         // A kept delete that cannot be put back is as bad as one that cannot
         // be read: the store stays Failed and no entry is dropped.
         if (!load_deletes(i, now)) {
-            s.store.reset();
-            s.entries = 0;
-            s.cause = Cause::deletion_file;
+            unhost(i, Cause::deletion_file);
             continue;
         }
         s.state = State::joining;
@@ -307,10 +304,41 @@ Impl::Impl(NodeSpec given, Host& h, Now now)
             s.seeded = true;
             s.wait_until = never;
         }
-        const uint32_t tolerance = static_cast<uint32_t>(std::min<int64_t>(c.clock_tolerance, UINT32_MAX));
-        tolerance_s = any ? std::min(tolerance_s, tolerance) : tolerance;
-        any = true;
     }
+    tolerance_s = node_tolerance();
+}
+
+uint32_t Impl::node_tolerance() const {
+    if (by_wire.empty()) return default_tolerance_s;
+    uint32_t smallest = UINT32_MAX;
+    for (int i : by_wire) {
+        const int64_t t = spec.stores[static_cast<size_t>(i)].config.clock_tolerance;
+        smallest = std::min(smallest, static_cast<uint32_t>(std::min<int64_t>(t, UINT32_MAX)));
+    }
+    return smallest;
+}
+
+void Impl::unhost(size_t store, Cause cause) {
+    Hosted& s = stores[store];
+    s.state = State::failed;
+    s.cause = cause;
+    s.store.reset();
+    s.entries = 0;
+    s.acked = 0;
+    s.acked_above.clear();
+    s.seeded = false;
+    s.merged = false;
+    s.sweep_now = false;
+    s.wait_until = never;
+    if (s.wire == no_store) return;
+    // It sends no store hello from here on: the stores after it take the
+    // positions one lower, which a new link learns from its hellos.
+    by_wire.erase(by_wire.begin() + s.wire);
+    for (size_t k = 0; k < by_wire.size(); ++k) stores[static_cast<size_t>(by_wire[k])].wire = static_cast<int>(k);
+    s.wire = no_store;
+    std::vector<StoreLink>().swap(s.links);
+    std::vector<uint64_t>().swap(s.synced_at);
+    tolerance_s = node_tolerance();
 }
 
 Peer* Impl::find(uint16_t node) {
@@ -878,6 +906,14 @@ void Engine::serve_alone(Now now) {
     Impl& e = *impl_;
     e.at = now;
     e.serve_alone(now);
+    e.review(now);
+}
+
+void Engine::fail(unsigned store, Cause cause, Now now) {
+    Impl& e = *impl_;
+    e.at = now;
+    if (store >= e.stores.size() || e.stores[store].state == State::failed) return;
+    e.fail(store, cause, now);
     e.review(now);
 }
 

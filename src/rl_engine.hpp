@@ -225,6 +225,14 @@ public:
     // Every store that is Joining or Frozen becomes Serving, with cause
     // by_operator; a Joining one that holds nothing reports started_empty.
     void serve_alone(Now);
+    // Makes a running store Failed with the cause, the same Failed a damaged
+    // deletion file gives at start: it serves and links nothing, and stays so
+    // until the process restarts. Every link to a peer closes as a loss,
+    // without a bye, so the peer handles it as any loss in its setting, and
+    // the links made after it send no store hello for this store: the peer
+    // finds it absent. Nothing for a store that is Failed already, or that
+    // does not exist. Not to be called from a Host callback.
+    void fail(unsigned store, Cause, Now);
     // The planned leave, called once no client is left. From then on submit
     // and touch answer unavailable and no new link is taken. On a link that
     // exists every batch is sealed, the touches go out, and once the link is

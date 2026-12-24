@@ -143,11 +143,14 @@ peer after this server is lost or restarted.
   or the new file's directory sync fails, what was written is taken away
   again, so that a refused delete never stays in the file. When that fails
   too, the file may hold a refused delete, and the store becomes Failed with
-  cause `deletion_file` while the server runs: it answers `unavailable` from
-  then on. Check the disk, then restart; if the store opens, the refused
-  delete may have taken effect. A sync that fails after a rewrite or a
-  removal is not an error: at worst a crash brings back entries that were
-  already acknowledged.
+  cause `deletion_file` while the server runs: it serves and links nothing
+  until the process restarts. Its link to the peer closes as a loss, which
+  the peer handles as any loss in its setting, and the next link leaves the
+  store out. Check the disk, then restart. If the file still holds the
+  refused delete, it takes effect at that start; it was the client's own
+  delete, so applying it late is the safe side. A sync that fails after a
+  rewrite or a removal is not an error: at worst a crash brings back entries
+  that were already acknowledged.
 - **A setting or clock change.** A store can also be Failed with cause
   `deletion_file` when a kept entry cannot be put back into the new store
   because a setting changed between restarts: a smaller budget,

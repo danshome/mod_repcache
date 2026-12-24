@@ -63,8 +63,9 @@ struct Node::Impl : Host {
         std::shared_ptr<rs::Store> store;           // always through std::atomic_load and atomic_store
         std::unique_ptr<DeleteFile> file;           // null without a deletion_dir, or when it would not open
         // Set, under mutex, once the deletion file failed (DeleteFile::failed):
-        // the store is Failed with cause deletion_file from then on, and the
-        // engine's later states for it are not taken.
+        // the node writes the store's Failed state line at once, Node::write
+        // then has the engine fail the store (Engine::fail), and the engine's
+        // own state line for it, which repeats that one, is not written.
         bool file_failed = false;
         uint64_t damaged_dropped = 0, no_room_dropped = 0, deletes_kept = 0, deletes_unsaved = 0,
                  deletes_acked = 0, torn = 0;
@@ -340,6 +341,9 @@ Written Node::write(unsigned store, rs::Op op) {
         std::lock_guard<std::mutex> lock(n.mutex);
         if (n.hosted[store]->file_failed) return w;
         w = n.engine->submit(store, std::move(op), n.now());
+        // keep_delete saw the deletion file fail; the engine cannot be called
+        // from inside it, so the store is failed here, once submit is over.
+        if (n.hosted[store]->file_failed) n.engine->fail(store, Cause::deletion_file, n.now());
     }
     n.net->wake();
     return w;
