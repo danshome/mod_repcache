@@ -887,6 +887,7 @@ void configuration() {
         CHECK(refused([](rl::NodeSpec& n) { n.timing.poll_max = 0; }));
         CHECK(refused([](rl::NodeSpec& n) { n.timing.rotation_retry = 0; }));
         CHECK(rl::Timing{}.accept_rest == 100 && rl::Timing{}.error_pause == 50 && rl::Timing{}.poll_max == 1000);
+        CHECK(rl::Timing{}.rotation_retry == 5000);
         CHECK(!refused([](rl::NodeSpec& n) { n.timing.resume_wait = 6 * n.timing.peer_wait - 1; }));
     }
     {   // an engine built from a configuration that is refused: every store Failed, every link refused

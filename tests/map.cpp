@@ -7,7 +7,7 @@
 #include <filesystem>
 
 using namespace peer;
-#define CHECK(expr) do { if (!(expr)) {std::fprintf(stderr,"failed line %d\n",__LINE__);std::abort();} } while(false)
+#define CHECK(expr) do { QUIET_ABORT_KEPT if (!(expr)) {std::fprintf(stderr,"failed line %d\n",__LINE__);std::abort();} } while(false)
 template<class Action> void rejects(Action f) {
     try { f(); } catch (const Error&) { return; }
     std::abort();

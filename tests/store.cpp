@@ -14,7 +14,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #endif
-#define CHECK(expr) do { if (!(expr)) {std::cerr<<"check failed at "<<__LINE__<<'\n'; std::abort();} } while(false)
+#define CHECK(expr) do { QUIET_ABORT_KEPT if (!(expr)) {std::cerr<<"check failed at "<<__LINE__<<'\n'; std::abort();} } while(false)
 int main(int argc,char **argv) {
     if (argc>1) {
         auto *child=rc_open_v1(argv[1]);

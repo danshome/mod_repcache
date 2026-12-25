@@ -13,9 +13,9 @@ extern "C" __declspec(dllimport) unsigned int __stdcall SetErrorMode(unsigned in
 // In an MSVC Debug build abort() first opens a modal "abort() has been called"
 // box, and a test on an unattended runner then waits for it until CTest's
 // timeout. No box and no fault report: CRT reports go to stderr, abort ends
-// the process at once (rs_check_aborts checks this), and a crash shows no
-// "has stopped working" box either (SEM_FAILCRITICALERRORS 0x1,
-// SEM_NOGPFAULTERRORBOX 0x2).
+// the process at once (rs_check_aborts checks this), a crash shows no "has
+// stopped working" box (SEM_NOGPFAULTERRORBOX 0x2), and a critical error such
+// as a missing disk no box either (SEM_FAILCRITICALERRORS 0x1).
 inline const bool quiet_abort = [] {
     SetErrorMode(0x0001u | 0x0002u);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -29,4 +29,9 @@ inline const bool quiet_abort = [] {
 #endif
     return true;
 }();
+// Named by every CHECK, so that the initializer above is kept: an inline
+// variable that nothing refers to may be dropped.
+#define QUIET_ABORT_KEPT static_cast<void>(quiet_abort);
+#else
+#define QUIET_ABORT_KEPT
 #endif
