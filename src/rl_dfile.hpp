@@ -128,6 +128,7 @@ private:
     uint64_t bytes_ = 0, torn_ = 0;
     bool failed_ = false;
     bool dir_owed_ = false;   // a rename or removal is done whose directory sync failed
+    bool file_flush_owed_ = false;   // and on Windows a rewrite whose own flush failed: the file is flushed
     Problem problem_;
 };
 

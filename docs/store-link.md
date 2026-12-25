@@ -72,7 +72,7 @@ All in milliseconds. None may be 0.
 | `accept_rest` | 100 | How long the listener rests after an accept failed for want of a resource of this process, such as file descriptors |
 | `error_pause` | 50 | How long the transport pauses after an error of this process, such as a failed poll, before it goes on |
 | `poll_max` | 1000 | The longest one wait of the transport for socket events lasts, whatever the next deadline |
-| `rotation_retry` | 5000 | How long after a key rotation step that failed (staging, offering, promoting or retiring a key, as on a full disk) the step is tried again on the same connection; each failure writes a `rotation_failed` line with the system's error code. While a key a failed stage left cannot be removed, no new key is made, and each attempt also writes `key_remove_failed`. A rotation that has stopped for the peer (its record could not be read back) is not tried again; a conflict drops the link instead, and the offer is made again on the next connection |
+| `rotation_retry` | 5000 | How long after a key rotation step that failed (staging, offering, promoting or retiring a key, as on a full disk) the step is tried again on the same connection; each failure writes a `rotation_failed` line with the system's error code where the failing call gives one (0 otherwise). While a key a failed stage left cannot be removed, no new key is made, and each attempt also writes `key_remove_failed`. A rotation that has stopped for the peer (its record could not be read back) is not tried again; a conflict drops the link instead, and the offer is made again on the next connection |
 
 Two bounds follow from `peer_wait` and are not set on their own:
 
@@ -183,7 +183,8 @@ peer after this server is lost or restarted.
   entry is dropped. Restore the setting or the clock and restart; do not
   remove the file, which would discard the deletes it holds.
 - **A write that cannot be undone.** On Unix the directory is synced after
-  the file is created, rewritten or removed. When a delete cannot be written,
+  the file is created, rewritten or removed; on Windows the writes and renames
+  are written through and need no such sync. When a delete cannot be written,
   or the new file's directory sync fails, what was written is taken away
   again, so that a refused delete never stays in the file. When that fails
   too, the file may hold a refused delete, and the store becomes Failed with
@@ -198,8 +199,9 @@ peer after this server is lost or restarted.
   acknowledged, which are dropped again later. The directory is then owed
   that flush. The next delete makes it first, and while it fails every delete
   is refused `no_room`, counted and logged, so that no delete is answered
-  before the file that holds it is named on the disk. On Windows that flush
-  is of the file itself, and a rewrite whose own flush failed owes it too.
+  before the file that holds it is named on the disk. On Windows the debt
+  comes from a rewrite whose own flush failed, and the next delete pays it by
+  flushing the file itself.
 - **What that failure costs the other stores.** The link it closes is the
   link of every store the two servers share, so every other Serving store on
   both servers reports `peer_lost` once. In the strict setting those stores

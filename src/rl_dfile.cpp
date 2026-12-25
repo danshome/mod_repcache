@@ -123,11 +123,14 @@ bool unlink_file(const std::string& path, uint64_t& error) {
     error = os_error();
     return false;
 }
-// Windows names a file in its directory through the file itself: a flush of
-// the file, if it is there, makes a rename onto it durable, which is what a
-// rewrite whose own flush failed is owed (dir_owed_). A file that is gone
-// needs nothing: DeleteFileW needs no directory sync.
-bool sync_parent(const std::string& path, uint64_t& error) {
+// The write-through handle rename, MOVEFILE_WRITE_THROUGH and DeleteFileW
+// need no directory sync after them.
+bool sync_parent(const std::string&, uint64_t&) { return true; }
+// The flush a rewrite whose own flush failed is owed (file_flush_owed_):
+// Windows names a file in its directory through the file itself, so a flush
+// of the file makes the rename onto it durable. A file that is gone needs
+// nothing; any other failure keeps the debt, with its code.
+bool flush_file(const std::string& path, uint64_t& error) {
     HANDLE h = CreateFileW(fs::path(path).c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
@@ -152,6 +155,9 @@ bool flush(int fd) {
 #endif
     return fsync(fd) == 0;
 }
+// A rename never comes back unflushed here (Renamed::unflushed is Windows
+// only), so no file flush is ever owed.
+bool flush_file(const std::string&, uint64_t&) { return true; }
 bool sync_parent(const std::string& path, uint64_t& error) {
     const std::string dir = fs::path(path).parent_path().string();
     const int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -344,10 +350,14 @@ bool DeletionFile::append(uint64_t id, const rs::Item& item) {
     if (failed_) return refuse(file_failed);
     if (!records_.empty() && id <= records_.back().first) return refuse(id_not_above);
     uint64_t error = 0;
-    // The rename or removal before this one is named on the disk first.
+    // The rename or removal before this one is named on the disk first: by a
+    // directory sync, and on Windows after an unflushed rewrite by a flush of
+    // the file itself.
     if (dir_owed_) {
-        if (!sync_dir(path_, error)) return refuse(dir_owed, error);
+        if (!sync_dir(path_, error) || (file_flush_owed_ && !flush_file(path_, error)))
+            return refuse(dir_owed, error);
         dir_owed_ = false;
+        file_flush_owed_ = false;
     }
     std::string record;
     put_be(record, id, 8);
@@ -391,7 +401,9 @@ bool DeletionFile::drop_through(uint64_t id) {
     // directory is owed that flush: the next append makes it first.
     const auto synced = [this, &error] {
         if (sync_dir(path_, error)) {
+            // This removal or flushed rename covers an earlier one that was owed.
             dir_owed_ = false;
+            file_flush_owed_ = false;
         } else {
             dir_owed_ = true;
             problem_ = {dir_sync_failed, error};
@@ -432,6 +444,7 @@ bool DeletionFile::drop_through(uint64_t id) {
     // file is owed that flush, and the next append makes it first.
     if (renamed == Renamed::unflushed) {
         dir_owed_ = true;
+        file_flush_owed_ = true;
         problem_ = {dir_sync_failed, error};
         return true;
     }
