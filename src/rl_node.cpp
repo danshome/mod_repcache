@@ -66,6 +66,9 @@ struct Node::Impl : Host {
     Cause invalid = Cause::none;
     mutable std::mutex mutex;                    // held for every engine call and every Host call
     std::condition_variable left_signal;         // Event::left, under mutex
+    // deletion_dir's lock, taken before any of its files is opened and
+    // released after they are closed.
+    std::unique_ptr<DirLock> dir_lock;
     std::vector<std::unique_ptr<Hosted>> hosted;
     std::vector<PeerCount> peers;
     std::unique_ptr<Engine> engine;              // null when the configuration does not validate
@@ -83,6 +86,14 @@ struct Node::Impl : Host {
         for (PeerCount& p : peers)
             if (p.report.node == node) return &p;
         return nullptr;
+    }
+
+    // The deletion_file line: what went wrong with the store's file, as
+    // DeleteFile::Problem says. Nothing when nothing did.
+    void file_line(unsigned store, const DeleteFile::Problem& problem) {
+        if (problem.reason == 0) return;
+        const Counter fields[] = {{"reason", problem.reason}, {"error", problem.os_error}};
+        sink.line("deletion_file", 0, store, fields, 2);
     }
 
     // ----- Host
@@ -157,6 +168,7 @@ struct Node::Impl : Host {
         Hosted& h = *hosted[store];
         if (h.file_failed) return false;
         if (!h.file->append(id, item)) {
+            file_line(store, h.file->problem());
             // The file may now hold this refused delete, and would bring it
             // back at the next start: the store serves nothing more.
             if (h.file->failed()) {
@@ -170,8 +182,11 @@ struct Node::Impl : Host {
         return true;
     }
     void drop_deletes(unsigned store, uint64_t through) override {
-        if (store < hosted.size() && hosted[store]->file && !hosted[store]->file->drop_through(through))
-            ++hosted[store]->drops_failed;
+        if (store >= hosted.size() || !hosted[store]->file) return;
+        Hosted& h = *hosted[store];
+        if (!h.file->drop_through(through)) ++h.drops_failed;
+        // Also a directory sync that failed after the drop was done.
+        file_line(store, h.file->problem());
     }
 };
 
@@ -215,20 +230,37 @@ Node::Node(NodeConfig given, Sink& sink, int64_t wall_offset_ms)
     }
     // Each store's deletion file. One that cannot be read back, or a
     // directory where one cannot be kept, leaves the store Failed with cause
-    // deletion_file: merged, the peer would bring back what it deleted.
+    // deletion_file: merged, the peer would bring back what it deleted. The
+    // directory is locked first, so that a second node on it, such as one
+    // started while this one runs, throws before it reads or cuts any file.
     if (!n.config.deletion_dir.empty()) {
+        uint64_t lock_error = 0;
+        const DirLock::Took took = DirLock::take(n.config.deletion_dir, n.dir_lock, lock_error);
+        peer::require(took != DirLock::Took::held, "deletion directory already in use");
         for (size_t i = 0; i < spec.stores.size(); ++i) {
             StoreSpec& s = spec.stores[i];
             Impl::Hosted& h = *n.hosted[i];
+            const unsigned store = static_cast<unsigned>(i);
+            if (!n.dir_lock) {
+                s.deletes_damaged = true;
+                n.file_line(store, {DeleteFile::lock_failed, lock_error});
+                continue;
+            }
             const std::string path =
                 (std::filesystem::path(n.config.deletion_dir) / (peer::hex(s.name) + ".del")).string();
             std::vector<std::pair<uint64_t, rs::Item>> entries;
-            if (DeleteFile::open(path, n.config.deletion_max_bytes, s.config.binding, h.file, entries) ==
+            DeleteFile::Problem why;
+            if (DeleteFile::open(path, n.config.deletion_max_bytes, s.config.binding, h.file, entries, &why) ==
                 DeleteFile::Opened::ok) {
-                s.kept_deletes = std::move(entries);
                 h.torn = h.file->torn();
+                if (h.torn) {
+                    const Counter kept{"entries", entries.size()};
+                    sink.line("deletion_torn", 0, store, &kept, 1);
+                }
+                s.kept_deletes = std::move(entries);
             } else {
                 s.deletes_damaged = true;
+                n.file_line(store, why);
             }
         }
     }

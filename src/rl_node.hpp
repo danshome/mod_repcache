@@ -20,8 +20,9 @@ namespace rl {
 
 // peers holds one entry for each member other than spec.node: none for a
 // node that is its own only member, one for a pair. deletion_dir holds one
-// file per store, <dir>/<hex of the store name>.del, and must allow files to
-// be created and removed; it is required when there is a peer.
+// file per store, <dir>/<hex of the store name>.del, and the lock
+// deletions.lock, and must allow files to be created and removed; it is
+// required when there is a peer.
 struct NodeConfig {
     NodeSpec spec;
     std::vector<PeerSpec> peers;
@@ -85,6 +86,12 @@ struct Report { std::vector<StoreReport> stores; std::vector<PeerReport> peers; 
 //           why, stream, reason, stores, type, length), except swept and
 //           deletes_acked, which are only counted, and left, which stop writes
 //   left    acked, sent: once, when stop has ended the leave
+//   deletion_file  store: reason, error; each time the store's deletion file
+//           fails (DeleteFile::Problem: a code of DeleteFile, and the errno or
+//           GetLastError of the call that failed, 0 when none did), at the
+//           start, in an append or in a drop
+//   deletion_torn  store: entries; at the start, when a torn last record was
+//           cut off the file, with how many entries it kept
 class Node {
 public:
     // Engine::validate; then config unless peers holds exactly one entry for
@@ -93,8 +100,11 @@ public:
     static Cause validate(const NodeConfig&);
     // Never throws for a bad store: that store is Failed. A configuration
     // that does not validate leaves every store Failed with that cause, and
-    // the node then makes no link. Throws peer::Error when an enrollment
-    // cannot be loaded or a listener cannot be opened.
+    // the node then makes no link. Throws peer::Error when another node holds
+    // the lock of deletion_dir (DirLock), taken before any file there is
+    // read, or when an enrollment cannot be loaded or a listener cannot be
+    // opened. A deletion_dir that cannot be locked otherwise leaves every
+    // store Failed with cause deletion_file.
     Node(NodeConfig, Sink&);
     ~Node();                                    // stop()
     Node(const Node&) = delete;

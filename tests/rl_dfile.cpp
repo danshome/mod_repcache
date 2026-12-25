@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // The deletion file on disk, each case in a fresh temporary directory.
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -178,27 +179,33 @@ int main() {
         Entries read;
         std::string flipped = whole;
         flipped[header + record_size(1) + 12 + rs::item_head + tombstone(2).context.size()] ^= 0x01;   // the first byte of the second item's key
+        // The reason a damaged open gives.
+        const auto reason = [&](const std::string& with) {
+            rl::DeleteFile::Problem why;
+            CHECK(rl::DeleteFile::open(d.file(), 1 << 20, with, f, read, &why) == rl::DeleteFile::Opened::damaged);
+            CHECK(!f);
+            return why.reason;
+        };
         overwrite(d.file(), flipped);
-        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged);
-        CHECK(!f);
+        CHECK(reason(binding) == rl::DeleteFile::bad_record);
         std::string header_off = whole;
         header_off[7] = 2;
         overwrite(d.file(), header_off);
-        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged);
+        CHECK(reason(binding) == rl::DeleteFile::bad_header);
         // An id that does not rise.
         std::string ids = whole;
         ids[header + record_size(1) + 7] = 1;   // the second record's id becomes 1
         overwrite(d.file(), ids);
-        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged);
+        CHECK(reason(binding) == rl::DeleteFile::bad_order);
         // Another binding fails every tag.
         overwrite(d.file(), whole);
-        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, "other", f, read) == rl::DeleteFile::Opened::damaged);
+        CHECK(reason("other") == rl::DeleteFile::bad_record);
         // A length that grew so that it runs past the end, in the first record,
         // is damage, not a torn tail that would hide the records after it.
         std::string longer = whole;
         longer[header + 8 + 2] = 0x10;
         overwrite(d.file(), longer);
-        CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged);
+        CHECK(reason(binding) == rl::DeleteFile::bad_record);
         // Untouched, it opens.
         overwrite(d.file(), whole);
         CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, f, read) == rl::DeleteFile::Opened::ok && read.size() == 3);
@@ -208,7 +215,24 @@ int main() {
         const std::string missing = (d.path / "absent" / "73.del").string();
         std::unique_ptr<rl::DeleteFile> f;
         Entries read;
-        CHECK(rl::DeleteFile::open(missing, 1 << 20, binding, f, read) == rl::DeleteFile::Opened::damaged && !f);
+        rl::DeleteFile::Problem why;
+        CHECK(rl::DeleteFile::open(missing, 1 << 20, binding, f, read, &why) == rl::DeleteFile::Opened::damaged && !f);
+#ifndef _WIN32
+        CHECK(why.reason == rl::DeleteFile::probe_failed && why.os_error == ENOENT);
+#else
+        CHECK(why.reason == rl::DeleteFile::probe_failed && why.os_error != 0);
+#endif
+    }
+    {   // the lock of a deletion directory has one holder at a time, and is
+        // free again once that holder is gone
+        Dir d;
+        std::unique_ptr<rl::DirLock> first, second;
+        uint64_t error = 0;
+        CHECK(rl::DirLock::take(d.path.string(), first, error) == rl::DirLock::Took::ok && first);
+        CHECK(rl::DirLock::take(d.path.string(), second, error) == rl::DirLock::Took::held && !second);
+        first.reset();
+        CHECK(rl::DirLock::take(d.path.string(), second, error) == rl::DirLock::Took::ok && second);
+        CHECK(rl::DirLock::take((d.path / "absent").string(), first, error) == rl::DirLock::Took::failed && !first);
     }
     {   // a failed directory sync after the first entry's file is made: the
         // file is taken away again and the append is refused, so the refused
@@ -264,6 +288,24 @@ int main() {
         Entries read;
         CHECK(rl::DeleteFile::open(d.file(), 1 << 20, binding, again, read) == rl::DeleteFile::Opened::ok);
         CHECK(read.size() == 2 && read[0].first == 3 && read[1].first == 4 && same(read[1].second, tombstone(4)));
+    }
+    {   // the directory is owed that flush: the next append makes it first,
+        // and is refused, the file unchanged, while it fails
+        for (int left : {1, 0}) {   // after a rewrite, and after the removal of the last entry
+            Dir d;
+            auto f = with_entries(d.file(), 3);
+            Faults::fail_syncs(2);
+            CHECK(f->drop_through(left == 1 ? 2 : 3));
+            CHECK(Faults::faults_left() == 1 && f->problem().reason == rl::DeleteFile::dir_sync_failed);
+            const std::string before = fs::exists(d.file()) ? contents(d.file()) : std::string();
+            CHECK(!f->append(4, tombstone(4)) && Faults::faults_left() == 0 && !f->failed());
+            CHECK(f->problem().reason == rl::DeleteFile::dir_owed);
+            CHECK(f->entries() == static_cast<uint64_t>(left));
+            CHECK((fs::exists(d.file()) ? contents(d.file()) : std::string()) == before);
+            // Once the flush is made the append goes through.
+            CHECK(f->append(4, tombstone(4)) && f->entries() == static_cast<uint64_t>(left) + 1);
+            CHECK(fs::file_size(d.file()) == f->bytes() && f->problem().reason == 0);
+        }
     }
     {   // a failed directory sync after the last entry's file is removed: the
         // object holds nothing, and the next append makes the file again
