@@ -60,7 +60,7 @@ rs::Config cfg() {
 }
 
 // A budget of 600 bytes and values up to 64: a few records fill it.
-rs::Config small() {
+rs::Config tight() {
     rs::Config c = cfg();
     c.budget = 600;
     c.max_value = 64;
@@ -168,7 +168,7 @@ void holds() {
     CHECK(b.accept(rs::Op::create, p.items[0], 10, h) == rs::Status::exists);
     CHECK(a.prepare(op(D, "s", "nokey", "", 0, 30), 10).status == rs::Status::missing);
     // a hold keeps other writers out of the bytes, and a delete in a full budget still fits
-    rs::Store f(small()); int made = 0;
+    rs::Store f(tight()); int made = 0;
     while (f.apply(op(C, "B", "k" + std::to_string(made), std::string(64, 'v'), 500, 100 + made), 10) == rs::Status::ok) ++made;
     auto d = f.prepare(op(D, "B", "k0", "", 0, 900), 10);
     CHECK(d.status == rs::Status::ok && d.hold.bytes == 0 && f.commit(d.items[0], d.hold, 10) == rs::Status::ok);
@@ -178,7 +178,7 @@ void holds() {
     f.release(big.hold);
     CHECK(f.apply(op(C, "B", "other", std::string(64, 'v'), 500, 903), 10) == rs::Status::ok);
     // a held write commits when the budget has no room beyond its hold, on the origin and on a peer
-    rs::Store g(small()), g2(small()); const std::string last = "k" + std::to_string(made - 1);
+    rs::Store g(tight()), g2(tight()); const std::string last = "k" + std::to_string(made - 1);
     for (int i = 0; i + 1 < made; ++i) for (rs::Store* s : {&g, &g2})
         CHECK(s->apply(op(C, "B", "k" + std::to_string(i), std::string(64, 'v'), 500, 100 + i), 10) == rs::Status::ok);
     auto fin = g.prepare(op(C, "B", last, std::string(64, 'v'), 500, 950), 10); rs::Hold hf;
@@ -349,7 +349,7 @@ void verdicts() {
 
 // The bytes of a hold when the budget is full, and what is counted.
 void room() {
-    rs::Store f(small()), origin(small());
+    rs::Store f(tight()), origin(tight());
     for (int i = 0; i < 2; ++i)
         CHECK(f.apply(op(C, "B", "k" + std::to_string(i), std::string(64, 'v'), 500, 100 + i), 10) == ok);
     const uint64_t used = f.usage().used;
@@ -387,7 +387,7 @@ void room() {
     // A hold is what the write adds to what it replaces. When that has shrunk
     // by the commit and the difference no longer fits, the commit is refused
     // and the hold is still given back.
-    rs::Store s(small());
+    rs::Store s(tight());
     CHECK(s.apply(op(C, "B", "k0", std::string(64, 'v'), 20, 100), 10) == ok);
     auto late = s.prepare(op(C, "B", "k0", std::string(64, 'w'), 500, 950), 30);  // over the expired record
     CHECK(late.status == ok && late.hold.bytes == 0);
@@ -402,7 +402,7 @@ void room() {
     // A husk whose keep_until has passed and that no sweep has removed is not
     // counted in a prepared record's favour, as it is not in a merged one's:
     // until the sweep, prepare may refuse what apply finds room for.
-    rs::Store unswept(small()), swept(small());
+    rs::Store unswept(tight()), swept(tight());
     for (rs::Store* t : {&unswept, &swept}) {
         CHECK(t->apply(op(C, "B", "k0", std::string(64, 'v'), 20, 100), 10) == ok);
         t->sweep(30);  // the husk is kept until 130

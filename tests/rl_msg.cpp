@@ -618,23 +618,23 @@ void memory() {
     // Items of the smallest size cost the most beside their bytes: many of them,
     // in each message that carries a list of items.
     const size_t many = 2000;
-    const std::string small = items_of(many, rl::min_item);
+    const std::string least_items = items_of(many, rl::min_item);
     const std::string xhead = header(Type::xchunk, 0, 1);
     const std::string thead = std::string(1, static_cast<char>(Type::touches)) + be16(0);
     const std::string whead = std::string(1, static_cast<char>(Type::write)) + be16(0) + be(1, 8);
-    CHECK(within(xhead + be32(many) + small, many, true));
-    CHECK(within(thead + be32(many) + small, many, true));
-    CHECK(within(whead + be16(many) + small, many, true));
+    CHECK(within(xhead + be32(many) + least_items, many, true));
+    CHECK(within(thead + be32(many) + least_items, many, true));
+    CHECK(within(whead + be16(many) + least_items, many, true));
     // A fault found only at the last item, or after it: the frame is refused
     // and the sound items in front of the fault were not kept on the way.
-    std::string bad_last = xhead + be32(many) + small;
+    std::string bad_last = xhead + be32(many) + least_items;
     bad_last.resize(bad_last.size() - 1);
     CHECK(refused_free(bad_last));
     std::string short_last = xhead + be32(many) + items_of(many - 1, rl::min_item) + be32(64) + blob(69, 1);
     CHECK(refused_free(short_last));
-    CHECK(refused_free(xhead + be32(many) + small + '\0'));
-    CHECK(refused_free(thead + be32(many) + small + '\0'));
-    CHECK(refused_free(whead + be16(many) + small + '\0'));
+    CHECK(refused_free(xhead + be32(many) + least_items + '\0'));
+    CHECK(refused_free(thead + be32(many) + least_items + '\0'));
+    CHECK(refused_free(whead + be16(many) + least_items + '\0'));
     CHECK(refused_free(xhead + be32(1) + items_of(1, 300000) + '\0'));
     CHECK(refused_free(xhead + be32(2) + items_of(1, 300000) + be32(64) + blob(64, 1)));
     {   // lists that are sound until their last entry, and a name with a fault after it
@@ -664,7 +664,7 @@ void memory() {
     // the zero above is a measurement and not a blind counter.
     {
         bool taken = false;
-        CHECK(asked_by_decode(xhead + be32(many) + small, taken) >= many * rl::min_item && taken);
+        CHECK(asked_by_decode(xhead + be32(many) + least_items, taken) >= many * rl::min_item && taken);
     }
     // large items are copied once: beside their bytes there is one holder each
     CHECK(within(xhead + be32(1) + items_of(1, 300000), 1, true));
@@ -682,16 +682,16 @@ void memory() {
 
     // A count the bytes cannot hold is refused before room is made for it,
     // however long the frame is.
-    CHECK(refused_free(xhead + be32(many + 1) + small));
-    CHECK(refused_free(xhead + be32(0xFFFFFFFFu) + small));
-    CHECK(refused_free(thead + be32(many + 1) + small));
-    CHECK(refused_free(whead + be16(many + 1) + small));
-    CHECK(refused_free(whead + be16(0xFFFF) + small));
+    CHECK(refused_free(xhead + be32(many + 1) + least_items));
+    CHECK(refused_free(xhead + be32(0xFFFFFFFFu) + least_items));
+    CHECK(refused_free(thead + be32(many + 1) + least_items));
+    CHECK(refused_free(whead + be16(many + 1) + least_items));
+    CHECK(refused_free(whead + be16(0xFFFF) + least_items));
     CHECK(refused_free(std::string(1, static_cast<char>(Type::view)) + be16(65) + std::string(65 * 3, '\1')));
     CHECK(refused_free(std::string(1, static_cast<char>(Type::view)) + be16(64) + std::string(64 * 3 - 1, '\1')));
     CHECK(refused_free(hello_with_members(65)));
     // over the frame limit: nothing is read at all
-    const std::string full = xhead + be32(many) + small;
+    const std::string full = xhead + be32(many) + least_items;
     rl::Msg out;
     const size_t before = heap_asked;
     CHECK(!checked(bytes(full), full.size(), full.size() - 1, out));
