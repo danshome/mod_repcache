@@ -124,7 +124,7 @@ struct Peer {
     Upkeep upkeep = Upkeep::none;
     bool asked = false;           // this node's rehandshake on this connection has had no answer
     // request_rehandshake asked for a start, and no gap has begun and no
-    // connection ended since: a hello accepted meanwhile leaves that start
+    // connection ended or started since: a hello accepted meanwhile leaves that start
     // due, since its connection may have been made before the request.
     bool requested = false;
     uint8_t due_reason = reason_refresh;   // the reason of the start that is due

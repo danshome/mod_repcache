@@ -289,10 +289,15 @@ public:
     // Makes a planned re-handshake with the peer due at once: reason 1
     // refresh, 2 key rotation. The link is closed and made again without
     // counting as a loss, and what it held of its stores is sent once it
-    // resumes (rl_upkeep.cpp). Asked while no link is up, or before the
-    // peer's hello is accepted, it is made once the link is up. The lower
-    // node also refreshes every link on its own, Timing::refresh after the
-    // peer's hello was accepted.
+    // resumes (rl_upkeep.cpp). Asked before the peer's hello is accepted on a
+    // connection, it is made once that link is up, since the connection may
+    // predate the request. Asked while no connection exists, outside a
+    // planned gap, it is met by the next connection, which is made after the
+    // request and so already uses the current keys: no re-handshake follows
+    // (link_up ends the request). Asked during a gap, it is made after the
+    // resume.
+    // The lower node also refreshes every link on its own, Timing::refresh
+    // after the peer's hello was accepted.
     void request_rehandshake(uint16_t peer, uint8_t reason, Now);
     State state(unsigned store) const;
     Cause reason(unsigned store) const;                     // why it is in that state or cannot leave it
