@@ -774,6 +774,30 @@ void frames() {
         ahead.hand(Solo::msg(Type::xdone, 2));
         CHECK(ahead.dropped_for(Cause::bad_frame));
     }
+    {   // an ack does not carry the held prefix over an entry that only a
+        // round's covers carry: entry 1, made while no link was up, waits for
+        // the xdone, and so does entry 2, acked by its write's ack before it
+        Solo p; p.link(); p.empty_stream(1); p.drain();
+        CHECK(p.s.create(1, "c", "a", "v").result == rl::Result::ok && p.s.create(1, "c", "b", "v").result == rl::Result::ok);
+        p.s.run(110); p.drain();
+        p.engine().link_down(2, Cause::lost, p.now()); p.s.run(10);
+        CHECK(p.s.state(1) == State::serving && p.s.remove(1, "c", "a").result == rl::Result::ok && p.s.kept(1, 0) == 1);
+        p.link(2, 0x03);
+        const std::vector<Type> stream = types(p.drain());   // the round's covers carry entry 1
+        CHECK(std::count(stream.begin(), stream.end(), Type::xchunk) >= 1 && stream.back() == Type::xend);
+        CHECK(p.s.remove(1, "c", "b").result == rl::Result::ok && p.s.kept(1, 0) == 2);
+        uint64_t seq = 0;
+        for (const rl::Msg& m : p.drain())
+            if (m.type == Type::write) seq = m.seq;
+        CHECK(seq != 0);
+        rl::Msg ack = Solo::msg(Type::ack, 0); ack.seq = seq;
+        p.hand(ack);
+        CHECK(p.s.count(1, Event::link_down) == 1 && p.s.kept(1, 0) == 2 && p.s.count(1, Event::deletes_acked) == 0);
+        p.empty_stream(1);
+        p.hand(Solo::msg(Type::xdone, 1));
+        CHECK(p.s.kept(1, 0) == 0 && p.s.count(1, Event::deletes_acked) == 1 && last_of(p.s, 1, Event::deletes_acked).a == 2);
+        CHECK(p.s.count(1, Event::link_down) == 1);
+    }
     {   // a write the store has no room for: counted, missing here, and the link stays
         SimOptions o; o.stores[0].config.budget = 16384;
         Solo p(o); p.link(2, 0x03); p.empty_stream(1, 2); p.drain();

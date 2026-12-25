@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The background send: local writes answered at once, batches, touches,
 // sequence numbers, acknowledgements and deletion entries.
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -111,6 +112,25 @@ void deletes() {
         s.create(1, "c", "k", "v");
         CHECK(s.remove_context(1, "c").result == rl::Result::ok && s.kept(1, 0) == 1 && s.calls(1).end()[-2] == "keep");
         s.start(2); CHECK(s.settle() && s.kept(1, 0) == 0 && last_of(s, 1, Event::deletes_acked).a == 1);
+    }
+    if (wanted("one_ack_many")) {   // one ack that covers several carried deletes drops them at once: one deletes_acked, one drop
+        for (int n : {2, 3}) {
+            Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle());
+            for (int i = 0; i < n; ++i) s.create(1, "c", "k" + std::to_string(i), "v");
+            CHECK(s.settle());
+            const unsigned acked = s.count(1, Event::deletes_acked);
+            const size_t drops = std::count(s.calls(1).begin(), s.calls(1).end(), std::string("drop"));
+            s.hold_type(2, 1, rl::Type::ack, true);   // the peer's own acks wait
+            for (int i = 0; i < n; ++i) CHECK(s.remove(1, "c", "k" + std::to_string(i)).result == rl::Result::ok);
+            CHECK(s.run_until([&] { return s.read(2, "c", "k" + std::to_string(n - 1)).result == rl::Result::missing; }));
+            CHECK(s.kept(1, 0) == static_cast<size_t>(n));
+            // Every write the node sent on the link is one seq, from 1.
+            s.inject(2, 1, ack_frame(0, s.frames(1, 2, rl::Type::write)));
+            s.run(1);
+            CHECK(s.kept(1, 0) == 0 && s.count(1, Event::deletes_acked) == acked + 1);
+            CHECK(static_cast<size_t>(std::count(s.calls(1).begin(), s.calls(1).end(), std::string("drop"))) == drops + 1);
+            CHECK(last_of(s, 1, Event::deletes_acked).a == static_cast<uint64_t>(n));
+        }
     }
 }
 

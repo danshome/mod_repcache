@@ -152,10 +152,12 @@ bool Impl::resume(Peer& p, const Msg& m, Now now) {
     p.upkeep = Upkeep::none;
     if ((m.flags & hello_resume) == 0 || m.generation != p.generation || m.stores != p.announced) {
         // The peer restarted. What was kept is given up, as for a loss; the
-        // hello of this node that may still wait for the far end stays.
-        host.event(Event::link_down, 0, p.node, static_cast<uint64_t>(Cause::resume_failed), 1);
+        // hello of this node that may still wait for the far end stays. A
+        // node that leaves expects its links to end: no loss then, as in
+        // resume_failed.
+        host.event(Event::link_down, 0, p.node, static_cast<uint64_t>(Cause::resume_failed), !leaving);
         lose(p, true);
-        peer_lost(p, now);
+        if (!leaving) peer_lost(p, now);
         return false;
     }
     p.refusal = Cause::none;

@@ -550,6 +550,10 @@ def planned_stop(exe, base):
             time.sleep(1.5)   # longer than the keepalive bound: nothing follows the leave
             ensure(p.state(2).startswith("serving"), "node 2 serving after the leave (%s)" % setting)
             ensure(not p[2].events("peer_lost"), "the leave is no loss")
+            downs = p[2].events("link_down")
+            ensure(downs and downs[-1].get("loss") == "0", "the leave's link_down has loss=0: %s" % downs)
+            losses = p.report(2)[("peer", "1")]["losses"]
+            ensure(losses == "0", "node 2 reports losses=0 after the leave (%s): %s" % (setting, losses))
             for key in answered:
                 ensure(p.read(2, "c", key).startswith("ok "), "write %s held by node 2" % key)
         finally:
@@ -591,6 +595,9 @@ def peer_loss(exe, base):
             # Kill.
             p.end(2)
             check([1], {1: 0})
+            losses = p.report(1)[("peer", "2")]["losses"]
+            ensure(losses == "1", "node 1 reports losses=1 after the kill (%s): %s" % (setting, losses))
+            ensure(p[1].events("link_down")[-1].get("loss") == "1", "the kill's link_down has loss=1")
             p.start(2)
             p.wait_state(1, "serving")
             p.wait_state(2, "serving")
@@ -730,8 +737,13 @@ def two_servers(exe, base):
         p.start(1)
         ensure(p.state(1) == "failed too_many_members", "three members refused")
         ensure(p.read(1, "c", "k") == "unavailable", "nothing served")
-        lines = [l for l in p[1].all_lines() if "cause=too_many_members" in l]
-        ensure(len(lines) == 1, "one line with the cause: %s" % lines)
+
+        # The reader thread may not have taken the line from stderr yet.
+        def lines():
+            return [l for l in p[1].all_lines() if "cause=too_many_members" in l]
+
+        wait_for(lambda: lines(), 5, "the line with the cause")
+        ensure(len(lines()) == 1, "one line with the cause: %s" % lines())
     finally:
         p.close()
 

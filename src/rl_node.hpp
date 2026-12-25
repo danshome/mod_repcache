@@ -104,8 +104,8 @@ struct Report { std::vector<StoreReport> stores; std::vector<PeerReport> peers; 
 // What the node writes to its Sink, besides the transport's own lines:
 //   state   store: state, cause, records; at every state change
 //   <event> the fixed label of each engine event (name(Event)), with its
-//           numbers under fixed names (cause, round, mode, items, records,
-//           why, stream, reason, stores, type, length, entry), except swept,
+//           numbers under fixed names (cause, loss, round, mode, items,
+//           records, why, stream, reason, stores, type, length, entry), except swept,
 //           which is not written or counted, deletes_acked, which is only
 //           counted (StoreReport::deletes_acked), and left, which stop writes
 //   left    acked, sent: once, when stop has ended the leave

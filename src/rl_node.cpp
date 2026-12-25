@@ -19,7 +19,7 @@ namespace {
 std::pair<const char*, const char*> fields_of(Event e) {
     switch (e) {
     case Event::link_up: return {"stores", nullptr};
-    case Event::link_down:
+    case Event::link_down: return {"cause", "loss"};
     case Event::link_refused:
     case Event::store_refused: return {"cause", nullptr};
     case Event::exchange_begin: return {"round", "mode"};

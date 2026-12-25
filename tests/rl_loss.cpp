@@ -382,11 +382,71 @@ void operator_and_limit() {
 }  // namespace
 
 // With no argument every case is run; with one, the case of that name.
+// The node's last link_down: its b says whether the end was an unexplained loss.
+uint64_t last_loss(const Sim& s, unsigned node) { return last_of(s, node, Event::link_down).b; }
+
+void loss_flag() {
+    if (wanted("flag_cut_serving")) {   // a cut while Serving is a loss
+        Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle());
+        s.cut(1, 2); s.run(10);
+        CHECK(s.count(1, Event::link_down) == 1 && last_loss(s, 1) == 1 && last_loss(s, 2) == 1);
+    }
+    if (wanted("flag_cut_joining")) {   // a cut while Joining is a loss too, though no store reports peer_lost
+        Sim s(1, {}); s.start(1); s.start(2); s.hold_type(2, 1, rl::Type::xend, true);
+        CHECK(s.run_until([&] { return s.linked(1, 2) && s.frames(1, 2, rl::Type::xend) == 1; }));
+        CHECK(s.state(1) == State::joining);
+        s.cut(1, 2); s.run(10);
+        CHECK(s.count(1, Event::link_down) == 1 && last_loss(s, 1) == 1 && s.count(1, Event::peer_lost) == 0);
+    }
+    if (wanted("flag_planned")) {   // a close the carrier reports as planned is none
+        Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle());
+        s.engine(1).link_down(2, Cause::planned, s.now_of(1));
+        CHECK(last_down(s, 1) == Cause::planned && last_loss(s, 1) == 0 && s.count(1, Event::peer_lost) == 0);
+    }
+    if (wanted("flag_bye")) {   // the end of a link whose peer said bye is none
+        Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle());
+        s.leave(2); s.run(10);
+        CHECK(s.count(1, Event::peer_left) == 1 && s.count(1, Event::link_down) == 1 && last_loss(s, 1) == 0);
+        CHECK(s.count(1, Event::peer_lost) == 0);
+    }
+    if (wanted("flag_leaving")) {   // nor is the end of a link of a node that leaves
+        Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle());
+        s.engine(1).leave(s.now_of(1)); s.cut(1, 2); s.run(10);
+        CHECK(s.count(1, Event::link_down) == 1 && last_loss(s, 1) == 0 && s.count(1, Event::peer_lost) == 0);
+    }
+    if (wanted("flag_no_resume")) {   // no resume within resume_wait: a loss, but none for a node that leaves meanwhile
+        for (bool leave : {false, true}) {
+            Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle());
+            s.cut_after_next(1, 2, rl::Type::rehandshake_ack);
+            s.engine(1).request_rehandshake(2, 1, s.now_of(1));
+            CHECK(s.run_until([&] { return s.count(1, Event::rehandshake_begin) == 1; }));
+            if (leave) s.engine(1).leave(s.now_of(1));
+            CHECK(s.run_until([&] { return downs(s, 1, Cause::resume_failed) == 1; }));
+            CHECK(last_loss(s, 1) == (leave ? 0u : 1u) && s.count(1, Event::peer_lost) == (leave ? 0u : 1u));
+        }
+    }
+    if (wanted("flag_restarted")) {   // the peer restarted in the gap: a loss, but none for a node that leaves meanwhile
+        for (bool leave : {false, true}) {
+            Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle());
+            s.hold_type(2, 1, rl::Type::hello, true);
+            s.restart_after_next(2, rl::Type::rehandshake_ack);
+            s.engine(1).request_rehandshake(2, 1, s.now_of(1));
+            // Node 1 has the new connection, and the restarted peer's hello waits.
+            CHECK(s.run_until([&] { return s.count(1, Event::rehandshake_begin) == 1 && s.frames(1, 2, rl::Type::hello) >= 2; }));
+            if (leave) s.engine(1).leave(s.now_of(1));
+            s.hold_type(2, 1, rl::Type::hello, false);
+            CHECK(s.run_until([&] { return downs(s, 1, Cause::resume_failed) == 1; }, 2000));
+            CHECK(last_loss(s, 1) == (leave ? 0u : 1u) && s.count(1, Event::peer_lost) == (leave ? 0u : 1u));
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) only = argv[1];
     loss();
     leaving();
     failed_while_running();
     operator_and_limit();
+    loss_flag();
     return 0;
 }
