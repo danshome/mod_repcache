@@ -131,7 +131,8 @@ bool set_timing(rl::Timing& t, const std::string& field, uint32_t ms) {
         {"refresh", &rl::Timing::refresh}, {"refresh_stagger", &rl::Timing::refresh_stagger},
         {"resume_wait", &rl::Timing::resume_wait}, {"exchange_stall", &rl::Timing::exchange_stall},
         {"sweep", &rl::Timing::sweep}, {"leave", &rl::Timing::leave}, {"accept_rest", &rl::Timing::accept_rest},
-        {"error_pause", &rl::Timing::error_pause}, {"poll_max", &rl::Timing::poll_max}};
+        {"error_pause", &rl::Timing::error_pause}, {"poll_max", &rl::Timing::poll_max},
+        {"rotation_retry", &rl::Timing::rotation_retry}};
     auto it = fields.find(field);
     if (it == fields.end()) return false;
     t.*(it->second) = ms;
