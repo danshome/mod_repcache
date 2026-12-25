@@ -461,8 +461,11 @@ void Impl::lose(Peer& p, bool farewell) {
         p.announced = 0;
         p.tolerance_s = 0;
         std::vector<int>().swap(p.theirs);
-        // A re-handshake under way ends with the link.
+        // A re-handshake under way ends with the link. So does a requested
+        // start, made or not: the next connection is made after the request,
+        // as after a gap, and the next hello sets the next refresh.
         p.upkeep = Upkeep::none;
+        p.requested = false;
         for (Frame& f : p.held)
             if (f.charged) release(stores[static_cast<size_t>(f.store)], f.charged);
         p.held.clear();

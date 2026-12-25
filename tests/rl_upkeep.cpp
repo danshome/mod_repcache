@@ -131,6 +131,24 @@ void directed() {
         s.run(5000);
         CHECK(s.count(asker, Event::rehandshake_end) == 1);                 // and it was asked for once
     }
+    // A requested start that was sent, and whose link was lost before any answer, ends with that
+    // connection: the next connection postdates the request. The lower node's own refresh is due again
+    // from the next hello (refresh 20 s here: two or more in 60 s), at either asker.
+    for (unsigned asker : {1u, 2u}) {
+        if (!wanted(asker == 1 ? "asked_then_lost_lower" : "asked_then_lost_higher")) continue;
+        const unsigned other = 3 - asker;
+        SimOptions o; o.timing.refresh = 20000; o.timing.refresh_stagger = 2000;
+        Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+        s.hold_type(asker, other, rl::Type::rehandshake, true);
+        s.engine(asker).request_rehandshake(static_cast<uint16_t>(other), 2, now_of(s, asker));
+        s.run(50);
+        s.cut(1, 2); s.run(12000);
+        s.hold_type(asker, other, rl::Type::rehandshake, false);
+        s.heal(1, 2); CHECK(s.settle());
+        const unsigned before = s.count(1, Event::rehandshake_end);
+        s.run(60000);
+        CHECK(s.count(1, Event::rehandshake_end) >= before + 2 && s.count(2, Event::rehandshake_end) >= before + 2);
+    }
 }
 
 }  // namespace

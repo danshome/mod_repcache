@@ -247,8 +247,9 @@ void Engine::request_rehandshake(uint16_t peer, uint8_t reason, Now now) {
     if (!p || (reason != reason_refresh && reason != reason_rotation)) return;
     // Due at once, and still due when a hello is accepted before it starts:
     // a connection being made now may have been made before what the start
-    // was asked for, such as a rotated key. The next gap that begins ends the
-    // request; at worst one re-handshake more than needed is made.
+    // was asked for, such as a rotated key. The next gap, or the end of the
+    // connection, ends the request; at worst one re-handshake more than
+    // needed is made.
     p->due_at = now.mono_ms;
     p->due_reason = reason;
     p->requested = true;
