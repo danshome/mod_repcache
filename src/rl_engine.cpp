@@ -426,8 +426,9 @@ void Impl::lose(Peer& p, bool farewell) {
     // wait starts again from now; with no answer by its end it serves alone
     // with what it has taken, every cover first, so nothing deleted comes
     // back (docs/store-link.md, "States and causes", alone). A refusal the
-    // peer sent is an answer, not a loss: it keeps the store Joining. Strict
-    // stays Joining.
+    // peer sent is an answer, not a loss: it keeps the store Joining, and so
+    // does this node's own drop for a clock that reads ahead (drop_clock).
+    // Strict stays Joining.
     if (!gap && !spec.strict && p.refusal == Cause::none && (p.phase == Phase::stores || p.phase == Phase::up)) {
         for (int i : by_wire) {
             Hosted& s = stores[static_cast<size_t>(i)];
@@ -516,6 +517,11 @@ void Impl::refuse_link(Peer& p, Cause cause, Now now) {
     send_link(p, m, now);
     note_refusal(p, cause);
     drop(p, cause, now);
+}
+
+void Impl::drop_clock(Peer& p, Now now) {
+    p.refusal = Cause::clock;
+    drop(p, Cause::clock, now);
 }
 
 void Impl::refuse_store(size_t store, Peer& p, Cause cause, bool tell, Now) {
@@ -747,7 +753,7 @@ void Engine::received(uint16_t peer, const unsigned char* frame, size_t length, 
             case Type::ping:
                 allowed = true;
                 if (!e.clock_ok(*p, m.wall_ms, now, false)) {
-                    e.drop(*p, Cause::clock, now);
+                    e.drop_clock(*p, now);
                 } else {
                     Msg pong;
                     pong.type = Type::pong;
@@ -757,7 +763,7 @@ void Engine::received(uint16_t peer, const unsigned char* frame, size_t length, 
                 break;
             case Type::pong:
                 allowed = true;
-                if (!e.clock_ok(*p, m.wall_ms, now, false)) e.drop(*p, Cause::clock, now);
+                if (!e.clock_ok(*p, m.wall_ms, now, false)) e.drop_clock(*p, now);
                 break;
             case Type::refuse:
                 allowed = true;

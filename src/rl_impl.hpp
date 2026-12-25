@@ -105,7 +105,7 @@ struct Peer {
     uint64_t sent_at = 0;         // mono_ms a frame was last queued for the peer or taken by the carrier
     uint64_t pulled_at = 0;       // mono_ms the carrier last took a frame for the peer
     uint64_t stream_at = 0;       // mono_ms the peer last sent a frame of a round of any store, or the link came up
-    Cause refusal = Cause::none;  // the link-level refusal remembered for this peer
+    Cause refusal = Cause::none;  // the link-level refusal remembered for this peer, or a clock drop (drop_clock)
     uint32_t tolerance_s = 0;     // from the peer's hello
     size_t announced = 0;         // store hellos the peer's hello promised
     // For each store hello the peer has sent, by its position: this node's
@@ -299,6 +299,12 @@ struct Impl {
     void note_refusal(Peer&, Cause);
     // Refuses the peer's hello: tells it why, remembers the cause and drops.
     void refuse_link(Peer&, Cause, Now);
+    // Drops a link whose hello was accepted because the peer's clock reads
+    // ahead, in a ping, a pong or an item. The peer answered: the cause is
+    // remembered as at a hello refused for clock, so the drop is no plain
+    // loss to a store's begun merge (lose), and reason() says clock until a
+    // hello is accepted.
+    void drop_clock(Peer&, Now);
     // Records that the store exchanges nothing with this peer. With `tell`
     // the peer is owed a store_refuse.
     void refuse_store(size_t store, Peer&, Cause, bool tell, Now);

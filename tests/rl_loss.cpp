@@ -35,6 +35,16 @@ std::string bye_frame(uint8_t code) {
     return out;
 }
 
+// A ping or pong whose sender's clock reads wall_ms.
+std::string clock_frame(rl::Type type, uint64_t wall_ms) {
+    rl::Msg m;
+    m.type = type;
+    m.wall_ms = wall_ms;
+    std::string out;
+    rl::encode(m, out);
+    return out;
+}
+
 unsigned drops_of(const Sim& s, unsigned node) {
     unsigned total = 0;
     for (const std::string& call : s.calls(node))
@@ -119,6 +129,34 @@ void leaving() {
         CHECK(s.state(2) == State::joining && s.engine(2).reason(0) == Cause::clock);   // node 1 up and refusing
         s.kill(1); s.run(40000);
         CHECK(s.state(2) == State::joining && s.engine(2).reason(0) == Cause::clock);   // and after it is gone
+    }
+    // A never-served node mid-merge drops the link itself because the peer's clock reads ahead: in a ping,
+    // in a pong, or in an item the peer stamped after its clock stepped ahead. The peer answered, so that is
+    // no plain loss: the node stays Joining past startup_wait, with reason clock, while the back-off (35 s
+    // or more) keeps the next link away. A clock that is right again lets that link merge.
+    for (const char* how : {"ping", "pong", "item"}) {
+        if (!wanted((std::string("clock_mid_merge_") + how).c_str())) continue;
+        SimOptions o; o.chunk_bytes = 1024; o.timing.backoff_min = 70000; o.timing.backoff_max = 80000;
+        Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+        s.kill(1); s.run(100); s.engine(2).serve_alone(s.now_of(2));
+        fill(s, 2, 300);
+        s.delay(1, 2, 20, 20);
+        s.start(1);
+        CHECK(s.run_until([&] { return s.frames(2, 1, rl::Type::xchunk) >= 3; }) && s.state(1) == State::joining);
+        const std::string mine(how);
+        if (mine == "item") {
+            s.skew(2, 8000);
+            CHECK(s.create(2, "c", "ahead", "v").result == rl::Result::ok);
+        } else {
+            s.inject(2, 1, clock_frame(mine == "ping" ? rl::Type::ping : rl::Type::pong, s.wall(1) + 8000));
+        }
+        CHECK(s.run_until([&] { return downs(s, 1, Cause::clock) == 1; }, 5000));
+        s.run(31000);
+        CHECK(s.state(1) == State::joining && s.engine(1).reason(0) == Cause::clock && s.count(1, Event::link_up) == 1);
+        CHECK(s.state(2) == State::serving);
+        if (mine == "item") continue;   // node 2 still reads ahead: its next hello is refused
+        CHECK(s.run_until([&] { return s.state(1) == State::serving; }, 60000));
+        CHECK(last_cause(s, 1) != Cause::alone && s.count(1, Event::link_up) == 2 && same(s, 1, 2));
     }
     if (wanted("merge_lost_per_store")) {   // a store that already serves does not hold back one whose merge was lost
         SimOptions o; o.chunk_bytes = 1024; o.stores = {plain("s"), plain("t")};

@@ -194,8 +194,10 @@ struct Host {
 // gives it for a store that is Joining meanwhile.
 //
 // Every ping and pong carries the sender's clock too. One that reads more
-// than the tolerance ahead drops the link with cause clock; the next hello is
-// then refused. One that reads behind is not judged: the time a frame spent
+// than the tolerance ahead drops the link with cause clock, as does an item
+// stamped that far ahead; the next hello is then refused. The drop is
+// remembered as that refusal is, so it is an answer and no plain loss: a store
+// that never served stays Joining. One that reads behind is not judged: the time a frame spent
 // on its way makes it read behind, by any amount on a slow link, and never
 // ahead. A clock that has fallen behind is caught by its own node, to which
 // every other clock reads ahead, and a link too slow to use is ended by the

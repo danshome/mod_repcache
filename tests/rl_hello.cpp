@@ -1045,7 +1045,9 @@ void hostile_frames() {
             CHECK(downs(s, behind, Cause::clock) == 1 && s.count(behind, Event::link_down) == 1);
             CHECK(downs(s, ahead, Cause::clock) == 0 && downs(s, ahead, Cause::closed) == 1 && s.count(ahead, Event::link_down) == 1);
             CHECK(s.count(1, Event::link_refused) == 0 && s.count(2, Event::link_refused) == 0);
-            CHECK(s.engine(1).reason(0) == Cause::start);                   // a drop is not a refusal until a hello is refused
+            // The node that dropped for the clock has its answer and says so at once; the other
+            // node saw only a close, and says clock once a hello is refused
+            CHECK(s.engine(behind).reason(0) == Cause::clock && s.engine(ahead).reason(0) == Cause::start);
             s.run(1000);                                                    // which the next one is, by both
             CHECK(s.count(1, Event::link_refused) >= 1 && s.engine(1).reason(0) == Cause::clock);
             CHECK(s.count(2, Event::link_refused) >= 1 && s.engine(2).reason(0) == Cause::clock);

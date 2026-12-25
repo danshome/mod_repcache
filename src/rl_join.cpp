@@ -402,7 +402,7 @@ bool Impl::merge_items(size_t store, Peer& p, const std::vector<std::string>& it
         // a ping that reads ahead says.
         if (!clock.observe(item.stamp, now.wall_ms, tolerance) ||
             !clock.observe(item.incarnation, now.wall_ms, tolerance)) {
-            drop(p, Cause::clock, now);
+            drop_clock(p, now);
             return false;
         }
         if (touches_only && item.kind != rs::Item::touch) {
