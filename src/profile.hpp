@@ -32,8 +32,8 @@ void prepare_directory(const std::string& path, bool create);
 // Reads a small file this module keeps (a record or a key) through one
 // handle that shares read, write and delete, so that the file can be
 // replaced or removed while it is read. False unless it is a regular file
-// on a disk, not a reparse point, with one link, from 1 to max bytes, read
-// whole; with owner_only,
+// on a disk, not a reparse point, with at most one link (a handle that meets
+// a replace sees none), from 1 to max bytes, read whole; with owner_only,
 // its ACL must also be the enrollment's private one.
 bool read_checked_file(const std::filesystem::path& path, size_t max, bool owner_only,
                        std::vector<unsigned char>& out);

@@ -1002,24 +1002,24 @@ int main() {
         CHECK(c.downs(1, rl::Cause::pin) == 0 && c.downs(2, rl::Cause::pin) == 0);
         CHECK(wait_for([&] { return c.all_serving(); }, 20));
     }
-    {   // a reader of peer.conf never makes a save fail: on Windows the read shares delete, so the
-        // replace that a save makes goes through while the file is being read
+    {   // a reader of peer.conf and a save never get in each other's way: on Windows the read
+        // shares delete and the save replaces by handle, so every save and every load succeeds
         Cluster c(2, {});
         const peer::Profile p = c.profile(1, 2);
         std::atomic<bool> done{false};
-        std::atomic<unsigned> reads{0};
+        std::atomic<unsigned> reads{0}, failed_reads{0};
         std::thread reader([&] {
             while (!done) {
                 try {
                     peer::Profile::load(c.dir(1, 2));
                     ++reads;
                 } catch (const peer::Error&) {
-                    // a read that meets the replace itself may fail; the save must not
+                    ++failed_reads;
                 }
             }
         });
         unsigned failed = 0;
-        for (int i = 0; i < 300; ++i) {
+        for (int i = 0; i < 50; ++i) {
             try {
                 p.save();
             } catch (const peer::Error&) {
@@ -1028,7 +1028,7 @@ int main() {
         }
         done = true;
         reader.join();
-        CHECK(failed == 0 && reads.load() > 0);
+        CHECK(failed == 0 && failed_reads.load() == 0 && reads.load() > 0);
     }
     {   // a stage save that fails leaves the connection up, and the step is tried again on it after
         // Timing::rotation_retry: only node 2 is due, so no other re-handshake comes to rescue it

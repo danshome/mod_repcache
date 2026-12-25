@@ -124,7 +124,7 @@ bool read_checked_file(const fs::path& path, size_t max, bool owner_only, std::v
     if (!file || GetFileType(file.get())!=FILE_TYPE_DISK || (owner_only && !protected_file(file.get())) ||
         !GetFileInformationByHandle(file.get(),&info) ||
         (info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY)) ||
-        info.nNumberOfLinks!=1 || info.nFileSizeHigh!=0 || info.nFileSizeLow==0 || info.nFileSizeLow>max)
+        info.nNumberOfLinks>1 || info.nFileSizeHigh!=0 || info.nFileSizeLow==0 || info.nFileSizeLow>max)
         return false;
     out.resize(info.nFileSizeLow);
     DWORD n=0;
@@ -225,9 +225,11 @@ Profile Profile::load(const std::string& dir) {
     require(fs::is_regular_file(fs::symlink_status(path)) && fs::file_size(path)<2048,
             "missing or unsafe enrollment record");
 #ifndef _WIN32
+    // At most one link: a hard link is refused, but a lookup that meets a save's
+    // rename can see the replaced file with none.
     struct stat mode{};
     require(lstat(path.c_str(),&mode)==0 && mode.st_uid==geteuid() &&
-            (mode.st_mode&077)==0 && mode.st_nlink==1,"unsafe enrollment permissions");
+            (mode.st_mode&077)==0 && mode.st_nlink<=1,"unsafe enrollment permissions");
 #endif
 #ifdef _WIN32
     // Read through one checked handle that shares delete, so that a save can
