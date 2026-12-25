@@ -159,8 +159,9 @@ private:
     // mutex, each time next_frame(peer) has said false.
     void set_empty_hook(std::function<void(uint16_t peer)>);
     // Set before start: the next n saves of a rotation step throw, before
-    // the record is written or, with after, once it is.
-    void set_save_faults(unsigned n, bool after);
+    // the record is written or, with after, once it is; and the next
+    // `reloads` reads of the record after a failed step fail.
+    void set_save_faults(unsigned n, bool after, unsigned reloads = 0);
     unsigned saves() const;   // the rotation saves that returned, from any thread
     bool running() const;     // the transport thread was started and not joined
     // The test seam: the next this many wake signals fail, as a failed send

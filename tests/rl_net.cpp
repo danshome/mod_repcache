@@ -173,6 +173,8 @@ struct Options {
     // For a node: how many of its rotation saves fail, and whether after the
     // record is written (TestAccess::fail_rotation_saves); its first start only.
     std::map<unsigned, std::pair<unsigned, bool>> save_faults;
+    // For a node: how many reads of the record after a failed step fail; first start only.
+    std::map<unsigned, unsigned> reload_faults;
 };
 
 struct Write {
@@ -330,7 +332,9 @@ public:
         // Only the node's first start has them.
         const auto faults = options_.save_faults.find(node);
         if (faults != options_.save_faults.end()) {
-            rl::TestAccess::fail_rotation_saves(*n.net, faults->second.first, faults->second.second);
+            const auto reloads = options_.reload_faults.find(node);
+            rl::TestAccess::fail_rotation_saves(*n.net, faults->second.first, faults->second.second,
+                                                reloads == options_.reload_faults.end() ? 0 : reloads->second);
             options_.save_faults.erase(faults);
         }
         {
@@ -1040,6 +1044,65 @@ int main() {
         CHECK(c.labels(2, "key_offered") == 1 && c.count(2, rl::Event::link_down) == 0);
         CHECK(c.downs(1, rl::Cause::rotation_conflict) == 0 && c.downs(2, rl::Cause::rotation_conflict) == 0);
         CHECK(wait_for([&] { return c.all_serving(); }, 20));
+    }
+    {   // a promote save (node 1, step 1) and a retire save (node 2, step 2) that fail are tried again
+        // on the same connection: node 2 already uses its new key, node 1 holds it as the next one
+        Options o;
+        o.timing.rotation_retry = 500;
+        o.save_faults[1] = {1, false};
+        o.save_faults[2] = {1, false};
+        Cluster c(2, o);
+        auto two = c.profile(2, 1);
+        const peer::Pin old_name = two.key_name;
+        two.retired = two.key_name;
+        two.key_name = peer::random_nonce();
+        two.local_pin = peer::Identity::create(two.directory, peer::hex(two.key_name)).pin;
+        two.save();
+        auto one = c.profile(1, 2);
+        one.remote_next = two.local_pin;
+        one.save();
+        c.start_all();
+        CHECK(wait_for([&] {
+            return c.labels(1, "peer_key_current") == 1 && c.labels(2, "key_retired") == 1 && c.linked(1, 2);
+        }, 20));
+        CHECK(c.labels(1, "rotation_failed") == 1 && c.labels(2, "rotation_failed") == 1);
+        const auto after1 = c.profile(1, 2), after2 = c.profile(2, 1);
+        CHECK(after1.remote_pin == two.local_pin && after1.remote_next == peer::Pin{});
+        CHECK(after2.retired == peer::Pin{} && !opens(after2, old_name));
+        CHECK(c.count(1, rl::Event::link_down) == 0 && c.count(2, rl::Event::link_down) == 0);
+    }
+    {   // an offer save (step 4) that fails is tried again on the same connection: node 2 holds a
+        // staged key from before, so the save before its offer is its first
+        Options o;
+        o.timing.rotation_retry = 500;
+        o.save_faults[2] = {1, false};
+        Cluster c(2, o);
+        auto two = c.profile(2, 1);
+        two.staged_name = peer::random_nonce();
+        two.staged_pin = peer::Identity::create(two.directory, peer::hex(two.staged_name)).pin;
+        two.save();
+        c.start_all();
+        CHECK(wait_for([&] { return c.labels(2, "key_current") == 1 && c.linked(1, 2); }, 20));
+        CHECK(c.labels(2, "rotation_failed") == 1 && c.labels(2, "key_offered") == 1);
+        CHECK(c.labels(2, "key_staged") == 0 && c.profile(2, 1).local_pin == two.staged_pin);
+        CHECK(c.count(2, rl::Event::link_down) == 0);
+    }
+    {   // a failed step whose record cannot be read back stops the rotation for the peer: it is not
+        // tried again, and the link goes on with the keys it has
+        Options o;
+        o.rotate_after_s = 3600;
+        o.timing.rotation_retry = 200;
+        o.save_faults[2] = {1, false};
+        o.reload_faults[2] = 1;
+        Cluster c(2, o);
+        c.age_enrollment(2, 1, 7200);
+        const auto before2 = c.profile(2, 1);
+        c.start_all();
+        CHECK(wait_for([&] { return c.labels(2, "rotation_failed") == 1 && c.linked(1, 2); }, 20));
+        sleep_ms(2000);   // ten retry intervals
+        CHECK(c.labels(2, "rotation_failed") == 1 && c.labels(2, "key_staged") == 0);
+        CHECK(c.labels(2, "key_offered") == 0 && c.profile(2, 1).local_pin == before2.local_pin);
+        CHECK(c.linked(1, 2) && c.count(2, rl::Event::link_down) == 0);
     }
     {   // a key offer that does not fit what the receiver holds drops the link
         Options o;

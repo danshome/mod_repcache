@@ -145,6 +145,9 @@ struct Net::Impl {
         // A rotation step failed and its record could not be read back:
         // nothing more of the rotation is done for this peer until restart.
         bool rotation_stopped = false;
+        // A key a failed stage made and could not remove: removed before the
+        // next attempt makes another, so retries leave at most one behind.
+        peer::Pin leftover_key{};
         Control control;               // under control_mutex
         // Waiter slots of this turn.
         size_t listen_slot = SIZE_MAX, conn_slot = SIZE_MAX;
@@ -170,8 +173,10 @@ struct Net::Impl {
     const Peer* current = nullptr;
     // The test seam (tests/rl_test_access.hpp), set before start: the next
     // save_faults rotation saves fail, before the record is written or, with
-    // save_fault_after, after it. saves counts the saves that returned.
-    unsigned save_faults = 0;
+    // save_fault_after, after it. saves counts the saves that returned. The
+    // next reload_faults reads of the record after a failed step fail, so
+    // that the rotation stops for the peer.
+    unsigned save_faults = 0, reload_faults = 0;
     bool save_fault_after = false;
     std::atomic<unsigned> saves{0};
 
@@ -405,6 +410,10 @@ struct Net::Impl {
     // until the process restarts; the keys in use stay as they are.
     void rotation_failed(Peer& p, uint64_t step) {
         try {
+            if (reload_faults > 0) {
+                --reload_faults;
+                throw peer::Error("rotation reload failed");
+            }
             p.profile = peer::Profile::load(p.profile.directory);
         } catch (const std::exception&) {
             p.rotation_stopped = true;
@@ -421,6 +430,15 @@ struct Net::Impl {
     // Makes and saves a new local key. False, the failure handled, when it
     // could not be.
     bool stage(Peer& p) {
+        if (p.leftover_key != peer::Pin{}) {
+            try {
+                peer::Identity::remove(p.profile.directory, peer::hex(p.leftover_key));
+                p.leftover_key = {};
+            } catch (const std::exception&) {
+                line("key_remove_failed", p);   // no new key while this one stays
+                return false;
+            }
+        }
         const peer::Pin name = peer::random_nonce();
         try {
             const peer::Identity id = peer::Identity::create(p.profile.directory, peer::hex(name));
@@ -435,7 +453,8 @@ struct Net::Impl {
                 try {
                     peer::Identity::remove(p.profile.directory, peer::hex(name));
                 } catch (const std::exception&) {
-                    line("key_remove_failed", p);   // the unused key stays on the disk
+                    line("key_remove_failed", p);   // the unused key stays on the disk, for now
+                    p.leftover_key = name;
                 }
             }
             return false;
@@ -958,10 +977,11 @@ void Net::set_empty_hook(std::function<void(uint16_t)> hook) {
     impl_->empty_hook = std::move(hook);
 }
 
-void Net::set_save_faults(unsigned n, bool after) {
+void Net::set_save_faults(unsigned n, bool after, unsigned reloads) {
     peer::require(!impl_->started, "transport already started");
     impl_->save_faults = n;
     impl_->save_fault_after = after;
+    impl_->reload_faults = reloads;
 }
 
 unsigned Net::saves() const { return impl_->saves.load(); }

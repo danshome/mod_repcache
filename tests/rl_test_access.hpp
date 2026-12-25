@@ -30,7 +30,9 @@ struct TestAccess {
     }
     // Before start: the next n saves of a key rotation step throw, before
     // the record is written or, with after, once it is; and how many returned.
-    static void fail_rotation_saves(Net& net, unsigned n, bool after) { net.set_save_faults(n, after); }
+    static void fail_rotation_saves(Net& net, unsigned n, bool after, unsigned reloads = 0) {
+        net.set_save_faults(n, after, reloads);
+    }
     static unsigned rotation_saves(const Net& net) { return net.saves(); }
     // The next n wake signals of any Net fail: wake() throws, and the signal
     // of ready() and drop() writes net_error.
