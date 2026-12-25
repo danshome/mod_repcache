@@ -972,20 +972,28 @@ int main() {
         c.start_all();
         CHECK(wait_for([&] { return c.labels(2, "key_current") == 1; }, 20));
         // The save that threw is not counted; the one before the key_ack is:
-        // the key_ack never follows a save that threw.
-        CHECK(c.saves(1) == 1);
+        // the key_ack never follows a save that threw. The re-handshake node 2
+        // asks for after the key_ack can already have made node 1 take the new
+        // key, with one more save and its peer_key_current line.
+        CHECK(wait_for([&] {   // until that line, if any, follows its save
+            const unsigned taken = c.labels(1, "peer_key_current");
+            return c.saves(1) == 1 + taken;
+        }, 5));
         CHECK(c.labels(1, "rotation_failed") == 1 && c.labels(1, "key_received") == 1);
         bool rotation_save = false;
         for (uint64_t r : c.disconnect_reasons(1)) rotation_save = rotation_save || r == rl::Net::end_rotation_save;
         CHECK(rotation_save);
-        // The next connection uses node 2's new key, which node 1 takes. A
-        // restart of node 1 makes it now.
+        // The next connection uses node 2's new key, which node 1 takes: on
+        // that re-handshake, or at the latest on the connection after a
+        // restart of node 1. The saved records show it; the lines of a node
+        // start anew with its restart, so they cannot count it across one.
         c.stop(1);
         c.start(1);
         CHECK(wait_for([&] {
             const auto mine = c.profile(2, 1);
             return mine.local_pin != before2.local_pin && c.profile(1, 2).remote_pin == mine.local_pin &&
-                   c.labels(1, "peer_key_current") == 1 && c.linked(1, 2);
+                   c.profile(1, 2).remote_next == peer::Pin{} && c.labels(1, "peer_key_current") <= 1 &&
+                   c.linked(1, 2);
         }, 20));
         CHECK(c.downs(1, rl::Cause::pin) == 0 && c.downs(2, rl::Cause::pin) == 0);
         CHECK(wait_for([&] { return c.all_serving(); }, 20));
