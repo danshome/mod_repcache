@@ -429,16 +429,22 @@ struct Net::Impl {
 
     // Makes and saves a new local key. False, the failure handled, when it
     // could not be.
-    bool stage(Peer& p) {
-        if (p.leftover_key != peer::Pin{}) {
-            try {
-                peer::Identity::remove(p.profile.directory, peer::hex(p.leftover_key));
-                p.leftover_key = {};
-            } catch (const std::exception&) {
-                line("key_remove_failed", p);   // no new key while this one stays
-                return false;
-            }
+    // Removes the key a failed stage left (leftover_key), if any. False, with
+    // key_remove_failed written, while it stays on the disk.
+    bool remove_leftover(Peer& p) {
+        if (p.leftover_key == peer::Pin{}) return true;
+        try {
+            peer::Identity::remove(p.profile.directory, peer::hex(p.leftover_key));
+            p.leftover_key = {};
+            return true;
+        } catch (const std::exception&) {
+            line("key_remove_failed", p);
+            return false;
         }
+    }
+
+    bool stage(Peer& p) {
+        if (!remove_leftover(p)) return false;   // no new key while that one stays
         const peer::Pin name = peer::random_nonce();
         try {
             const peer::Identity id = peer::Identity::create(p.profile.directory, peer::hex(name));
@@ -450,12 +456,8 @@ struct Net::Impl {
             // A directory sync error may come after the rename. Only remove a
             // new key that the record read back does not name.
             if (!p.rotation_stopped && p.profile.key_name != name && p.profile.staged_name != name) {
-                try {
-                    peer::Identity::remove(p.profile.directory, peer::hex(name));
-                } catch (const std::exception&) {
-                    line("key_remove_failed", p);   // the unused key stays on the disk, for now
-                    p.leftover_key = name;
-                }
+                p.leftover_key = name;
+                remove_leftover(p);   // or before the next attempt
             }
             return false;
         }
@@ -780,8 +782,8 @@ struct Net::Impl {
             current = &p;
             apply_control(p);
             if (!p.listens && !p.conn && t >= p.next_dial) dial(p);
-            if (p.conn && p.conn->up && !p.conn->dropping && p.conn->rotation_retry_at != 0 &&
-                t >= p.conn->rotation_retry_at)
+            // Set only on a connection that is up (rotation_on_connect).
+            if (p.conn && !p.conn->dropping && p.conn->rotation_retry_at != 0 && t >= p.conn->rotation_retry_at)
                 rotation_on_connect(p);
             if (p.next && t - p.next_since >= handshake_ms()) p.next.reset();
         }
@@ -811,7 +813,7 @@ struct Net::Impl {
             if (reading || writing || !c.hung) p.conn_slot = waiter.add(c.socket, reading, writing);
             if (!c.up) until = std::min(until, c.started + handshake_ms());
             if (c.dropping) until = std::min(until, c.close_at);
-            else if (c.up && c.rotation_retry_at != 0) until = std::min(until, c.rotation_retry_at);
+            else if (c.rotation_retry_at != 0) until = std::min(until, c.rotation_retry_at);
             if (c.up && c.holding && !c.dropping && can_receive(p)) busy = true;
             if (c.eof && !c.dropping) busy = true;
             // Work that no socket event announces: a ready raised inside tick,
