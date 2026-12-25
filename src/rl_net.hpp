@@ -77,7 +77,8 @@ struct Sink {
 //   key_remove_failed  (none): a staged key that no saved record names could not
 //                      be removed after its save failed; it stays on the disk
 //   net_error          (none): an error of this process, such as a listener that
-//                      failed, against the peer whose work it was (0 for none)
+//                      failed, against the peer whose work it was (0 for none),
+//                      or a join of the thread that failed in ~Net
 class Net {
 public:
     // Reasons a connection ended before it was up, for handshake_failed.
@@ -97,13 +98,17 @@ public:
     // when two entries name one node or one directory, or when an enrollment
     // cannot be loaded or a listener cannot be opened.
     Net(std::vector<PeerSpec>, const Timing&, size_t frame_limit, uint64_t rotate_after_s, Sink&);
-    ~Net();                            // stops if still running
+    // Stops if still running. Never throws: a join that fails is written as
+    // net_error, and the thread, told to stop, is detached and left its state.
+    ~Net();
     Net(const Net&) = delete;
     Net& operator=(const Net&) = delete;
 
     // Calls into the engine are made with engine_mutex held. Call start once.
     void start(Engine&, std::mutex& engine_mutex);
-    void stop();                                            // joins the thread; returns within 2 * peer_wait
+    // Joins the thread; returns within 2 * peer_wait. Throws std::system_error
+    // when the join fails.
+    void stop();
     // From Host::ready and Host::drop, any thread. Neither throws: a wake
     // signal that cannot be sent is written as net_error, and the thread
     // takes the work within poll_max.

@@ -110,7 +110,8 @@ struct Report { std::vector<StoreReport> stores; std::vector<PeerReport> peers; 
 //           counted (StoreReport::deletes_acked), and left, which stop writes
 //   left    acked, sent: once, when stop has ended the leave
 //   net_error  (none): a wake of the transport that failed; the transport
-//           takes the work within Timing::poll_max anyway
+//           takes the work within Timing::poll_max anyway. Also a join of
+//           the transport thread that failed when the node was destroyed
 //   deletion_file  store: reason, error; each time the store's deletion file
 //           fails (DeletionFile::Problem: a code of DeletionFile, and the errno or
 //           GetLastError of the call that failed, 0 when none did), at the

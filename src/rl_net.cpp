@@ -849,7 +849,23 @@ Net::Net(std::vector<PeerSpec> specs, const Timing& timing, size_t frame_limit, 
     }
 }
 
-Net::~Net() { stop(); }
+Net::~Net() {
+    try {
+        stop();
+    } catch (const std::exception&) {
+        // A join that failed (std::system_error) is written, not thrown out
+        // of a destructor. The thread was told to stop and may still run:
+        // it is detached, since destroying it joinable would end the
+        // process, and its state is left allocated so that it ends on
+        // memory that stays valid.
+        Impl& n = *impl_;
+        n.sink.line("net_error", 0, 0, nullptr, 0);
+        if (n.thread.joinable()) {
+            n.thread.detach();
+            static_cast<void>(impl_.release());
+        }
+    }
+}
 
 void Net::start(Engine& engine, std::mutex& engine_mutex) {
     Impl& n = *impl_;
