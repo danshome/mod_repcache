@@ -6,11 +6,18 @@
 #include <crtdbg.h>
 #include <cstdlib>
 
+// kernel32's SetErrorMode, declared as <windows.h> does, so that this header
+// need not bring <windows.h> and its macros into every test.
+extern "C" __declspec(dllimport) unsigned int __stdcall SetErrorMode(unsigned int mode);
+
 // In an MSVC Debug build abort() first opens a modal "abort() has been called"
 // box, and a test on an unattended runner then waits for it until CTest's
-// timeout. No box and no fault report: CRT reports go to stderr, and abort
-// ends the process at once (rs_check_aborts checks this).
+// timeout. No box and no fault report: CRT reports go to stderr, abort ends
+// the process at once (rs_check_aborts checks this), and a crash shows no
+// "has stopped working" box either (SEM_FAILCRITICALERRORS 0x1,
+// SEM_NOGPFAULTERRORBOX 0x2).
 inline const bool quiet_abort = [] {
+    SetErrorMode(0x0001u | 0x0002u);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #ifdef _DEBUG   // the report calls exist only in a Debug CRT
     _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
