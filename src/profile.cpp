@@ -163,7 +163,26 @@ Profile Profile::load(const std::string& dir) {
     require(lstat(path.c_str(),&mode)==0 && mode.st_uid==geteuid() &&
             (mode.st_mode&077)==0 && mode.st_nlink==1,"unsafe enrollment permissions");
 #endif
+#ifdef _WIN32
+    // Read with delete shared, and closed before parsing: a std::ifstream
+    // handle does not share delete, and while one is open the MoveFileExW
+    // that replaces this file (save) fails.
+    std::string text;
+    {
+        HANDLE h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                             nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        require(h!=INVALID_HANDLE_VALUE,"invalid peer settings");
+        char buffer[2048];
+        DWORD n=0;
+        const bool ok=ReadFile(h,buffer,sizeof buffer,&n,nullptr)!=0;
+        CloseHandle(h);
+        require(ok,"invalid peer settings");
+        text.assign(buffer,n);
+    }
+    std::istringstream in(text);
+#else
     std::ifstream in(path,std::ios::binary);
+#endif
     std::string format,role,tail;
     Profile p;
     p.directory=dir;

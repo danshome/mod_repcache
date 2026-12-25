@@ -165,7 +165,9 @@ void persist(const Path& file, EVP_PKEY* key) {
 }
 Key restore(const Path& file) {
     Bytes encrypted(65536);
-    HANDLE handle=CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+    // Delete is shared too, so that a read never makes the retirement of this
+    // key (Identity::remove) fail.
+    HANDLE handle=CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
                              FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     require(handle!=INVALID_HANDLE_VALUE,"identity unavailable");
     BY_HANDLE_FILE_INFORMATION info{};
