@@ -119,6 +119,9 @@ struct Net::Impl {
         // A peer sends at most one key_offer and one key_ack on a connection,
         // so own never holds more than one of each.
         bool offer_seen = false, ack_seen = false;
+        // steady_ms at which rotation_on_connect runs again on this
+        // connection, after a step whose save failed; 0 for none.
+        uint64_t rotation_retry_at = 0;
     };
     // What Host::ready and Host::drop leave for the transport thread.
     struct Control {
@@ -442,10 +445,13 @@ struct Net::Impl {
     }
 
     // On an established connection, in order; each step is saved before the
-    // next message leaves.
+    // next message leaves. A step whose save fails leaves the connection up
+    // and is tried again on it rotation_retry later (turn), unless the
+    // rotation stopped for this peer.
     void rotation_on_connect(Peer& p) {
         if (p.rotation_stopped) return;
         Conn& c = *p.conn;
+        c.rotation_retry_at = 0;
         peer::Profile& pr = p.profile;
         uint64_t step = step_promote;
         try {
@@ -464,7 +470,7 @@ struct Net::Impl {
             }
             bool staged_now = false;
             if (pr.staged_pin == peer::Pin{} && pr.retired == peer::Pin{} && due(pr)) {
-                if (!stage(p)) return;
+                if (!stage(p)) return retry_rotation(c, p);
                 staged_now = true;
             }
             step = step_offer;
@@ -477,7 +483,12 @@ struct Net::Impl {
             }
         } catch (const std::exception&) {
             rotation_failed(p, step);
+            retry_rotation(c, p);
         }
+    }
+
+    void retry_rotation(Conn& c, const Peer& p) {
+        if (!p.rotation_stopped) c.rotation_retry_at = steady_ms() + timing.rotation_retry;
     }
 
     void conflict(Peer& p) {
@@ -750,6 +761,9 @@ struct Net::Impl {
             current = &p;
             apply_control(p);
             if (!p.listens && !p.conn && t >= p.next_dial) dial(p);
+            if (p.conn && p.conn->up && !p.conn->dropping && p.conn->rotation_retry_at != 0 &&
+                t >= p.conn->rotation_retry_at)
+                rotation_on_connect(p);
             if (p.next && t - p.next_since >= handshake_ms()) p.next.reset();
         }
         current = nullptr;
@@ -778,6 +792,7 @@ struct Net::Impl {
             if (reading || writing || !c.hung) p.conn_slot = waiter.add(c.socket, reading, writing);
             if (!c.up) until = std::min(until, c.started + handshake_ms());
             if (c.dropping) until = std::min(until, c.close_at);
+            else if (c.up && c.rotation_retry_at != 0) until = std::min(until, c.rotation_retry_at);
             if (c.up && c.holding && !c.dropping && can_receive(p)) busy = true;
             if (c.eof && !c.dropping) busy = true;
             // Work that no socket event announces: a ready raised inside tick,

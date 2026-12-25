@@ -81,7 +81,9 @@ uint64_t error_code(const std::exception&) noexcept;
 //                      stopped: 1 when the saved record could not be read back,
 //                      so that the rotation stops for this peer until the process
 //                      restarts (the keys in use stay as they were), else 0. A
-//                      failure of steps 5 and 6 also ends the connection
+//                      failure of steps 5 and 6 also ends the connection; steps
+//                      1 to 4 are tried again on the same connection
+//                      Timing::rotation_retry later, unless stopped
 //   key_remove_failed  (none): a staged key that no saved record names could not
 //                      be removed after its save failed; it stays on the disk
 //   net_error          reason, error: an error of this process, against the peer

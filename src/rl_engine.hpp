@@ -38,16 +38,18 @@ enum class Event : uint8_t {
     left, by_operator, rehandshake_begin, rehandshake_end, dropped_frame, kept_refused };
 // Every bound is in milliseconds and none may be 0. send_interval is the
 // longest a write or a touch waits before it goes to the peer; leave the
-// longest a planned leave waits for the peer's bye_ack. The last three are
+// longest a planned leave waits for the peer's bye_ack. The last four are
 // the transport's (rl::Net): accept_rest is how long a listener rests after
 // an accept fails for want of a resource of this process, error_pause how
-// long its loop pauses after an error of this process, and poll_max the
-// longest one wait for socket events lasts.
+// long its loop pauses after an error of this process, poll_max the
+// longest one wait for socket events lasts, and rotation_retry how long
+// after a key rotation step whose save failed the step is tried again on
+// the same connection.
 struct Timing {
     uint32_t peer_wait = 800, startup_wait = 30000, backoff_min = 200, backoff_max = 5000,
              send_interval = 100, keepalive = 5000, refresh = 86400000, refresh_stagger = 60000,
              resume_wait = 3000, exchange_stall = 10000, sweep = 1000, leave = 10000;
-    uint32_t accept_rest = 100, error_pause = 50, poll_max = 1000;
+    uint32_t accept_rest = 100, error_pause = 50, poll_max = 1000, rotation_retry = 5000;
 };
 // link_allowance is what the store may use for its links, beside its budget;
 // 0 takes the larger of 1 MiB and an eighth of the budget.

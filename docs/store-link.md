@@ -72,6 +72,7 @@ All in milliseconds. None may be 0.
 | `accept_rest` | 100 | How long the listener rests after an accept failed for want of a resource of this process, such as file descriptors |
 | `error_pause` | 50 | How long the transport pauses after an error of this process, such as a failed poll, before it goes on |
 | `poll_max` | 1000 | The longest one wait of the transport for socket events lasts, whatever the next deadline |
+| `rotation_retry` | 5000 | How long after a key rotation step whose save failed (staging, offering, promoting or retiring a key, as on a full disk) the step is tried again on the same connection; each failure writes a `rotation_failed` line. A rotation that conflicts, or that has stopped for the peer, is not tried again |
 
 Two bounds follow from `peer_wait` and are not set on their own:
 

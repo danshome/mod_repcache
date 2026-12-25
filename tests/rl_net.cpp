@@ -990,6 +990,21 @@ int main() {
         CHECK(c.downs(1, rl::Cause::pin) == 0 && c.downs(2, rl::Cause::pin) == 0);
         CHECK(wait_for([&] { return c.all_serving(); }, 20));
     }
+    {   // a stage save that fails leaves the connection up, and the step is tried again on it after
+        // Timing::rotation_retry: only node 2 is due, so no other re-handshake comes to rescue it
+        Options o;
+        o.rotate_after_s = 3600;
+        o.timing.rotation_retry = 500;
+        o.save_faults[2] = {1, false};
+        Cluster c(2, o);
+        c.age_enrollment(2, 1, 7200);
+        c.start_all();
+        CHECK(wait_for([&] { return c.labels(2, "key_current") == 1; }, 20));
+        CHECK(c.labels(2, "rotation_failed") == 1 && c.labels(2, "key_staged") == 1);
+        CHECK(c.labels(2, "key_offered") == 1 && c.count(2, rl::Event::link_down) == 0);
+        CHECK(c.downs(1, rl::Cause::rotation_conflict) == 0 && c.downs(2, rl::Cause::rotation_conflict) == 0);
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+    }
     {   // a key offer that does not fit what the receiver holds drops the link
         Options o;
         o.rotate_after_s = 3600;
