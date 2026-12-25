@@ -664,7 +664,7 @@ void Impl::join_tick(Now now) {
             // that never served waits answered_wait() from the drop (lose).
             // Any other frame is no such evidence, and a stall with no recent
             // ping or pong is a plain loss: the peer may have vanished
-            // without closing (spec 4.6).
+            // without closing (docs/store-link.md, "States and causes").
             if (p.pinged_within(now, spec.timing.keepalive))
                 drop_answered(p, Cause::exchange_stalled, now);
             else

@@ -324,7 +324,7 @@ struct Impl {
     // not startup_wait (lose).
     void drop_answered(Peer&, Cause, Now);
     // The wait after such a drop: the longer of startup_wait and backoff_max,
-    // long enough for a live peer to redial at its longest back-off.
+    // long enough for a live peer to redial at this server's longest back-off.
     uint64_t answered_wait() const;
     // Records that the store exchanges nothing with this peer. With `tell`
     // the peer is owed a store_refuse.

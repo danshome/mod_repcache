@@ -431,7 +431,8 @@ void Impl::lose(Peer& p, bool farewell, bool answered) {
     // peer's pings or pongs still came (drop_answered), shows the peer was
     // there but not that it stays: the wait is answered_wait(), so
     // that a live peer redials first, and the store then serves alone as
-    // after a plain loss. Strict stays Joining.
+    // after a plain loss; a refused redial is an answer (answered()) and
+    // keeps it Joining. Strict stays Joining.
     p.pinged_at = never;
     if (!gap && !spec.strict && (p.refusal == Cause::none || answered) &&
         (p.phase == Phase::stores || p.phase == Phase::up)) {

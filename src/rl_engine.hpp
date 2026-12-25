@@ -194,12 +194,18 @@ struct Host {
 // gives it for a store that is Joining meanwhile.
 //
 // Every ping and pong carries the sender's clock too. One that reads more
-// than the tolerance ahead drops the link with cause clock, as does an item
-// stamped that far ahead; the next hello is then refused. reason() says clock
-// from the drop on, and a store that never served and was merging waits the
-// longer of startup_wait and backoff_max from it before it serves alone, so
-// that a live peer redials first. One that reads behind is not judged: the
-// time a frame spent on its way makes it read behind, by any amount on a slow link, and never
+// than the tolerance ahead drops the link with cause clock; the next hello
+// is then refused while the clocks stay apart. An item stamped that far
+// ahead drops it too, but an item keeps its stamp: the next link can be
+// accepted and dropped again until local time is within the tolerance of
+// the stamp, even after the peer's clock is corrected. reason() says clock
+// from the drop on. In the Available setting a store that never served and
+// was merging waits the longer of startup_wait and backoff_max from the drop
+// before it serves alone, so that a live peer redials first; a refused
+// redial is an answer and keeps it Joining. Strict stays Joining.
+//
+// A ping or pong that reads behind is not judged: the time a frame spent on
+// its way makes it read behind, by any amount on a slow link, and never
 // ahead. A clock that has fallen behind is caught by its own node, to which
 // every other clock reads ahead, and a link too slow to use is ended by the
 // keepalive bound.

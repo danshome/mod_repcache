@@ -58,7 +58,7 @@ All in milliseconds. None may be 0.
 | Setting | Default | What it bounds |
 | --- | --- | --- |
 | `peer_wait` | 800 | How long a hello is waited for, and how long a closing connection may take to send what was queued for it |
-| `startup_wait` | 30000 | How long an Available server that has never had an answer from its peer (its hello accepted, or a refusal) waits before it serves alone. A store that has never served and whose peer is lost, without a refusal, before its merge completes waits this long again from the loss, then serves with what it has taken; after a clock or heard-stall drop (below) it waits the longer of this and `backoff_max`. A store that has served before does not start a new wait |
+| `startup_wait` | 30000 | How long an Available server that has never had an answer from its peer (its hello accepted, or a refusal) waits before it serves alone. A store that has never served and whose peer is lost, without a refusal, before its merge completes waits this long again from the loss, then serves with what it has taken; after a clock drop or a stall while the peer's pings or pongs still came (below) it waits the longer of this and `backoff_max`. A store that has served before does not start a new wait |
 | `backoff_min` | 200 | The base of the wait before a new connection attempt: each wait is a random point between half the base and the base, and the base doubles after each attempt that fails, up to `backoff_max` |
 | `backoff_max` | 5000 | The longest wait between attempts |
 | `send_interval` | 100 | The longest a write or a touch waits before it goes to the peer |
@@ -233,14 +233,19 @@ peer's address that presents a certificate other than the enrolled one keeps an 
 never served Joining, with reason `pin`, until a hello from the real peer is accepted. If the peer cannot
 come back, the operator's `serve_alone` is the way out.
 
-Two drops this server makes after the peer's hello show the peer was there, but not that it stays: a
-drop because the peer's clock reads ahead in a ping, a pong or an item (reason `clock`), and a merge
-that stalls (`exchange_stall`) when the peer sent a ping or a pong within the last `keepalive`
-(reason `exchange_stalled`). After either, a store that has never served and was merging waits the
-longer of `startup_wait` and `backoff_max` from the drop, long enough for a live peer to redial at its
-longest back-off. If no hello is accepted by then, it serves alone with what it has taken, as after a
-plain loss. A merge that stalls with no recent ping or pong is a plain loss, since the peer may have
-vanished without closing; other frames of the peer do not count.
+In the Available setting, two drops this server makes after the peer's hello show the peer was there,
+but not that it stays: a drop because the peer's clock reads ahead in a ping, a pong or an item (reason
+`clock`), and a merge that stalls (`exchange_stall`) when the peer sent a ping or a pong within the last
+`keepalive` (reason `exchange_stalled`). After either, a store that has never served and was merging
+waits the longer of `startup_wait` and `backoff_max` from the drop, long enough for a live peer to
+redial at this server's longest back-off (give both servers the same `backoff_max`). If the peer gives
+no answer by then, neither a hello accepted nor a refusal, the store serves alone with what it has
+taken, as after a plain loss. A refused redial is an answer: when the clocks are still apart, for
+example, the next hello is refused for `clock`, and the store stays Joining with that reason until a
+hello is accepted or the operator uses `serve_alone`. A merge that stalls with no recent ping or pong
+is a plain loss, since the peer may have vanished without closing; other frames of the peer do not
+count, and a side pings only after it has sent nothing for `keepalive`, so a stall on a busy link can
+count as a plain loss too. A Strict store stays Joining after any of these.
 
 Why a store is in its state:
 
@@ -255,7 +260,7 @@ Why a store is in its state:
 | `clock` | Failed: a kept delete is stamped further ahead of this server's clock than `clock_tolerance`, as after the clock stepped back. On a link, the cause below |
 | `merged` | Serving: a merge with a serving peer finished |
 | `both_joining` | Serving: a merge finished with a peer that was joining too |
-| `alone` | Serving without a peer: the server is its own only member, or it had no answer from its peer within `startup_wait` (Available), counted again, for a store that never served, from a plain loss of the peer during its merge, or the longer of `startup_wait` and `backoff_max` from a clock or heard-stall drop |
+| `alone` | Serving without a peer: the server is its own only member, or it had no answer from its peer within `startup_wait` (Available), counted again, for a store that never served, from a plain loss of the peer during its merge, or the longer of `startup_wait` and `backoff_max` from a clock drop or a stall while the peer's pings or pongs still came |
 | `by_operator` | Serving: the operator told the server to serve alone |
 | `peer_lost` | Frozen: the peer was lost without a goodbye (Strict) |
 | `relinked` | Joining: the link to the peer was accepted again, and a merge decides how the store rejoins |
@@ -268,7 +273,7 @@ Why a link went down or was refused, or why one store was refused on it:
 | `lost`, `closed` | The connection broke, or the peer closed it |
 | `planned` | A planned refresh or key rotation closed it; it is remade at once and is not a loss |
 | `version`, `node`, `members` | The peer speaks another protocol version, is not the node the connection was made for, or has a member list that differs by more than one number |
-| `clock` | The clocks of the two servers are further apart than the smaller tolerance: a hello or a ping says so, or an item is stamped that far ahead |
+| `clock` | The clocks of the two servers are further apart than the smaller tolerance: a hello or a ping says so, or an item is stamped that far ahead. An item keeps its stamp, so the link can be dropped again after the peer's clock is corrected, until local time is within the tolerance of that stamp |
 | `setting` | The two servers use a different two-node setting or chunk size |
 | `pin` | The peer's key is not the enrolled one |
 | `hello_timeout` | The peer's hello did not arrive within `peer_wait` |
@@ -286,7 +291,13 @@ Why a link went down or was refused, or why one store was refused on it:
 Each end of a link is logged as a `link_down` line with its cause and
 `loss=1` when it was an unexplained loss (no goodbye, not planned, and this
 server not leaving), else `loss=0`; `losses` in the report counts the first
-kind. The transport's own `disconnected` line gives a `reason` for the end of
+kind, whatever the cause, including this server's own drop for a clock that
+reads ahead or a stalled merge. A `net_error` line names what failed in this
+process with a `reason` (`Net::error_*` in `src/rl_net.hpp`: a wake signal, a
+turn of the transport loop, an accept, a join of the transport thread, a stop
+called on the transport thread, or a stop that threw) and the system `error`
+code when one is known; the last two before the process ends are `join` and
+`on_thread`. The transport's own `disconnected` line gives a `reason` for the end of
 a connection (`Net::end_*` in `src/rl_net.hpp`: TLS, framing, socket, a key
 rotation step that could not be saved, the identity, or another error of the
 process) and, for a TLS error, the OpenSSL error code. A key rotation step
