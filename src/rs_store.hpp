@@ -140,7 +140,9 @@ enum class Export : uint8_t { covers, records, touches };
 // than H without a full exchange with a peer takes a full copy from that peer
 // instead of merging. Then the cover of a husk or tombstone always outlasts
 // any copy still on its way. The caller applies a whole exchange and then
-// sweeps, and serves reads only after the whole exchange is applied.
+// sweeps. Reads served before the whole exchange is applied, as an Available
+// store's are through a relink's merge, or after it serves alone once a merge
+// was cut short, may see what the rest of the exchange would change (merge).
 //
 // Every member may be called from any thread. Everything one context holds is
 // guarded by one of 64 locks, chosen by a hash of the context, so operations on
@@ -418,8 +420,10 @@ public:
     // every held record with an older value stamp. So a store that holds a
     // record that has expired and not yet been removed, and is given a later
     // touch, may read the record again, until the husk from the store that
-    // removed it arrives in the same exchange. The caller applies a whole
-    // exchange before it serves reads. A store that swept before it applied
+    // removed it arrives in the same exchange; a caller that serves reads
+    // before the whole exchange is applied, as an Available store does
+    // through a relink's merge or alone after a merge cut short, can read it
+    // until then. A store that swept before it applied
     // the exchange keeps the record missing even when the exchange carries a
     // touch that would have lengthened it, and its husk ends the record on
     // the other stores; hence the order, the exchange first and then the

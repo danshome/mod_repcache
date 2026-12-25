@@ -436,7 +436,7 @@ void rounds() {
                                           s.read(n, "c", "d").result == rl::Result::missing && s.read(n, "c", "keep").result == rl::Result::ok);
         CHECK(same(s, 1, 2));
     }
-    {   // the old Task 4 finding: a first round cut short, a remove, a long wait: the removed record never returns
+    {   // a first round cut short, a remove, a long wait: the removed record never returns
         Sim s(1, short_retention()); s.cut(1, 2); s.start(1); s.start(2); s.run(31000); fill(s, 1, 200);
         s.hold_type(1, 2, rl::Type::xend, true); s.heal(1, 2); CHECK(s.run_until([&] { return s.store(2).records() >= 50; })); s.cut(1, 2); s.hold_type(1, 2, rl::Type::xend, false);
         s.remove(1, "c", "k0"); s.run(45000); s.heal(1, 2); CHECK(s.settle());

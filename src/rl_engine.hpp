@@ -83,7 +83,8 @@ struct NodeSpec {
 };
 // fixed is the part set aside for the connections themselves, used what is
 // charged now, peak the most used ever was, refused how often a charge did not
-// fit. fixed + used never exceeds allowance.
+// fit. fixed + used never exceeds allowance, except for a store Failed with
+// cause link_allowance, whose fixed is the part that did not fit.
 struct LinkUsage { uint64_t allowance = 0, fixed = 0, used = 0, peak = 0, refused = 0; };
 struct Read { Result result = Result::unavailable; int32_t version = 0; int64_t expires = 0; std::string value; };
 // The answer to a local write. version is the record's after a create or an
@@ -163,7 +164,10 @@ struct Host {
 // - The carrier sends those frames, closes the connection and does not call
 //   link_down for it.
 // - The carrier calls link_down only for a connection that ended without the
-//   engine asking: `lost` when it broke, `closed` when the peer closed it.
+//   engine asking, with the cause it knows: `lost` when it broke, `closed`
+//   when the peer closed it (rl::Net reports every such end as lost), `pin`
+//   when it refused the peer's key, `rotation_conflict` when a key rotation
+//   message did not fit.
 // - The carrier calls link_up only when the previous connection for that peer
 //   is fully closed. With reconnect_now it makes the next one at once, without
 //   back-off.
@@ -186,8 +190,8 @@ struct Host {
 // tolerance of t seconds the time in the peer's hello may differ from this
 // node's clock by at most 1000 * t ms, either way: that is the widest bound
 // under which a store takes every stamp the peer issues. The refusal is
-// remembered for that peer, and given by `reason`, until a hello from it is
-// accepted.
+// remembered for that peer until a hello from it is accepted, and `reason`
+// gives it for a store that is Joining meanwhile.
 //
 // Every ping and pong carries the sender's clock too. One that reads more
 // than the tolerance ahead drops the link with cause clock; the next hello is
@@ -218,8 +222,9 @@ struct EngineTestAccess;
 // decides how it rejoins.
 class Engine {
 public:
-    // none; too_many_members when the member list has more than two numbers;
-    // otherwise config for anything else wrong.
+    // none; too_many_members for a member list that is otherwise valid and
+    // holds 3 to 64 numbers; otherwise config for anything else wrong, a
+    // longer list included.
     static Cause validate(const NodeSpec&);
     // A specification that does not validate is accepted: every store is then
     // Failed with that cause and every link is refused. Otherwise each store
@@ -233,7 +238,7 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     void link_up(uint16_t peer, Now);                       // an authenticated connection to this member exists
-    void link_down(uint16_t peer, Cause, Now);              // lost, closed, or pin when the transport refused the key
+    void link_down(uint16_t peer, Cause, Now);              // lost, closed, pin or rotation_conflict: see above
     bool can_receive(uint16_t peer) const;                  // false: hold this peer's frames back for now
     void received(uint16_t peer, const unsigned char* frame, size_t length, Now);
     bool next_frame(uint16_t peer, std::string& out, Now);  // false: nothing to send to this peer now
@@ -260,8 +265,13 @@ public:
     // link's: every other Serving store on both nodes reports peer_lost, and
     // in the strict setting is Frozen until the relink's merge. The links
     // made after it send no store hello for this store: the peer finds it
-    // absent. Nothing for a store that is Failed already, or that
-    // does not exist. Not to be called from a Host callback.
+    // absent. The peer's own copy of the store takes the loss as any other:
+    // in the strict setting it is Frozen, becomes Joining on the relink, is
+    // refused absent there, and stays Joining until this node restarts with
+    // a sound file or the operator calls serve_alone on the peer; in the
+    // Available setting it goes on serving alone. Nothing for a store that is
+    // Failed already, or that does not exist. Not to be called from a Host
+    // callback.
     void fail(unsigned store, Cause, Now);
     // The planned leave, called once no client is left. From then on submit
     // and touch answer unavailable and no new link is taken. On a link that

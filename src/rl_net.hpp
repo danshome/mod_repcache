@@ -27,9 +27,9 @@ struct PeerSpec { uint16_t node = 0; std::string enrollment; };
 
 struct Counter { const char* name; uint64_t value; };
 
-// The engine's two clocks now: system_clock in ms with offset_ms added (1 at
-// the least, wall_now), and steady_clock in ms. Net::now is this with its own
-// offset.
+// The engine's two clocks now, wall and monotonic. wall_now is the first of
+// the two: system_clock in ms plus offset_ms, never below 1. The second is
+// steady_clock in ms. Net::now is this with its own offset.
 Now clock_now(int64_t offset_ms);
 uint64_t wall_now(int64_t offset_ms);
 
