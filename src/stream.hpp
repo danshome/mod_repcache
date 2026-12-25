@@ -3,6 +3,11 @@
 #include "peer.hpp"
 
 namespace peer {
+// The last error in this thread's OpenSSL error queue (ERR_peek_last_error),
+// 0 when it is empty; the queue is then cleared. For a log line written where
+// a TLS error ended a connection; each thread has its own queue.
+uint64_t take_tls_error();
+
 // One caller drives both directions. Rules for that caller:
 // - Call receive() until it returns false before feeding more. While a complete
 //   frame waits, only about one more frame of input is held; feeding past that

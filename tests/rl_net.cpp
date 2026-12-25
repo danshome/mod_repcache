@@ -170,6 +170,9 @@ struct Options {
     // Nodes whose host passes every drop on with reconnect_now set, or with
     // cause planned, as an engine may that asks for them.
     std::set<unsigned> reconnect_now, planned;
+    // For a node: how many of its rotation saves fail, and whether after the
+    // record is written (TestAccess::fail_rotation_saves); its first start only.
+    std::map<unsigned, std::pair<unsigned, bool>> save_faults;
 };
 
 struct Write {
@@ -198,6 +201,7 @@ struct Recorder : rl::Host, rl::Sink {
     std::mutex lines_mutex;
     std::vector<uint64_t> dials;
     std::vector<uint64_t> disconnects;   // the lost field of each disconnected line
+    std::vector<uint64_t> disconnect_reasons;   // and its reason
     std::vector<uint64_t> disconnect_times;
     std::map<std::string, unsigned> labels;
 
@@ -228,12 +232,13 @@ struct Recorder : rl::Host, rl::Sink {
     // These tests do not follow deletion entries: each is taken as kept.
     bool keep_delete(unsigned, uint64_t, const rs::Item&) override { return true; }
     void drop_deletes(unsigned, uint64_t) override {}
-    void line(const char* label, uint16_t, unsigned, const rl::Counter* fields, size_t count) override {
+    void line(const char* label, uint16_t, unsigned, const rl::Counter* fields, size_t count) noexcept override {
         std::lock_guard<std::mutex> lock(lines_mutex);
         ++labels[label];
         if (std::string(label) == "dial") dials.push_back(steady_ms());
-        if (std::string(label) == "disconnected" && count == 1) {
+        if (std::string(label) == "disconnected" && count >= 1) {
             disconnects.push_back(fields[0].value);
+            disconnect_reasons.push_back(count >= 2 ? fields[1].value : 0);
             disconnect_times.push_back(steady_ms());
         }
     }
@@ -322,6 +327,12 @@ public:
         rl::TestAccess::set_empty_hook(*n.net, [this, node](uint16_t peer) {
             if (on_empty) on_empty(node, peer);
         });
+        // Only the node's first start has them.
+        const auto faults = options_.save_faults.find(node);
+        if (faults != options_.save_faults.end()) {
+            rl::TestAccess::fail_rotation_saves(*n.net, faults->second.first, faults->second.second);
+            options_.save_faults.erase(faults);
+        }
         {
             std::lock_guard<std::mutex> lock(n.mutex);
             n.engine = std::make_unique<rl::Engine>(spec(node), *n.recorder, n.net->now());
@@ -453,6 +464,13 @@ public:
         std::lock_guard<std::mutex> lock(r.lines_mutex);
         return r.disconnects;
     }
+    std::vector<uint64_t> disconnect_reasons(unsigned node) {
+        Recorder& r = *nodes_.at(node).recorder;
+        std::lock_guard<std::mutex> lock(r.lines_mutex);
+        return r.disconnect_reasons;
+    }
+    // The node's rotation saves that returned.
+    unsigned saves(unsigned node) { return rl::TestAccess::rotation_saves(*nodes_.at(node).net); }
     // When each disconnected line of the node was written.
     std::vector<uint64_t> disconnect_times(unsigned node) {
         Recorder& r = *nodes_.at(node).recorder;
@@ -940,6 +958,36 @@ int main() {
         CHECK(c.downs(1, rl::Cause::rotation_conflict) == 0 && c.downs(2, rl::Cause::rotation_conflict) == 0);
         CHECK(c.count(1, rl::Event::link_refused) == 0 && c.count(2, rl::Event::link_refused) == 0);
         CHECK(c.labels(1, "key_staged") == 1 && c.labels(2, "key_staged") == 1);   // the new keys are not due
+        CHECK(wait_for([&] { return c.all_serving(); }, 20));
+    }
+    {   // a save of the peer's offered key that fails once the record is
+        // written ends the connection, and the record read back names the
+        // key; the next offer is saved again before it is acknowledged
+        Options o;
+        o.rotate_after_s = 3600;
+        o.save_faults[1] = {1, true};
+        Cluster c(2, o);
+        c.age_enrollment(2, 1, 7200);   // node 2 offers, node 1 receives
+        const auto before2 = c.profile(2, 1);
+        c.start_all();
+        CHECK(wait_for([&] { return c.labels(2, "key_current") == 1; }, 20));
+        // The save that threw is not counted; the one before the key_ack is:
+        // the key_ack never follows a save that threw.
+        CHECK(c.saves(1) == 1);
+        CHECK(c.labels(1, "rotation_failed") == 1 && c.labels(1, "key_received") == 1);
+        bool rotation_save = false;
+        for (uint64_t r : c.disconnect_reasons(1)) rotation_save = rotation_save || r == rl::Net::end_rotation_save;
+        CHECK(rotation_save);
+        // The next connection uses node 2's new key, which node 1 takes. A
+        // restart of node 1 makes it now.
+        c.stop(1);
+        c.start(1);
+        CHECK(wait_for([&] {
+            const auto mine = c.profile(2, 1);
+            return mine.local_pin != before2.local_pin && c.profile(1, 2).remote_pin == mine.local_pin &&
+                   c.labels(1, "peer_key_current") == 1 && c.linked(1, 2);
+        }, 20));
+        CHECK(c.downs(1, rl::Cause::pin) == 0 && c.downs(2, rl::Cause::pin) == 0);
         CHECK(wait_for([&] { return c.all_serving(); }, 20));
     }
     {   // a key offer that does not fit what the receiver holds drops the link

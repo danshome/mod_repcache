@@ -41,6 +41,36 @@ uint64_t failure_code(const char* text) {
     return Net::fail_other;
 }
 
+// Why an error of the stream or the socket ended a connection that was up:
+// what Stream and flush throw, by their text.
+uint64_t end_code(const char* text) {
+    if (std::strcmp(text, "peer connection lost") == 0) return Net::end_socket;
+    if (std::strcmp(text, "unknown protocol") == 0 || std::strcmp(text, "invalid frame length") == 0 ||
+        std::strcmp(text, "invalid frame size") == 0)
+        return Net::end_framing;
+    return Net::end_tls;
+}
+
+// Which part of connect_start failed, for the handshake_failed line of a
+// dial: 1 the bind to the pair's local address, 2 the connect, 3 anything
+// else, such as an address that does not parse.
+uint64_t dial_error(const char* text) {
+    if (std::strcmp(text, "cannot bind outgoing interface") == 0) return 1;
+    if (std::strcmp(text, "peer connect failed") == 0) return 2;
+    return 3;
+}
+
+// The steps of a key rotation, for rotation_failed.
+enum : uint64_t { step_promote = 1, step_retire = 2, step_stage = 3, step_offer = 4, step_received = 5,
+                  step_current = 6 };
+
+// An error that ends a connection that was up, with its reason for the
+// disconnected line.
+struct Ended : peer::Error {
+    uint64_t reason;
+    Ended(const char* what, uint64_t why) : peer::Error(what), reason(why) {}
+};
+
 std::string key_message(Type type, const peer::Pin& pin) {
     std::string out;
     out.push_back(static_cast<char>(type));
@@ -101,6 +131,9 @@ struct Net::Impl {
         unsigned attempt = 0;
         uint64_t next_dial = 0;
         bool reconnect_now = false;
+        // A rotation step failed and its record could not be read back:
+        // nothing more of the rotation is done for this peer until restart.
+        bool rotation_stopped = false;
         Control control;               // under control_mutex
         // Waiter slots of this turn.
         size_t listen_slot = SIZE_MAX, conn_slot = SIZE_MAX;
@@ -122,6 +155,14 @@ struct Net::Impl {
     std::atomic<bool> stopping{false};
     bool started = false;
     std::function<void(uint16_t)> empty_hook;
+    // The peer whose work the turn is doing, for a net_error the loop catches.
+    const Peer* current = nullptr;
+    // The test seam (tests/rl_test_access.hpp), set before start: the next
+    // save_faults rotation saves fail, before the record is written or, with
+    // save_fault_after, after it. saves counts the saves that returned.
+    unsigned save_faults = 0;
+    bool save_fault_after = false;
+    std::atomic<unsigned> saves{0};
 
     Impl(const Timing& t, size_t limit, uint64_t rotate, Sink& s, int64_t offset)
         : timing(t), frame_limit(limit), rotate_after_s(rotate), sink(s), wall_offset_ms(offset) {}
@@ -200,19 +241,26 @@ struct Net::Impl {
     }
 
     // Ends the connection. reason is a fail_* code for one that was never
-    // up, 0 for one the engine dropped or that was lost after link_up.
+    // up; for one that was, an end_* code, end_none when the engine dropped
+    // it or it ended without an error.
     void finish(Peer& p, uint64_t reason) {
         Conn& c = *p.conn;
         const bool was_up = c.up;
         const uint64_t up_at = c.up_at;
         // A link the engine dropped is down for it already, and is not reported again.
         const bool lost = was_up && !c.dropping;
-        if (was_up) line("disconnected", p, "lost", lost ? 1 : 0);
+        // What OpenSSL says of a TLS error that ended it; 0 when nothing.
+        const uint64_t tls = peer::take_tls_error();
+        if (was_up) {
+            const Counter fields[] = {{"lost", lost ? 1u : 0u}, {"reason", reason}, {"tls", tls}};
+            line("disconnected", p, fields, 3);
+        }
         if (lost) {
             std::lock_guard<std::mutex> lock(*engine_mutex);
             engine->link_down(p.spec.node, Cause::lost, now());
         } else if (!was_up) {
-            line("handshake_failed", p, "reason", reason);
+            const Counter fields[] = {{"reason", reason}, {"tls", tls}};
+            line("handshake_failed", p, fields, 2);
             if (reason == fail_pin || reason == fail_certificate) {
                 std::lock_guard<std::mutex> lock(*engine_mutex);
                 engine->link_down(p.spec.node, Cause::pin, now());
@@ -235,16 +283,21 @@ struct Net::Impl {
         }
     }
 
+    // Any error ends the connection here, so that none is kept without a
+    // stream.
     void begin_tls(Peer& p) {
         Conn& c = *p.conn;
         c.started = steady_ms();
+        peer::take_tls_error();   // what an earlier connection left
+        uint64_t failure = fail_identity;
         try {
             // Opened for each handshake, and released by the stream once it is done.
             const peer::Identity id = peer::Identity::open(p.profile.directory, peer::hex(p.profile.key_name));
+            failure = fail_other;
             c.stream = std::make_unique<peer::Stream>(id, p.listens, p.profile.remote_pin, p.profile.remote_next,
                                                       frame_limit);
-        } catch (const peer::Error&) {
-            finish(p, fail_other);
+        } catch (const std::exception&) {
+            finish(p, failure);
         }
     }
 
@@ -254,8 +307,9 @@ struct Net::Impl {
         c->started = steady_ms();
         try {
             c->socket = peer::connect_start(peer::Address(p.profile.local), peer::Address(p.profile.remote));
-        } catch (const peer::Error&) {
-            line("handshake_failed", p, "reason", fail_connect);
+        } catch (const std::exception& e) {
+            const Counter fields[] = {{"reason", fail_connect}, {"tls", 0}, {"error", dial_error(e.what())}};
+            line("handshake_failed", p, fields, 3);
             schedule_after_failure(p, false, 0);
             return;
         }
@@ -296,11 +350,33 @@ struct Net::Impl {
 
     // ----- Key rotation (messages 72 and 73)
 
-    void reload(Peer& p) {
+    // Saves the peer's record. The test seam may make it throw, before the
+    // record is written or after.
+    void save(Peer& p) {
+        if (save_faults > 0 && !save_fault_after) {
+            --save_faults;
+            throw peer::Error("rotation save failed");
+        }
+        p.profile.save();
+        if (save_faults > 0) {
+            --save_faults;
+            throw peer::Error("rotation save failed");
+        }
+        ++saves;
+    }
+
+    // A step of the rotation failed. Nothing half done is used: the saved
+    // record is the truth, and is read back. When it cannot be, what this
+    // process holds may differ from it, so the rotation stops for this peer
+    // until the process restarts; the keys in use stay as they are.
+    void rotation_failed(Peer& p, uint64_t step) {
         try {
             p.profile = peer::Profile::load(p.profile.directory);
-        } catch (const peer::Error&) {
+        } catch (const std::exception&) {
+            p.rotation_stopped = true;
         }
+        const Counter fields[] = {{"step", step}, {"stopped", p.rotation_stopped ? 1u : 0u}};
+        line("rotation_failed", p, fields, 2);
     }
 
     bool due(const peer::Profile& pr) const {
@@ -308,53 +384,68 @@ struct Net::Impl {
         return pr.created <= t && t - pr.created >= rotate_after_s;
     }
 
-    void stage(Peer& p) {
-        peer::Profile& pr = p.profile;
+    // Makes and saves a new local key. False, the failure handled, when it
+    // could not be.
+    bool stage(Peer& p) {
         const peer::Pin name = peer::random_nonce();
-        const peer::Identity id = peer::Identity::create(pr.directory, peer::hex(name));
-        pr.staged_name = name;
-        pr.staged_pin = id.pin;
         try {
-            pr.save();
-        } catch (...) {
+            const peer::Identity id = peer::Identity::create(p.profile.directory, peer::hex(name));
+            p.profile.staged_name = name;
+            p.profile.staged_pin = id.pin;
+            save(p);
+        } catch (const std::exception&) {
+            rotation_failed(p, step_stage);
             // A directory sync error may come after the rename. Only remove a
-            // new key that no saved record names.
-            reload(p);
-            if (p.profile.key_name != name && p.profile.staged_name != name) {
-                try { peer::Identity::remove(pr.directory, peer::hex(name)); } catch (const peer::Error&) {}
+            // new key that the record read back does not name.
+            if (!p.rotation_stopped && p.profile.key_name != name && p.profile.staged_name != name) {
+                try {
+                    peer::Identity::remove(p.profile.directory, peer::hex(name));
+                } catch (const std::exception&) {
+                    line("key_remove_failed", p);   // the unused key stays on the disk
+                }
             }
-            throw;
+            return false;
         }
         line("key_staged", p);
+        return true;
     }
 
     // On an established connection, in order; each step is saved before the
     // next message leaves.
     void rotation_on_connect(Peer& p) {
+        if (p.rotation_stopped) return;
         Conn& c = *p.conn;
         peer::Profile& pr = p.profile;
+        uint64_t step = step_promote;
         try {
             if (pr.remote_next != peer::Pin{} && c.stream->remote() == pr.remote_next) {
                 pr.remote_pin = pr.remote_next;
                 pr.remote_next = {};
-                pr.save();
+                save(p);
                 line("peer_key_current", p);
             }
+            step = step_retire;
             if (pr.retired != peer::Pin{}) {
                 peer::Identity::remove(pr.directory, peer::hex(pr.retired));
                 pr.retired = {};
-                pr.save();
+                save(p);
                 line("key_retired", p);
             }
-            if (pr.staged_pin == peer::Pin{} && pr.retired == peer::Pin{} && due(pr)) stage(p);
+            bool staged_now = false;
+            if (pr.staged_pin == peer::Pin{} && pr.retired == peer::Pin{} && due(pr)) {
+                if (!stage(p)) return;
+                staged_now = true;
+            }
+            step = step_offer;
             if (pr.staged_pin != peer::Pin{}) {
+                // A staged key read back after a failed save may not be on the
+                // disk yet: it is offered only after a save that returned.
+                if (!staged_now) save(p);
                 c.own.push_back(key_message(Type::key_offer, pr.staged_pin));
                 line("key_offered", p);
             }
-        } catch (const peer::Error&) {
-            // Nothing half done is used: the saved record is the truth.
-            reload(p);
-            line("net_error", p);
+        } catch (const std::exception&) {
+            rotation_failed(p, step);
         }
     }
 
@@ -368,7 +459,12 @@ struct Net::Impl {
         shut(*p.conn, true);
     }
 
+    // A key_offer or key_ack. A save that fails ends the connection, with
+    // reason rotation_save; the peer offers again on the next one. Once the
+    // rotation has stopped for this peer both are passed over: nothing is
+    // saved or answered.
     void on_key(Peer& p, const peer::Bytes& frame) {
+        if (p.rotation_stopped) return;
         peer::Pin pin{};
         std::memcpy(pin.data(), frame.data() + 1, pin.size());
         peer::Profile& pr = p.profile;
@@ -379,14 +475,15 @@ struct Net::Impl {
             if (pin == peer::Pin{} || pin == pr.local_pin || pin == pr.remote_pin || pin == pr.staged_pin ||
                 (pr.remote_next != peer::Pin{} && pr.remote_next != pin))
                 return conflict(p);
-            if (pr.remote_next == peer::Pin{}) {
-                pr.remote_next = pin;
-                try {
-                    pr.save();
-                } catch (...) {
-                    reload(p);
-                    throw;
-                }
+            // Saved every time, also when the record read back names the key
+            // already: a save that failed after its rename may not be on the
+            // disk. The key_ack follows only a save that returned.
+            pr.remote_next = pin;
+            try {
+                save(p);
+            } catch (const std::exception&) {
+                rotation_failed(p, step_received);
+                throw Ended("rotation save failed", end_rotation_save);
             }
             c.own.push_back(key_message(Type::key_ack, pin));
             line("key_received", p);
@@ -395,18 +492,20 @@ struct Net::Impl {
         if (c.ack_seen) return conflict(p);
         c.ack_seen = true;
         if (pr.staged_pin == peer::Pin{} || pin != pr.staged_pin) return conflict(p);
+        uint64_t reason = end_identity;
         try {
             const peer::Identity check = peer::Identity::open(pr.directory, peer::hex(pr.staged_name));
             peer::require(check.pin == pr.staged_pin, "missing successor");
+            reason = end_rotation_save;
             pr.retired = pr.key_name;
             pr.key_name = pr.staged_name;
             pr.local_pin = pr.staged_pin;
             pr.created = peer::utc();
             pr.staged_name = pr.staged_pin = {};
-            pr.save();
-        } catch (...) {
-            reload(p);
-            throw;
+            save(p);
+        } catch (const std::exception&) {
+            rotation_failed(p, step_current);
+            throw Ended("rotation failed", reason);
         }
         line("key_current", p);
         {
@@ -551,6 +650,7 @@ struct Net::Impl {
     void serve(Peer& p, bool readable, bool failed, bool writable) {
         Conn& c = *p.conn;
         const uint64_t t = steady_ms();
+        peer::take_tls_error();   // only this connection's errors count below
         if (c.connecting) {
             if (!writable && !failed) {
                 if (t - c.started >= handshake_ms()) finish(p, fail_timeout);
@@ -588,9 +688,16 @@ struct Net::Impl {
             }
             // The end of a stream is a loss once every frame before it is handed over.
             if (c.eof && (!c.holding || !can_receive(p))) finish(p, 0);
+        } catch (const Ended& e) {
+            if (p.conn.get() != &c) return;
+            finish(p, c.up ? e.reason : fail_other);
         } catch (const peer::Error& e) {
             if (p.conn.get() != &c) return;
-            finish(p, c.up ? 0 : failure_code(e.what()));
+            finish(p, c.up ? end_code(e.what()) : failure_code(e.what()));
+        } catch (const std::exception&) {
+            // Such as bad_alloc: this connection ends, the others go on.
+            if (p.conn.get() != &c) return;
+            finish(p, c.up ? uint64_t{end_other} : uint64_t{fail_other});
         }
     }
 
@@ -607,12 +714,14 @@ struct Net::Impl {
                 deadline = engine->next_deadline();
             }
         }
-        for (Peer& p : peers) apply_control(p);
         const uint64_t t = steady_ms();
         for (Peer& p : peers) {
+            current = &p;
+            apply_control(p);
             if (!p.listens && !p.conn && t >= p.next_dial) dial(p);
             if (p.next && t - p.next_since >= handshake_ms()) p.next.reset();
         }
+        current = nullptr;
 
         peer::Waiter waiter;
         const size_t wake_slot = waiter.add(wake.socket(), true, false);
@@ -656,17 +765,21 @@ struct Net::Impl {
         waiter.wait(timeout);
         if (waiter.readable(wake_slot) || waiter.failed(wake_slot)) wake.drain();
         if (stopping) return;
-        for (Peer& p : peers)
+        for (Peer& p : peers) {
+            current = &p;
             if (p.listen_slot != SIZE_MAX && (waiter.readable(p.listen_slot) || waiter.failed(p.listen_slot)))
                 accept(p);
+        }
         for (Peer& p : peers) {
             if (!p.conn) continue;
+            current = &p;
             const size_t s = p.conn_slot;
             const bool readable = s != SIZE_MAX && waiter.readable(s);
             const bool failed = s != SIZE_MAX && waiter.failed(s);
             const bool writable = s != SIZE_MAX && waiter.writable(s);
             serve(p, readable, failed, writable);
         }
+        current = nullptr;
     }
 
     void loop() {
@@ -676,8 +789,11 @@ struct Net::Impl {
                 turn();
             } catch (const std::exception&) {
                 // An error of this process rather than of one connection, such
-                // as a failed poll: say so, and go on after a pause.
-                if (!peers.empty()) line("net_error", peers.front());
+                // as a failed poll: say so, against the peer whose work it
+                // was doing (peer 0 when none), and go on after a pause.
+                if (current) line("net_error", *current);
+                else sink.line("net_error", 0, 0, nullptr, 0);
+                current = nullptr;
                 std::this_thread::sleep_for(std::chrono::milliseconds(timing.error_pause));
             }
         }
@@ -732,7 +848,12 @@ void Net::stop() {
     Impl& n = *impl_;
     if (!n.thread.joinable()) return;
     n.stopping = true;
-    n.wake.signal();
+    try {
+        n.wake.signal();
+    } catch (const std::exception&) {
+        // The loop sees stopping after its wait, within poll_max.
+        n.sink.line("net_error", 0, 0, nullptr, 0);
+    }
     n.thread.join();
 }
 
@@ -768,5 +889,13 @@ void Net::set_empty_hook(std::function<void(uint16_t)> hook) {
     peer::require(!impl_->started, "transport already started");
     impl_->empty_hook = std::move(hook);
 }
+
+void Net::set_save_faults(unsigned n, bool after) {
+    peer::require(!impl_->started, "transport already started");
+    impl_->save_faults = n;
+    impl_->save_fault_after = after;
+}
+
+unsigned Net::saves() const { return impl_->saves.load(); }
 
 }  // namespace rl

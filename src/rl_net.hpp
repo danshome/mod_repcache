@@ -46,23 +46,47 @@ struct Sink {
 //   dial               attempt: the back-off step the attempt was made at
 //   connected          listening: 1 when this side accepted the connection
 //   disconnected       lost: 1 when the link ended without the engine asking and
-//                      was reported to it as lost, 0 when the engine had dropped it
-//   handshake_failed   reason: one of the Net::fail_* codes
+//                      was reported to it as lost, 0 when the engine had dropped it;
+//                      reason: one of the Net::end_* codes; tls: the OpenSSL error
+//                      code (ERR_peek_last_error) behind a TLS error, else 0
+//   handshake_failed   reason: one of the Net::fail_* codes; tls: as for
+//                      disconnected; error, for a dial whose connect_start failed
+//                      (fail_connect): 1 the bind to the local address, 2 the
+//                      connect, 3 anything else
 //   address_refused    (none): a connection from another address than the pair's
 //   key_staged         (none): a new local key was created and saved
-//   key_offered        (none): key_offer sent with the staged key
+//   key_offered        (none): key_offer sent with the staged key, once it was saved
 //   key_received       (none): the peer's next key was saved and acknowledged
 //   key_current        (none): the staged key became this side's key
 //   key_retired        (none): the key before it was removed
 //   peer_key_current   (none): the peer was seen to use its next key
 //   rotation_conflict  (none): an offer or answer that does not fit, or a second
 //                      one on a connection; the link is dropped
-//   net_error          (none): an error of this process, such as a listener that failed
+//   rotation_failed    step: 1 taking the peer's next key, 2 removing the retired
+//                      key, 3 staging a new key, 4 offering it, 5 saving the
+//                      peer's offered key, 6 making the staged key current;
+//                      stopped: 1 when the saved record could not be read back,
+//                      so that the rotation stops for this peer until the process
+//                      restarts (the keys in use stay as they were), else 0. A
+//                      failure of steps 5 and 6 also ends the connection
+//   key_remove_failed  (none): a staged key that no saved record names could not
+//                      be removed after its save failed; it stays on the disk
+//   net_error          (none): an error of this process, such as a listener that
+//                      failed, against the peer whose work it was (0 for none)
 class Net {
 public:
     // Reasons a connection ended before it was up, for handshake_failed.
+    // identity: this side's private key could not be read.
     enum : uint64_t { fail_pin = 1, fail_certificate = 2, fail_closed = 3, fail_timeout = 4, fail_other = 5,
-                      fail_connect = 6 };
+                      fail_connect = 6, fail_identity = 7 };
+    // Reasons a connection that was up ended, for disconnected. none: the
+    // engine dropped it, or it ended without an error, such as an end of
+    // stream. tls: the TLS layer failed; framing: a frame did not parse;
+    // socket: a write to the socket failed; rotation_save: a key rotation
+    // step could not be saved; identity: this side's staged key could not be
+    // read; other: any other error of this process, such as one of memory.
+    enum : uint64_t { end_none = 0, end_tls = 1, end_framing = 2, end_socket = 3, end_rotation_save = 4,
+                      end_identity = 5, end_other = 6 };
 
     // Loads each enrollment and takes its instance lock. Throws peer::Error
     // when two entries name one node or one directory, or when an enrollment
@@ -91,6 +115,10 @@ private:
     // Set before start. Called on the transport thread, without the engine
     // mutex, each time next_frame(peer) has said false.
     void set_empty_hook(std::function<void(uint16_t peer)>);
+    // Set before start: the next n saves of a rotation step throw, before
+    // the record is written or, with after, once it is.
+    void set_save_faults(unsigned n, bool after);
+    unsigned saves() const;   // the rotation saves that returned, from any thread
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

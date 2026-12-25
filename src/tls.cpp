@@ -360,4 +360,10 @@ Channel::Channel(Socket&& sock,const Identity& ident,bool server,Purpose purpose
 
 #include "framing.inc"
 #include "stream.inc"
+
+uint64_t take_tls_error() {
+    const unsigned long code=ERR_peek_last_error();
+    ERR_clear_error();
+    return code;
+}
 } // namespace peer
