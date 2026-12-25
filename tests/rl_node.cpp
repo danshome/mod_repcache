@@ -112,9 +112,9 @@ void dir_lock() {
         Dir d;
         const fs::path file = d.path / (peer::hex("s") + ".del");
         {
-            std::unique_ptr<rl::DeleteFile> f;
+            std::unique_ptr<rl::DeletionFile> f;
             std::vector<std::pair<uint64_t, rs::Item>> read;
-            CHECK(rl::DeleteFile::open(file.string(), 1 << 20, "s", f, read) == rl::DeleteFile::Opened::ok);
+            CHECK(rl::DeletionFile::open(file.string(), 1 << 20, "s", f, read) == rl::DeletionFile::Opened::ok);
             CHECK(f->append(1, spent(1)) && f->append(2, spent(2)));
         }
         Lines lines;
@@ -300,9 +300,9 @@ void validation() {
     }
     {   // a deletion bound that takes no entry at all; one that takes the least does
         rl::NodeConfig c = pair();
-        c.deletion_max_bytes = rl::DeleteFile::least_bytes() - 1;
+        c.deletion_max_bytes = rl::DeletionFile::least_bytes() - 1;
         CHECK(rl::Node::validate(c) == rl::Cause::config);
-        c.deletion_max_bytes = rl::DeleteFile::least_bytes();
+        c.deletion_max_bytes = rl::DeletionFile::least_bytes();
         CHECK(rl::Node::validate(c) == rl::Cause::none);
     }
     {   // a store whose own configuration does not hold

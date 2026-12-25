@@ -22,7 +22,10 @@ struct TestAccess;   // tests/rl_test_access.hpp
 // integers big-endian. Ids rise from record to record. The file exists only
 // while it holds an entry: it is created by the first append and removed when
 // the last entry is dropped.
-class DeleteFile {
+//
+// Not named DeleteFile: <windows.h> defines that as a macro, which would give
+// the class another name in each file that sees windows.h.
+class DeletionFile {
 public:
     enum class Opened { ok, damaged };
 
@@ -63,7 +66,7 @@ public:
     // which a file cannot be created and removed (checked at every open).
     // why, when given, says which.
     static Opened open(const std::string& path, uint64_t max_bytes, const std::string& binding,
-                       std::unique_ptr<DeleteFile>& out, std::vector<std::pair<uint64_t, rs::Item>>& entries,
+                       std::unique_ptr<DeletionFile>& out, std::vector<std::pair<uint64_t, rs::Item>>& entries,
                        Problem* why = nullptr);
 
     // Appends one entry and flushes it to the disk (fsync, or
@@ -102,8 +105,8 @@ public:
     // could not make; reason 0 when nothing went wrong.
     const Problem& problem() const { return problem_; }
 
-    DeleteFile(const DeleteFile&) = delete;
-    DeleteFile& operator=(const DeleteFile&) = delete;
+    DeletionFile(const DeletionFile&) = delete;
+    DeletionFile& operator=(const DeletionFile&) = delete;
 
 private:
     friend struct TestAccess;   // tests/rl_test_access.hpp
@@ -115,7 +118,7 @@ private:
     static bool take_away(const std::string& path, uint64_t& error);   // removes path, then syncs its directory
     static bool probe(const std::string& path, uint64_t& error);       // a file can be made and taken away beside path
 
-    DeleteFile(std::string path, uint64_t max_bytes, std::string binding)
+    DeletionFile(std::string path, uint64_t max_bytes, std::string binding)
         : path_(std::move(path)), binding_(std::move(binding)), max_bytes_(max_bytes) {}
 
     std::string path_, binding_;

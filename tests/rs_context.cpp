@@ -288,7 +288,7 @@ void touch_budget() {
         // A delete of a context that holds nothing is refused once its
         // tombstone no longer fits.
         rs::Store s(cfg());
-        constexpr int64_t far = 10 + 86400;  // the furthest expiry a touch may set at 10
+        constexpr int64_t furthest = 10 + 86400;  // the furthest expiry a touch may set at 10
         int stored = 0, refused = 0, deleted = 0;
         for (int i = 0; i < 1000; ++i) {
             const std::string ctx = "c" + std::to_string(i);
@@ -296,8 +296,8 @@ void touch_budget() {
             const rs::Status made = s.apply(op(C, ctx, "k", "v", 500, at), 10);
             CHECK(made == rs::Status::ok || made == rs::Status::no_room);
             if (made == rs::Status::ok) ++stored; else ++refused;
-            CHECK(s.apply(op(T, ctx, "", "", far + 1, at + 1), 10) == rs::Status::invalid);
-            CHECK(s.apply(op(T, ctx, "", "", far, at + 1), 10) == rs::Status::ok);
+            CHECK(s.apply(op(T, ctx, "", "", furthest + 1, at + 1), 10) == rs::Status::invalid);
+            CHECK(s.apply(op(T, ctx, "", "", furthest, at + 1), 10) == rs::Status::ok);
             const rs::Status gone = s.apply(op(X, ctx, "", "", 0, at + 2), 10);
             // Deleting a stored record always fits.
             CHECK(gone == rs::Status::ok || (gone == rs::Status::no_room && made == rs::Status::no_room));
@@ -309,13 +309,13 @@ void touch_budget() {
         CHECK(s.usage().refused == static_cast<uint64_t>(refused));
         CHECK(s.tombstone_count() == static_cast<uint64_t>(deleted));
         CHECK(s.usage().used > 0);
-        s.sweep(far - 1);
+        s.sweep(furthest - 1);
         CHECK(s.usage().used > 0);
-        s.sweep(far);  // the context tombstones last a tolerance past the touched expiry
+        s.sweep(furthest);  // the context tombstones last a tolerance past the touched expiry
         CHECK(s.usage().used > 0);
-        s.sweep(far + 5);
+        s.sweep(furthest + 5);
         CHECK(s.usage().used == 0);
-        CHECK(s.apply(op(C, "c0", "k", "v", far + 100, 9000), far) == rs::Status::ok);
+        CHECK(s.apply(op(C, "c0", "k", "v", furthest + 100, 9000), furthest) == rs::Status::ok);
     }
     {
         // A record that fits only once the kept touch's charge is released is stored.

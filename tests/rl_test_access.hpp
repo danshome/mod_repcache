@@ -39,8 +39,8 @@ struct TestAccess {
     static bool running(const Node& node) { return node.running(); }
     static uint64_t generation(const Node& node) { return node.generation(); }
     // The next n directory syncs of any deletion file fail.
-    static void fail_syncs(unsigned n) { DeleteFile::sync_faults_ = n; }
-    static unsigned faults_left() { return DeleteFile::sync_faults_; }
+    static void fail_syncs(unsigned n) { DeletionFile::sync_faults_ = n; }
+    static unsigned faults_left() { return DeletionFile::sync_faults_; }
 };
 
 }  // namespace rl

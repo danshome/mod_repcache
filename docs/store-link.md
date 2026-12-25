@@ -156,7 +156,7 @@ peer after this server is lost or restarted.
   only while the peer is out of reach for a long time under many deletes.
 - **What is logged.** Every failure of the file writes a `deletion_file` line
   with a reason code and the system's error number of the call that failed
-  (`DeleteFile::Problem` in `src/rl_dfile.hpp` lists the codes): at start, for
+  (`DeletionFile::Problem` in `src/rl_dfile.hpp` lists the codes): at start, for
   a delete that could not be written, and for acknowledged entries that could
   not be dropped (`drops_failed` in the report; they go with a later drop).
 - **A torn last entry.** A last entry cut short, with fewer bytes than its

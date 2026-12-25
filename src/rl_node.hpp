@@ -25,7 +25,7 @@ namespace rl {
 // file per store, <dir>/<hex of the store name>.del, and the lock
 // deletions.lock, and must allow files to be created and removed; it is
 // required when there is a peer, and deletion_max_bytes must then be at
-// least DeleteFile::least_bytes(). rotate_after_s is never 0.
+// least DeletionFile::least_bytes(). rotate_after_s is never 0.
 //
 // The node fills three fields of spec itself and ignores what the caller put
 // there: generation, a fresh random value that is never 0, drawn at each
@@ -55,9 +55,9 @@ struct PeerReport {
 // because one could not be, deletes_acked the times the peer's hold grew.
 // torn is 1 when the file's torn last record was cut off at start.
 // drops_failed counts the times acknowledged entries could not be dropped
-// from the file (DeleteFile::drop_through); they stay, and go with a later
+// from the file (DeletionFile::drop_through); they stay, and go with a later
 // drop. A store whose deletion file failed while running
-// (DeleteFile::failed) is Failed with reason deletion_file from then on
+// (DeletionFile::failed) is Failed with reason deletion_file from then on
 // (Engine::fail): its reads, writes and touches answer unavailable and it
 // links nothing until the process restarts.
 struct StoreReport {
@@ -112,7 +112,7 @@ struct Report { std::vector<StoreReport> stores; std::vector<PeerReport> peers; 
 //   net_error  (none): a wake of the transport that failed; the transport
 //           takes the work within Timing::poll_max anyway
 //   deletion_file  store: reason, error; each time the store's deletion file
-//           fails (DeleteFile::Problem: a code of DeleteFile, and the errno or
+//           fails (DeletionFile::Problem: a code of DeletionFile, and the errno or
 //           GetLastError of the call that failed, 0 when none did), at the
 //           start, in an append or in a drop
 //   deletion_torn  store: entries; at the start, when a torn last record was
@@ -126,7 +126,7 @@ public:
     // draws), then config unless peers holds exactly one entry for each
     // member other than the node itself, for rotate_after_s 0, or, on a node
     // with a peer, without a deletion_dir or with a deletion_max_bytes below
-    // DeleteFile::least_bytes(). Then each store, for which the constructor
+    // DeletionFile::least_bytes(). Then each store, for which the constructor
     // fails only that store: config when its rs::Config does not validate,
     // when its tombstone_seconds is too short for the timing, or when its
     // clock_tolerance is 0 on a node with a peer; link_allowance when its

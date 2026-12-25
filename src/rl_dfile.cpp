@@ -12,9 +12,6 @@
 
 #ifdef _WIN32
 #include <windows.h>
-// windows.h maps DeleteFile to DeleteFileW, which would rename the class in
-// this file alone; the Windows call is written DeleteFileW below.
-#undef DeleteFile
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -45,7 +42,7 @@ uint64_t os_error() {
 }
 
 // The few file operations the deletion file needs. None syncs the directory:
-// DeleteFile does that, through its test seam. Each that fails sets error to
+// DeletionFile does that, through its test seam. Each that fails sets error to
 // the failing call's error.
 //
 // create makes a file, which must not exist, with data in it, flushed. absent:
@@ -191,9 +188,9 @@ bool unlink_file(const std::string& path, uint64_t& error) {
 
 }  // namespace
 
-unsigned DeleteFile::sync_faults_ = 0;
+unsigned DeletionFile::sync_faults_ = 0;
 
-bool DeleteFile::sync_dir(const std::string& path, uint64_t& error) {
+bool DeletionFile::sync_dir(const std::string& path, uint64_t& error) {
     if (sync_faults_ > 0) {
         --sync_faults_;
         error = 0;   // the test seam's: no system call failed
@@ -202,13 +199,13 @@ bool DeleteFile::sync_dir(const std::string& path, uint64_t& error) {
     return sync_parent(path, error);
 }
 
-bool DeleteFile::take_away(const std::string& path, uint64_t& error) {
+bool DeletionFile::take_away(const std::string& path, uint64_t& error) {
     return unlink_file(path, error) && sync_dir(path, error);
 }
 
-uint64_t DeleteFile::least_bytes() { return header_size + record_head + rs::item_head + rs::item_tag_size; }
+uint64_t DeletionFile::least_bytes() { return header_size + record_head + rs::item_head + rs::item_tag_size; }
 
-bool DeleteFile::probe(const std::string& path, uint64_t& error) {
+bool DeletionFile::probe(const std::string& path, uint64_t& error) {
     const std::string name = path + ".probe";
     std::error_code ignored;
     fs::remove(name, ignored);   // left by a stop in the middle of an earlier probe
@@ -221,9 +218,9 @@ bool DeleteFile::probe(const std::string& path, uint64_t& error) {
     return sync_dir(name, error) && take_away(name, error);
 }
 
-DeleteFile::Opened DeleteFile::open(const std::string& path, uint64_t max_bytes, const std::string& binding,
-                                    std::unique_ptr<DeleteFile>& out, std::vector<std::pair<uint64_t, rs::Item>>& entries,
-                                    Problem* why) {
+DeletionFile::Opened DeletionFile::open(const std::string& path, uint64_t max_bytes, const std::string& binding,
+                                        std::unique_ptr<DeletionFile>& out, std::vector<std::pair<uint64_t, rs::Item>>& entries,
+                                        Problem* why) {
     out.reset();
     entries.clear();
     Problem seen;
@@ -235,7 +232,7 @@ DeleteFile::Opened DeleteFile::open(const std::string& path, uint64_t max_bytes,
     if (why) *why = {};
     uint64_t error = 0;
     if (!probe(path, error)) return damaged(probe_failed, error);
-    std::unique_ptr<DeleteFile> f(new DeleteFile(path, max_bytes, binding));
+    std::unique_ptr<DeletionFile> f(new DeletionFile(path, max_bytes, binding));
 
     std::error_code status_error;
     const fs::file_status status = fs::symlink_status(path, status_error);
@@ -307,7 +304,7 @@ DeleteFile::Opened DeleteFile::open(const std::string& path, uint64_t max_bytes,
     return Opened::ok;
 }
 
-bool DeleteFile::append(uint64_t id, const rs::Item& item) {
+bool DeletionFile::append(uint64_t id, const rs::Item& item) {
     problem_ = {};
     const auto refuse = [this](uint64_t reason, uint64_t error = 0) {
         problem_ = {reason, error};
@@ -351,7 +348,7 @@ bool DeleteFile::append(uint64_t id, const rs::Item& item) {
     return true;
 }
 
-bool DeleteFile::drop_through(uint64_t id) {
+bool DeletionFile::drop_through(uint64_t id) {
     problem_ = {};
     size_t keep = 0;
     while (keep < records_.size() && records_[keep].first <= id) ++keep;

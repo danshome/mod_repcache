@@ -642,10 +642,10 @@ void frames() {
         rl::Msg chunk = Solo::msg(Type::xchunk, 1); chunk.items = {ahead.record("a", "1", 6000)};   // stamped past the tolerance
         ahead.hand(chunk);   // the clock refuses it: cause clock, not a bad item
         CHECK(ahead.dropped_for(Cause::clock) && ahead.s.store(1).records() == 0 && ahead.s.state(1) == State::joining);
-        Solo near; near.link(); near.hand(Solo::msg(Type::xbegin, 1, 1));
-        chunk.items = {near.record("a", "1", 5000)};
-        near.hand(chunk);
-        CHECK(near.s.count(1, Event::link_down) == 0 && near.s.store(1).records() == 1);
+        Solo early; early.link(); early.hand(Solo::msg(Type::xbegin, 1, 1));
+        chunk.items = {early.record("a", "1", 5000)};
+        early.hand(chunk);
+        CHECK(early.s.count(1, Event::link_down) == 0 && early.s.store(1).records() == 1);
         Solo damaged; damaged.link(); damaged.hand(Solo::msg(Type::xbegin, 1, 1));
         std::string item = damaged.record("a", "1"); item.back() = static_cast<char>(item.back() ^ 1);
         chunk.items = {damaged.record("b", "2"), item};

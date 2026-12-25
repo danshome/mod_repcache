@@ -248,8 +248,8 @@ void link_refusals() {
         CHECK(s.frames(1, 2, rl::Type::store_hello) == 0);                 // nothing of a store before the link is accepted
         CHECK(s.engine(2).reason(0) == Cause::clock && s.count(1, Event::link_up) == 0 && !s.settle(1000));
         CHECK(s.count(1, Event::link_refused) == downs(s, 1, Cause::clock));
-        Sim near(1, {}); near.skew(2, 4990); near.start(1); near.start(2); near.run(2000);
-        CHECK(near.linked(1, 2) && near.count(1, Event::link_refused) == 0);
+        Sim inside(1, {}); inside.skew(2, 4990); inside.start(1); inside.start(2); inside.run(2000);
+        CHECK(inside.linked(1, 2) && inside.count(1, Event::link_refused) == 0);
     }
     {   // node number, member list and setting
         Sim s(1, {}); s.edit(2, [](rl::NodeSpec& n) { n.node = 7; n.members = {1, 7}; });
@@ -355,8 +355,8 @@ void clocks() {
         Sim wide(1, {}); wide.skew(2, 3500); wide.start(1); wide.start(2); wide.run(2000);   // and 5 s on both sides takes it
         CHECK(wide.linked(1, 2) && wide.count(1, Event::link_refused) == 0);
         const auto loose = [](rl::NodeSpec& n) { n.stores[0].config.clock_tolerance = 10; };   // a node's stores decide, not a default
-        Sim far(1, {}); far.edit(1, loose); far.edit(2, loose); far.skew(2, 8000); far.start(1); far.start(2); far.run(2000);
-        CHECK(far.state(1) == State::serving && far.linked(1, 2) && far.count(1, Event::link_refused) == 0);
+        Sim beyond(1, {}); beyond.edit(1, loose); beyond.edit(2, loose); beyond.skew(2, 8000); beyond.start(1); beyond.start(2); beyond.run(2000);
+        CHECK(beyond.state(1) == State::serving && beyond.linked(1, 2) && beyond.count(1, Event::link_refused) == 0);
     }
     {   // the clock is checked on a pong as on a ping
         Sim s(1, {}); s.start(1); s.start(2); s.run(100);
@@ -385,9 +385,9 @@ void clocks() {
             Sim out(1, o); out.skew(2, 2000); out.start(1); out.start(2); out.run(2000);   // node 2 reads 2001 ms
             CHECK(!out.linked(1, 2) && out.count(2, Event::link_up) == 0 && out.count(2, Event::link_refused) >= 1);
             CHECK(out.engine(1).reason(0) == Cause::clock && out.engine(2).reason(0) == Cause::clock);
-            Sim far(1, o); far.skew(2, 5000); far.start(1); far.start(2); far.run(2000);   // nor is it any value between the two
-            CHECK(far.count(1, Event::link_up) == 0 && far.count(2, Event::link_up) == 0);
-            CHECK(far.engine(1).reason(0) == Cause::clock && far.engine(2).reason(0) == Cause::clock);
+            Sim apart(1, o); apart.skew(2, 5000); apart.start(1); apart.start(2); apart.run(2000);   // nor is it any value between the two
+            CHECK(apart.count(1, Event::link_up) == 0 && apart.count(2, Event::link_up) == 0);
+            CHECK(apart.engine(1).reason(0) == Cause::clock && apart.engine(2).reason(0) == Cause::clock);
             Sim in(1, o); in.skew(2, 1999); in.start(1); in.start(2); in.run(2000);
             CHECK(in.linked(1, 2) && in.count(1, Event::link_refused) == 0 && in.count(2, Event::link_refused) == 0);
             Sim told(1, o); told.start(1);          // and it is what the node says in its hello

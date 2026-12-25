@@ -77,7 +77,7 @@ Cause whole_problem(const NodeConfig& c) {
     // Rotation would be due all the time.
     if (c.rotate_after_s == 0) return Cause::config;
     // A bound below one entry of any size refuses every delete.
-    if (!others.empty() && (c.deletion_dir.empty() || c.deletion_max_bytes < DeleteFile::least_bytes()))
+    if (!others.empty() && (c.deletion_dir.empty() || c.deletion_max_bytes < DeletionFile::least_bytes()))
         return Cause::config;
     return Cause::none;
 }
@@ -89,8 +89,8 @@ struct Node::Impl : Host {
         std::string name;
         std::atomic<uint8_t> word{static_cast<uint8_t>(State::failed)};
         std::shared_ptr<rs::Store> store;           // always through std::atomic_load and atomic_store
-        std::unique_ptr<DeleteFile> file;           // null without a deletion_dir, or when it would not open
-        // Set, under mutex, once the deletion file failed (DeleteFile::failed):
+        std::unique_ptr<DeletionFile> file;         // null without a deletion_dir, or when it would not open
+        // Set, under mutex, once the deletion file failed (DeletionFile::failed):
         // the node writes the store's Failed state line at once, Node::write
         // then has the engine fail the store (Engine::fail), and the engine's
         // own state line for it, which repeats that one, is not written.
@@ -140,8 +140,8 @@ struct Node::Impl : Host {
     }
 
     // The deletion_file line: what went wrong with the store's file, as
-    // DeleteFile::Problem says. Nothing when nothing did.
-    void file_line(unsigned store, const DeleteFile::Problem& problem) {
+    // DeletionFile::Problem says. Nothing when nothing did.
+    void file_line(unsigned store, const DeletionFile::Problem& problem) {
         if (problem.reason == 0) return;
         const Counter fields[] = {{"reason", problem.reason}, {"error", problem.os_error}};
         sink.line("deletion_file", 0, store, fields, 2);
@@ -301,15 +301,15 @@ Node::Node(NodeConfig given, Sink& sink, int64_t wall_offset_ms)
             const unsigned store = static_cast<unsigned>(i);
             if (!n.dir_lock) {
                 s.deletes_damaged = true;
-                n.file_line(store, {DeleteFile::lock_failed, lock_error});
+                n.file_line(store, {DeletionFile::lock_failed, lock_error});
                 continue;
             }
             const std::string path =
                 (std::filesystem::path(n.config.deletion_dir) / (peer::hex(s.name) + ".del")).string();
             std::vector<std::pair<uint64_t, rs::Item>> entries;
-            DeleteFile::Problem why;
-            if (DeleteFile::open(path, n.config.deletion_max_bytes, s.config.binding, h.file, entries, &why) ==
-                DeleteFile::Opened::ok) {
+            DeletionFile::Problem why;
+            if (DeletionFile::open(path, n.config.deletion_max_bytes, s.config.binding, h.file, entries, &why) ==
+                DeletionFile::Opened::ok) {
                 h.torn = h.file->torn();
                 if (h.torn) {
                     const Counter kept{"entries", entries.size()};
