@@ -164,22 +164,11 @@ void persist(const Path& file, EVP_PKEY* key) {
     }
 }
 Key restore(const Path& file) {
-    Bytes encrypted(65536);
-    // Delete is shared too, so that a read never makes the retirement of this
-    // key (Identity::remove) fail.
-    HANDLE handle=CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
-                             FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
-    require(handle!=INVALID_HANDLE_VALUE,"identity unavailable");
-    BY_HANDLE_FILE_INFORMATION info{};
-    DWORD n=0;
-    bool ok=GetFileType(handle)==FILE_TYPE_DISK && protected_file(handle) && GetFileInformationByHandle(handle,&info) &&
-        !(info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY)) &&
-        info.nNumberOfLinks==1 && info.nFileSizeHigh==0 && info.nFileSizeLow>0 &&
-        info.nFileSizeLow<=encrypted.size() &&
-        ReadFile(handle,encrypted.data(),info.nFileSizeLow,&n,nullptr) && n==info.nFileSizeLow;
-    CloseHandle(handle);
-    require(ok,"unsafe identity file");
-    DATA_BLOB sealed{n,encrypted.data()};
+    // Shares delete too, so that a read never makes the retirement of this key
+    // (Identity::remove) fail; the ACL must be the enrollment's own.
+    std::vector<unsigned char> encrypted;
+    require(read_checked_file(file,65536,true,encrypted),"unsafe identity file");
+    DATA_BLOB sealed{static_cast<DWORD>(encrypted.size()),encrypted.data()};
     Blob plain;
     require(CryptUnprotectData(&sealed,nullptr,nullptr,nullptr,nullptr,
             CRYPTPROTECT_UI_FORBIDDEN,&plain.blob) && plain.blob.cbData && plain.blob.cbData<32768,

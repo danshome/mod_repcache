@@ -12,6 +12,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+
+#include "profile.hpp"
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -103,9 +105,12 @@ Wrote write_at(const std::string& path, uint64_t offset, const std::string& data
     CloseHandle(h);
     return ok ? Wrote::ok : cut ? Wrote::back : Wrote::left;
 }
+// As peer.conf is replaced (peer::replace_file): a reader that shares delete
+// cannot block it. A rewrite only drops entries the peer holds, so a rename
+// in place whose flush failed is taken as done: at worst those entries come
+// back after a power loss and are sent again.
 bool rename_over(const std::string& from, const std::string& to, uint64_t& error) {
-    if (MoveFileExW(fs::path(from).c_str(), fs::path(to).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return true;
+    if (peer::replace_file(fs::path(from), fs::path(to)) != peer::Replaced::no) return true;
     error = os_error();
     return false;
 }
