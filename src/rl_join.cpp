@@ -665,7 +665,7 @@ void Impl::join_tick(Now now) {
             // Any other frame is no such evidence, and a stall with no recent
             // ping or pong is a plain loss: the peer may have vanished
             // without closing (spec 4.6).
-            if (p.pinged_at != never && since(now, p.pinged_at) <= spec.timing.keepalive)
+            if (p.pinged_within(now, spec.timing.keepalive))
                 drop_answered(p, Cause::exchange_stalled, now);
             else
                 drop(p, Cause::exchange_stalled, now);

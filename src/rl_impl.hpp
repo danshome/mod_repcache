@@ -110,6 +110,9 @@ struct Peer {
     // gives it.
     Cause refusal = Cause::none;
     uint64_t pinged_at = never;   // mono_ms a ping or pong of the peer was last taken on this link
+    // A ping or pong of the peer was taken within the last `ms`. never is not
+    // "just now", which since() alone would make it.
+    bool pinged_within(Now now, uint64_t ms) const { return pinged_at != never && since(now, pinged_at) <= ms; }
     uint32_t tolerance_s = 0;     // from the peer's hello
     size_t announced = 0;         // store hellos the peer's hello promised
     // For each store hello the peer has sent, by its position: this node's
