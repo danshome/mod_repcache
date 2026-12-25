@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // rl::Node itself, as a host runs it: its configuration checks, its lifetime
-// and the lock of its deletion directory. Each case uses a node that is its
-// own only member, so no enrollment is needed; tests/stores.py runs pairs.
+// and the lock of its deletion directory. Most cases use a node that is its
+// own only member, so no enrollment is needed; one runs a pair in this
+// process, and tests/stores.py runs pairs in two.
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -11,10 +12,12 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "peer.hpp"
+#include "peer_enroll.hpp"
 #include "rl_dfile.hpp"
 #include "rl_node.hpp"
 #include "rl_test_access.hpp"
@@ -184,6 +187,65 @@ void wake() {
     }
 }
 
+// Polls the condition every 10 ms for up to `seconds`.
+template<class F> bool wait_for(F holds, int seconds) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (!holds()) {
+        if (std::chrono::steady_clock::now() >= until) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return true;
+}
+
+void pair_wake() {
+    // Two nodes in this process, linked. On a pair every write signals the
+    // transport from inside the engine (Host::ready): a signal that fails
+    // there is written, not thrown, and the transport takes the work within
+    // poll_max anyway.
+    TempDir root;
+    const std::string e1 = root.file("e1"), e2 = root.file("e2"), d1 = root.file("d1"), d2 = root.file("d2");
+    const uint16_t p1 = free_port();
+    uint16_t p2 = free_port();
+    while (p2 == p1) p2 = free_port();
+    make_pair(e1, "127.0.0.1:" + std::to_string(p1), e2, "127.0.0.1:" + std::to_string(p2));
+    peer::prepare_directory(d1, true);
+    peer::prepare_directory(d2, true);
+    const auto config = [](uint16_t node, const std::string& enrollment, const std::string& deletions) {
+        rl::NodeConfig c = alone(deletions);
+        c.spec.node = node;
+        c.spec.members = {1, 2};
+        c.peers = {{static_cast<uint16_t>(3 - node), enrollment}};
+        return c;
+    };
+    Lines lines1, lines2;
+    rl::Node one(config(1, e1, d1), lines1), two(config(2, e2, d2), lines2);
+    one.start();
+    two.start();
+    CHECK(wait_for([&] { return one.state(0) == rl::State::serving && two.state(0) == rl::State::serving; }, 20));
+    rs::Op op;
+    op.kind = rs::Op::create;
+    op.context = "c";
+    op.key = "k";
+    op.value = "v";
+    op.expires = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() + 600;
+    CHECK(one.write(0, op).result == rl::Result::ok);
+    CHECK(wait_for([&] { return two.read(0, "c", "k").value == "v"; }, 5));
+    // Every signal fails from now on, inside the engine call and after it.
+    rl::TestAccess::fail_wakes(1000000);
+    rs::Op remove;
+    remove.kind = rs::Op::remove;
+    remove.context = "c";
+    remove.key = "k";
+    rl::Written w;
+    CHECK(!throws([&] { w = one.write(0, remove); }));
+    CHECK(w.result == rl::Result::ok && one.report().stores[0].deletes_kept == 1);
+    CHECK(lines1.count("net_error") >= 1);
+    CHECK(wait_for([&] { return two.read(0, "c", "k").result == rl::Result::missing; }, 5));
+    CHECK(!throws([&] { one.stop(); }));   // its leave signals the transport too
+    rl::TestAccess::fail_wakes(0);
+}
+
 void generation() {
     {   // the node draws its generation: one the caller left 0 is no
         // problem, one the caller set is not used, and two nodes differ
@@ -289,6 +351,7 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "dir_lock") dir_lock();
     if (only.empty() || only == "lifetime") lifetime();
     if (only.empty() || only == "wake") wake();
+    if (only.empty() || only == "pair_wake") pair_wake();
     if (only.empty() || only == "generation") generation();
     if (only.empty() || only == "validation") validation();
     return 0;

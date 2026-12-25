@@ -185,8 +185,26 @@ struct Net::Impl {
         return nullptr;
     }
 
-    void signal() {
-        if (std::this_thread::get_id() != loop_id.load()) wake.signal();
+    // Sends the wake signal; throws peer::Error when it cannot be sent. The
+    // test seam (Net::wake_faults_) makes it fail.
+    void raise() {
+        unsigned left = wake_faults_.load();
+        while (left > 0 && !wake_faults_.compare_exchange_weak(left, left - 1)) {
+        }
+        if (left > 0) throw peer::Error("wake failed");
+        wake.signal();
+    }
+
+    // The signal of Host::ready and Host::drop, made inside engine calls: a
+    // failure is written, not thrown, so that a change already made is not
+    // reported as failed. The thread takes the work within poll_max anyway.
+    void signal() noexcept {
+        if (std::this_thread::get_id() == loop_id.load()) return;
+        try {
+            raise();
+        } catch (const std::exception&) {
+            sink.line("net_error", 0, 0, nullptr, 0);
+        }
     }
 
     // The connection is to close: nothing more is taken from it, only the
@@ -883,13 +901,7 @@ void Net::drop(uint16_t peer, Cause cause, bool reconnect_now) {
 
 std::atomic<unsigned> Net::wake_faults_{0};
 
-void Net::wake() {
-    unsigned left = wake_faults_.load();
-    while (left > 0 && !wake_faults_.compare_exchange_weak(left, left - 1)) {
-    }
-    if (left > 0) throw peer::Error("wake failed");   // the test seam
-    impl_->wake.signal();
-}
+void Net::wake() { impl_->raise(); }
 
 bool Net::running() const { return impl_->thread.joinable(); }
 

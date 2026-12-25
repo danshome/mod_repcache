@@ -104,8 +104,11 @@ public:
     // Calls into the engine are made with engine_mutex held. Call start once.
     void start(Engine&, std::mutex& engine_mutex);
     void stop();                                            // joins the thread; returns within 2 * peer_wait
-    void ready(uint16_t peer);                              // from Host::ready, any thread
-    void drop(uint16_t peer, Cause, bool reconnect_now);    // from Host::drop, any thread
+    // From Host::ready and Host::drop, any thread. Neither throws: a wake
+    // signal that cannot be sent is written as net_error, and the thread
+    // takes the work within poll_max.
+    void ready(uint16_t peer);
+    void drop(uint16_t peer, Cause, bool reconnect_now);
     // The engine has a new deadline, or work. Throws peer::Error when the
     // signal cannot be sent; the thread then takes the work within poll_max.
     void wake();
@@ -127,8 +130,9 @@ private:
     void set_save_faults(unsigned n, bool after);
     unsigned saves() const;   // the rotation saves that returned, from any thread
     bool running() const;     // the transport thread was started and not joined
-    // The test seam: the next this many calls of wake() throw, as a failed
-    // signal would. Always 0 outside the tests.
+    // The test seam: the next this many wake signals fail, as a failed send
+    // would: those of wake(), which throws, and those of ready() and drop(),
+    // which write net_error. Always 0 outside the tests.
     static std::atomic<unsigned> wake_faults_;
 
     struct Impl;
