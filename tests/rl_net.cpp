@@ -177,6 +177,7 @@ struct Options {
         unsigned saves = 0;
         bool after = false;
         unsigned reloads = 0;
+        unsigned removes = 0;   // removals of a key a failed stage left
     };
     std::map<unsigned, SaveFaults> save_faults;
 };
@@ -343,7 +344,7 @@ public:
         const auto faults = options_.save_faults.find(node);
         if (faults != options_.save_faults.end()) {
             const Options::SaveFaults& f = faults->second;
-            rl::TestAccess::fail_rotation_saves(*n.net, f.saves, f.after, f.reloads);
+            rl::TestAccess::fail_rotation_saves(*n.net, f.saves, f.after, f.reloads, f.removes);
             options_.save_faults.erase(faults);
         }
         {
@@ -484,6 +485,7 @@ public:
     }
     // The node's rotation saves that returned.
     unsigned saves(unsigned node) { return rl::TestAccess::rotation_saves(*nodes_.at(node).net); }
+    unsigned rotation_runs(unsigned node) { return rl::TestAccess::rotation_runs(*nodes_.at(node).net); }
     // When each disconnected line of the node was written.
     std::vector<uint64_t> disconnect_times(unsigned node) {
         Recorder& r = *nodes_.at(node).recorder;
@@ -610,6 +612,23 @@ std::string key_frame(rl::Type type, const peer::Pin& pin) {
     std::string out(1, static_cast<char>(type));
     out.append(reinterpret_cast<const char*>(pin.data()), pin.size());
     return out;
+}
+
+// The key files in an enrollment directory: <hex>.key, or <hex>.dpapi on Windows.
+std::vector<std::filesystem::path> key_files(const std::string& dir) {
+    std::vector<std::filesystem::path> keys;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        const std::string extension = entry.path().extension().string();
+        if (extension == ".key" || extension == ".dpapi") keys.push_back(entry.path());
+    }
+    return keys;
+}
+
+// The file of the key with this name.
+std::filesystem::path key_file(const peer::Profile& p, const peer::Pin& name) {
+    for (const auto& key : key_files(p.directory))
+        if (key.stem().string() == peer::hex(name)) return key;
+    return {};
 }
 
 bool opens(const peer::Profile& p, const peer::Pin& name) {
@@ -1011,7 +1030,8 @@ int main() {
         CHECK(wait_for([&] { return c.all_serving(); }, 20));
     }
     {   // a reader of peer.conf and a save never get in each other's way: on Windows the read
-        // shares delete and the save replaces by handle, so every save and every load succeeds
+        // shares delete and the save replaces by handle (where the system and volume support it,
+        // as NTFS on Windows 10 does), so every save and every load succeeds
         Cluster c(2, {});
         const peer::Profile p = c.profile(1, 2);
         std::atomic<bool> done{false};
@@ -1021,17 +1041,18 @@ int main() {
                 try {
                     peer::Profile::load(c.dir(1, 2));
                     ++reads;
-                } catch (const peer::Error&) {
-                    ++failed_reads;
+                } catch (const std::exception& e) {
+                    if (failed_reads++ == 0) std::fprintf(stderr, "load failed: %s\n", e.what());
                 }
             }
         });
+        CHECK(wait_for([&] { return reads.load() > 0; }, 5));   // the reader runs before the saves
         unsigned failed = 0;
         for (int i = 0; i < 50; ++i) {
             try {
                 p.save();
-            } catch (const peer::Error&) {
-                ++failed;
+            } catch (const std::exception& e) {
+                if (failed++ == 0) std::fprintf(stderr, "save failed: %s\n", e.what());
             }
         }
         done = true;
@@ -1052,6 +1073,60 @@ int main() {
         CHECK(c.labels(2, "key_offered") == 1 && c.count(2, rl::Event::link_down) == 0);
         CHECK(c.downs(1, rl::Cause::rotation_conflict) == 0 && c.downs(2, rl::Cause::rotation_conflict) == 0);
         CHECK(wait_for([&] { return c.all_serving(); }, 20));
+        // The key the failed stage made is gone: once the old key is retired, one key is left.
+        CHECK(wait_for([&] { return c.labels(2, "key_retired") == 1; }, 20));
+        CHECK(key_files(c.dir(2, 1)).size() == 1);
+    }
+    {   // a stage save that fails after the record is written: the record names the new key, so the
+        // key stays, and the retry offers it after a save that returns
+        Options o;
+        o.rotate_after_s = 3600;
+        o.timing.rotation_retry = 50;
+        o.save_faults[2] = {1, true};
+        Cluster c(2, o);
+        c.age_enrollment(2, 1, 7200);
+        c.start_all();
+        CHECK(wait_for([&] { return c.labels(2, "key_current") == 1; }, 20));
+        CHECK(c.labels(2, "rotation_failed") == 1 && c.labels(2, "key_staged") == 0);
+        CHECK(c.labels(2, "key_offered") == 1 && c.count(2, rl::Event::link_down) == 0);
+        CHECK(wait_for([&] { return c.labels(2, "key_retired") == 1; }, 20));
+        CHECK(key_files(c.dir(2, 1)).size() == 1);
+    }
+    {   // a key a failed stage made that cannot be removed: no new key is made while it stays, and each
+        // attempt writes key_remove_failed and rotation_failed; once it goes, the rotation goes on
+        Options o;
+        o.rotate_after_s = 3600;
+        o.timing.rotation_retry = 50;
+        o.save_faults[2] = {1, false, 0, 2};   // the stage save, then two removals of its key
+        Cluster c(2, o);
+        c.age_enrollment(2, 1, 7200);
+        c.start_all();
+        CHECK(wait_for([&] { return c.labels(2, "key_current") == 1; }, 20));
+        CHECK(c.labels(2, "key_remove_failed") == 2 && c.labels(2, "rotation_failed") == 2);
+        CHECK(c.labels(2, "key_staged") == 1 && c.count(2, rl::Event::link_down) == 0);
+        CHECK(wait_for([&] { return c.labels(2, "key_retired") == 1; }, 20));
+        CHECK(key_files(c.dir(2, 1)).size() == 1);
+    }
+    {   // a record or a key with a second link is refused on read
+        Cluster c(2, {});
+        const peer::Profile p = c.profile(1, 2);
+        const std::filesystem::path record = std::filesystem::path(c.dir(1, 2)) / "peer.conf";
+        std::filesystem::create_hard_link(record, record.string() + ".link");
+        bool refused = false;
+        try {
+            peer::Profile::load(c.dir(1, 2));
+        } catch (const peer::Error&) {
+            refused = true;
+        }
+        CHECK(refused);
+        std::filesystem::remove(record.string() + ".link");
+        CHECK(peer::Profile::load(c.dir(1, 2)).local_pin == p.local_pin);
+        const std::filesystem::path key = key_file(p, p.key_name);
+        CHECK(!key.empty() && opens(p, p.key_name));
+        std::filesystem::create_hard_link(key, key.string() + ".link");
+        CHECK(!opens(p, p.key_name));
+        std::filesystem::remove(key.string() + ".link");
+        CHECK(opens(p, p.key_name));
     }
     {   // a promote save (node 1, step 1) and a retire save (node 2, step 2) that fail are tried again
         // on the same connection: node 2 already uses its new key, node 1 holds it as the next one
@@ -1077,6 +1152,24 @@ int main() {
         CHECK(after1.remote_pin == two.local_pin && after1.remote_next == peer::Pin{});
         CHECK(after2.retired == peer::Pin{} && !opens(after2, old_name));
         CHECK(c.count(1, rl::Event::link_down) == 0 && c.count(2, rl::Event::link_down) == 0);
+    }
+    {   // a promote save that throws once the record is written (as one that is not durable does):
+        // the record read back holds the new key already, so the retry saves it again first
+        Options o;
+        o.timing.rotation_retry = 50;
+        o.save_faults[1] = {1, true};
+        Cluster c(2, o);
+        c.replace_enrollment_with_stranger(2, 1);
+        const auto two = c.profile(2, 1);
+        auto one = c.profile(1, 2);
+        one.remote_next = two.local_pin;
+        one.save();
+        c.start_all();
+        CHECK(wait_for([&] { return c.labels(1, "rotation_failed") == 1 && c.linked(1, 2); }, 20));
+        CHECK(wait_for([&] { return c.saves(1) == 1; }, 20));   // the save owed, made on the same link
+        const auto after1 = c.profile(1, 2);
+        CHECK(after1.remote_pin == two.local_pin && after1.remote_next == peer::Pin{});
+        CHECK(c.labels(1, "rotation_failed") == 1 && c.count(1, rl::Event::link_down) == 0);
     }
     {   // an offer save (step 4) that fails is tried again on the same connection: node 2 holds a
         // staged key from before, so the save before its offer is its first
@@ -1104,7 +1197,10 @@ int main() {
         const auto before2 = c.profile(2, 1);
         c.start_all();
         CHECK(wait_for([&] { return c.labels(2, "rotation_failed") == 1 && c.linked(1, 2); }, 20));
-        sleep_ms(150);   // three retry intervals
+        // No further pass of the rotation over twenty retry intervals and more. The staged key and
+        // its in-memory pin stay as the failed stage left them.
+        const unsigned runs = c.rotation_runs(2);
+        CHECK(!wait_for([&] { return c.rotation_runs(2) > runs || c.labels(2, "rotation_failed") > 1; }, 1));
         CHECK(c.labels(2, "rotation_failed") == 1 && c.labels(2, "key_staged") == 0);
         CHECK(c.labels(2, "key_offered") == 0 && c.profile(2, 1).local_pin == before2.local_pin);
         CHECK(c.linked(1, 2) && c.count(2, rl::Event::link_down) == 0);

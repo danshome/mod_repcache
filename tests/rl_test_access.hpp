@@ -29,10 +29,15 @@ struct TestAccess {
         net.set_empty_hook(std::move(hook));
     }
     // Before start: the next n saves of a key rotation step throw, before
-    // the record is written or, with after, once it is; and how many returned.
-    static void fail_rotation_saves(Net& net, unsigned n, bool after, unsigned reloads = 0) {
-        net.set_save_faults(n, after, reloads);
+    // the record is written or, with after, once it is; the next `reloads`
+    // reads of the record after a failed step fail; the next `removes`
+    // removals of a key a failed stage left fail. And how many saves returned,
+    // and how many passes a rotation made over a connection.
+    static void fail_rotation_saves(Net& net, unsigned n, bool after, unsigned reloads = 0,
+                                    unsigned removes = 0) {
+        net.set_save_faults(n, after, reloads, removes);
     }
+    static unsigned rotation_runs(const Net& net) { return net.rotation_runs(); }
     static unsigned rotation_saves(const Net& net) { return net.saves(); }
     // The next n wake signals of any Net fail: wake() throws, and the signal
     // of ready() and drop() writes net_error.

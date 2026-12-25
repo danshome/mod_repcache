@@ -80,12 +80,16 @@ uint64_t error_code(const std::exception&) noexcept;
 //                      peer's offered key, 6 making the staged key current;
 //                      stopped: 1 when the saved record could not be read back,
 //                      so that the rotation stops for this peer until the process
-//                      restarts (the keys in use stay as they were), else 0. A
-//                      failure of steps 5 and 6 also ends the connection; steps
+//                      restarts (the keys in use stay as they were), else 0;
+//                      error: the failing call's system code, 0 when it had none.
+//                      A failure of steps 5 and 6 also ends the connection; steps
 //                      1 to 4 are tried again on the same connection
 //                      Timing::rotation_retry later, unless stopped
-//   key_remove_failed  (none): a staged key that no saved record names could not
-//                      be removed after its save failed; it stays on the disk
+//   key_remove_failed  (none): a key a failed stage made, which no saved record
+//                      names, could not be removed. It is tried again before the
+//                      next new key is made, and none is made while it stays: each
+//                      such attempt writes this line and rotation_failed step 3.
+//                      A restart forgets it, and it then stays on the disk
 //   net_error          reason, error: an error of this process, against the peer
 //                      whose work it was (0 for none). reason is one of the
 //                      Net::error_* codes; error the system error code when one is
@@ -159,9 +163,11 @@ private:
     // mutex, each time next_frame(peer) has said false.
     void set_empty_hook(std::function<void(uint16_t peer)>);
     // Set before start: the next n saves of a rotation step throw, before
-    // the record is written or, with after, once it is; and the next
-    // `reloads` reads of the record after a failed step fail.
-    void set_save_faults(unsigned n, bool after, unsigned reloads = 0);
+    // the record is written or, with after, once it is; the next `reloads`
+    // reads of the record after a failed step fail; and the next `removes`
+    // removals of a key a failed stage left fail.
+    void set_save_faults(unsigned n, bool after, unsigned reloads = 0, unsigned removes = 0);
+    unsigned rotation_runs() const;   // the passes of a rotation over a connection, from any thread
     unsigned saves() const;   // the rotation saves that returned, from any thread
     bool running() const;     // the transport thread was started and not joined
     // The test seam: the next this many wake signals fail, as a failed send

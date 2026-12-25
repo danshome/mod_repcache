@@ -43,7 +43,7 @@ enum class Event : uint8_t {
 // an accept fails for want of a resource of this process, error_pause how
 // long its loop pauses after an error of this process, poll_max the
 // longest one wait for socket events lasts, and rotation_retry how long
-// after a key rotation step whose save failed the step is tried again on
+// after a key rotation step that failed the step is tried again on
 // the same connection.
 struct Timing {
     uint32_t peer_wait = 800, startup_wait = 30000, backoff_min = 200, backoff_max = 5000,
