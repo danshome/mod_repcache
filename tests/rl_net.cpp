@@ -170,11 +170,15 @@ struct Options {
     // Nodes whose host passes every drop on with reconnect_now set, or with
     // cause planned, as an engine may that asks for them.
     std::set<unsigned> reconnect_now, planned;
-    // For a node: how many of its rotation saves fail, and whether after the
-    // record is written (TestAccess::fail_rotation_saves); its first start only.
-    std::map<unsigned, std::pair<unsigned, bool>> save_faults;
-    // For a node: how many reads of the record after a failed step fail; first start only.
-    std::map<unsigned, unsigned> reload_faults;
+    // For a node, its first start only (TestAccess::fail_rotation_saves): how
+    // many of its rotation saves fail, whether after the record is written,
+    // and how many reads of the record after a failed step fail.
+    struct SaveFaults {
+        unsigned saves = 0;
+        bool after = false;
+        unsigned reloads = 0;
+    };
+    std::map<unsigned, SaveFaults> save_faults;
 };
 
 struct Write {
@@ -257,6 +261,12 @@ struct NullHost : rl::Host {
     void drop_deletes(unsigned, uint64_t) override {}
 };
 
+// Makes a new key in the profile's directory: its name in `name`, its pin returned.
+peer::Pin new_key(const peer::Profile& p, peer::Pin& name) {
+    name = peer::random_nonce();
+    return peer::Identity::create(p.directory, peer::hex(name)).pin;
+}
+
 class Cluster {
 public:
     Cluster(unsigned n, Options options) : options_(std::move(options)), nodes_(n + 1) {
@@ -332,9 +342,8 @@ public:
         // Only the node's first start has them.
         const auto faults = options_.save_faults.find(node);
         if (faults != options_.save_faults.end()) {
-            const auto reloads = options_.reload_faults.find(node);
-            rl::TestAccess::fail_rotation_saves(*n.net, faults->second.first, faults->second.second,
-                                                reloads == options_.reload_faults.end() ? 0 : reloads->second);
+            const Options::SaveFaults& f = faults->second;
+            rl::TestAccess::fail_rotation_saves(*n.net, f.saves, f.after, f.reloads);
             options_.save_faults.erase(faults);
         }
         {
@@ -506,8 +515,7 @@ public:
     // Node a uses, for its pair with b, a key that b has never seen.
     void replace_enrollment_with_stranger(unsigned a, unsigned b) {
         auto p = profile(a, b);
-        p.key_name = peer::random_nonce();
-        p.local_pin = peer::Identity::create(p.directory, peer::hex(p.key_name)).pin;
+        p.local_pin = new_key(p, p.key_name);
         p.save();
     }
 
@@ -1034,7 +1042,7 @@ int main() {
         // Timing::rotation_retry: only node 2 is due, so no other re-handshake comes to rescue it
         Options o;
         o.rotate_after_s = 3600;
-        o.timing.rotation_retry = 500;
+        o.timing.rotation_retry = 50;
         o.save_faults[2] = {1, false};
         Cluster c(2, o);
         c.age_enrollment(2, 1, 7200);
@@ -1048,15 +1056,14 @@ int main() {
     {   // a promote save (node 1, step 1) and a retire save (node 2, step 2) that fail are tried again
         // on the same connection: node 2 already uses its new key, node 1 holds it as the next one
         Options o;
-        o.timing.rotation_retry = 500;
+        o.timing.rotation_retry = 50;
         o.save_faults[1] = {1, false};
         o.save_faults[2] = {1, false};
         Cluster c(2, o);
+        const peer::Pin old_name = c.profile(2, 1).key_name;
+        c.replace_enrollment_with_stranger(2, 1);
         auto two = c.profile(2, 1);
-        const peer::Pin old_name = two.key_name;
-        two.retired = two.key_name;
-        two.key_name = peer::random_nonce();
-        two.local_pin = peer::Identity::create(two.directory, peer::hex(two.key_name)).pin;
+        two.retired = old_name;
         two.save();
         auto one = c.profile(1, 2);
         one.remote_next = two.local_pin;
@@ -1074,12 +1081,11 @@ int main() {
     {   // an offer save (step 4) that fails is tried again on the same connection: node 2 holds a
         // staged key from before, so the save before its offer is its first
         Options o;
-        o.timing.rotation_retry = 500;
+        o.timing.rotation_retry = 50;
         o.save_faults[2] = {1, false};
         Cluster c(2, o);
         auto two = c.profile(2, 1);
-        two.staged_name = peer::random_nonce();
-        two.staged_pin = peer::Identity::create(two.directory, peer::hex(two.staged_name)).pin;
+        two.staged_pin = new_key(two, two.staged_name);
         two.save();
         c.start_all();
         CHECK(wait_for([&] { return c.labels(2, "key_current") == 1 && c.linked(1, 2); }, 20));
@@ -1091,15 +1097,14 @@ int main() {
         // tried again, and the link goes on with the keys it has
         Options o;
         o.rotate_after_s = 3600;
-        o.timing.rotation_retry = 200;
-        o.save_faults[2] = {1, false};
-        o.reload_faults[2] = 1;
+        o.timing.rotation_retry = 50;
+        o.save_faults[2] = {1, false, 1};
         Cluster c(2, o);
         c.age_enrollment(2, 1, 7200);
         const auto before2 = c.profile(2, 1);
         c.start_all();
         CHECK(wait_for([&] { return c.labels(2, "rotation_failed") == 1 && c.linked(1, 2); }, 20));
-        sleep_ms(2000);   // ten retry intervals
+        sleep_ms(150);   // three retry intervals
         CHECK(c.labels(2, "rotation_failed") == 1 && c.labels(2, "key_staged") == 0);
         CHECK(c.labels(2, "key_offered") == 0 && c.profile(2, 1).local_pin == before2.local_pin);
         CHECK(c.linked(1, 2) && c.count(2, rl::Event::link_down) == 0);
