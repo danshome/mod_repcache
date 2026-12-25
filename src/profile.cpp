@@ -304,9 +304,15 @@ void Profile::save(bool first) const {
         const Handle h=own(new_private_file(temp.c_str()));
         if (!h) throw SystemError("cannot stage settings",GetLastError());
         DWORD wrote=0;
-        ok=WriteFile(h.get(),data.data(),static_cast<DWORD>(data.size()),&wrote,nullptr) &&
-           wrote==data.size() && FlushFileBuffers(h.get());
+        ok=WriteFile(h.get(),data.data(),static_cast<DWORD>(data.size()),&wrote,nullptr)!=0;
         if (!ok) error=GetLastError();
+        else if (wrote!=data.size()) {
+            ok=false;
+            error=ERROR_WRITE_FAULT;   // a short write sets no error of its own
+        } else if (!FlushFileBuffers(h.get())) {
+            ok=false;
+            error=GetLastError();
+        }
     }
     // The first save must not replace anything; a later one replaces the
     // record even while a reader holds it (replace_file).
@@ -317,8 +323,13 @@ void Profile::save(bool first) const {
 #else
     int fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
     if (fd<0) throw SystemError("cannot stage settings",static_cast<uint64_t>(errno));
-    bool ok=write(fd,data.data(),data.size())==static_cast<ssize_t>(data.size()) && fsync(fd)==0;
-    int error=ok?0:errno;
+    const ssize_t wrote=write(fd,data.data(),data.size());
+    bool ok=wrote==static_cast<ssize_t>(data.size());
+    int error=ok?0:wrote<0?errno:EIO;   // a short write sets no errno of its own
+    if (ok && fsync(fd)!=0) {
+        ok=false;
+        error=errno;
+    }
     if (close(fd)!=0 && ok) {
         ok=false;
         error=errno;
