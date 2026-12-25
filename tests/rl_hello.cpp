@@ -42,15 +42,6 @@ std::string xchunk_for_store(uint16_t store) {
     return out;
 }
 
-std::string ping_frame(uint64_t wall_ms) {
-    rl::Msg m;
-    m.type = rl::Type::ping;
-    m.wall_ms = wall_ms;
-    std::string out;
-    rl::encode(m, out);
-    return out;
-}
-
 // The hello node `node` of a default pair would send, for a test to alter.
 rl::Msg hello_of(const Sim& sim, unsigned node) {
     const rl::NodeSpec& spec = sim.spec(node);
@@ -453,7 +444,7 @@ void held_back() {
         CHECK(!s.engine(1).can_receive(2) && s.engine(2).can_receive(1));
         queue_answer(s, 1, 2);                      // the carrier takes one of the 66 and can deliver none
         const size_t pongs = s.frames(1, 2, rl::Type::pong);
-        inject(s, 2, 1, ping_frame(wall_of(s, 2))); s.run(10);
+        inject(s, 2, 1, clock_frame(rl::Type::ping, wall_of(s, 2))); s.run(10);
         CHECK(!s.engine(1).can_receive(2) && !s.engine(1).idle());
         CHECK(s.count(1, Event::link_down) == 0 && s.count(1, Event::dropped_frame) == 0);   // the ping waits outside the engine
         const rl::LinkUsage u = s.engine(1).link_usage(0);
@@ -467,10 +458,10 @@ void held_back() {
     {   // a carrier that hands a frame over all the same loses the link; the queue does not grow
         Sim s(1, {}); s.start(1); s.start(2); s.run(100); s.stall(1, 2, true);
         for (int i = 0; i < 64; ++i) queue_answer(s, 1, 2);
-        hand(s, 2, 1, ping_frame(wall_of(s, 2)));                           // 64 waiting: taken
+        hand(s, 2, 1, clock_frame(rl::Type::ping, wall_of(s, 2)));                           // 64 waiting: taken
         CHECK(s.count(1, Event::link_down) == 0 && s.engine(1).can_receive(2));
         queue_answer(s, 1, 2);
-        hand(s, 2, 1, ping_frame(wall_of(s, 2)));                           // 65 waiting: not taken
+        hand(s, 2, 1, clock_frame(rl::Type::ping, wall_of(s, 2)));                           // 65 waiting: not taken
         CHECK(s.count(1, Event::link_down) == 1 && last_down(s, 1) == Cause::queue_full);
         CHECK(s.count(1, Event::dropped_frame) == 0 && s.engine(1).idle());
         std::string frame;                          // nothing of it is left for the far end
@@ -480,12 +471,12 @@ void held_back() {
         Sim s(1, {}); s.start(1); s.start(2); s.run(100);
         const size_t pongs = s.frames(1, 2, rl::Type::pong);
         rl::Impl& e = rl::EngineTestAccess::impl(s.engine(1));
-        e.frame_limit = ping_frame(0).size();
+        e.frame_limit = clock_frame(rl::Type::ping, 0).size();
         CHECK(s.engine(1).frame_limit() == 9);
-        inject(s, 2, 1, ping_frame(wall_of(s, 2))); s.run(10);
+        inject(s, 2, 1, clock_frame(rl::Type::ping, wall_of(s, 2))); s.run(10);
         CHECK(s.count(1, Event::dropped_frame) == 0 && s.frames(1, 2, rl::Type::pong) == pongs + 1);
-        e.frame_limit = ping_frame(0).size() - 1;
-        inject(s, 2, 1, ping_frame(wall_of(s, 2))); s.run(10);
+        e.frame_limit = clock_frame(rl::Type::ping, 0).size() - 1;
+        inject(s, 2, 1, clock_frame(rl::Type::ping, wall_of(s, 2))); s.run(10);
         CHECK(s.count(1, Event::dropped_frame) == 1 && last_down(s, 1) == Cause::bad_frame);
     }
 }
@@ -544,8 +535,8 @@ void refusal_rules() {
         rl::Msg m; m.type = rl::Type::refuse; m.code = 4;
         hand(s, 2, 1, encoded(m));                                         // a refusal with another reason
         CHECK(s.engine(1).reason(0) == Cause::node);
-        hand(s, 2, 1, ping_frame(wall_of(s, 1)));
-        hand(s, 2, 1, ping_frame(wall_of(s, 1) + 60000));
+        hand(s, 2, 1, clock_frame(rl::Type::ping, wall_of(s, 1)));
+        hand(s, 2, 1, clock_frame(rl::Type::ping, wall_of(s, 1) + 60000));
         rl::Msg right = hello_of(s, 1); right.node = 2;
         hand(s, 2, 1, encoded(right));                                     // the hello it would have accepted
         hand(s, 2, 1, std::string(1, '\x01'));                             // a frame that does not decode
@@ -566,7 +557,7 @@ void refusal_rules() {
         hand(s, 2, 1, xchunk_for_store(9));
         CHECK(last_down(s, 1) == Cause::bad_frame && s.count(1, Event::dropped_frame) == 1);
         const size_t told = s.seen(1).size();
-        hand(s, 2, 1, ping_frame(wall_of(s, 1)));
+        hand(s, 2, 1, clock_frame(rl::Type::ping, wall_of(s, 1)));
         hand(s, 2, 1, xchunk_for_store(9));
         rl::Msg m; m.type = rl::Type::refuse; m.code = 5;
         hand(s, 2, 1, encoded(m));
@@ -579,9 +570,9 @@ void refusal_rules() {
     {   // the clock is checked on a ping whatever is checked on a pong: only the side that gets the ping drops
         Sim s(1, {}); s.start(1); s.start(2); s.run(100);
         const size_t pongs = s.frames(1, 2, rl::Type::pong);
-        inject(s, 2, 1, ping_frame(wall_of(s, 1) + 5000)); s.run(10);      // within the tolerance: answered
+        inject(s, 2, 1, clock_frame(rl::Type::ping, wall_of(s, 1) + 5000)); s.run(10);      // within the tolerance: answered
         CHECK(s.count(1, Event::link_down) == 0 && s.frames(1, 2, rl::Type::pong) == pongs + 1);
-        inject(s, 2, 1, ping_frame(wall_of(s, 1) + 5001));
+        inject(s, 2, 1, clock_frame(rl::Type::ping, wall_of(s, 1) + 5001));
         CHECK(downs(s, 1, Cause::clock) == 1 && s.count(1, Event::link_down) == 1);
         CHECK(s.count(1, Event::link_refused) == 0 && s.count(1, Event::dropped_frame) == 0);
         s.run(10);
@@ -589,7 +580,7 @@ void refusal_rules() {
         CHECK(downs(s, 2, Cause::clock) == 0 && last_down(s, 2) == Cause::closed && s.count(2, Event::link_down) == 1);
         Sim early(1, {}); early.start(1); early.start(2); early.run(100);  // one that reads behind may only have been long on its way
         const size_t before = early.frames(1, 2, rl::Type::pong);
-        inject(early, 2, 1, ping_frame(wall_of(early, 1) - 60000)); early.run(10);
+        inject(early, 2, 1, clock_frame(rl::Type::ping, wall_of(early, 1) - 60000)); early.run(10);
         CHECK(early.count(1, Event::link_down) == 0 && early.frames(1, 2, rl::Type::pong) == before + 1);
     }
 }
@@ -989,12 +980,12 @@ void hostile_frames() {
             return last_down(s, 1) == Cause::bad_frame && s.count(1, Event::dropped_frame) == 1 &&
                    s.count(1, Event::link_refused) == 0;
         };
-        CHECK(dropped_for(ping_frame(Sim::wall_base), 0));                  // anything before the hello
+        CHECK(dropped_for(clock_frame(rl::Type::ping, Sim::wall_base), 0));                  // anything before the hello
         CHECK(dropped_for(std::string(1, '\x40'), 0));                      // a hello cut short
         CHECK(dropped_for(std::string(), 100));                             // an empty frame
         CHECK(dropped_for(std::string(1, '\x01'), 100));                    // an unknown type
         CHECK(dropped_for(std::string(65601, '\x42'), 100));                // longer than the frame limit
-        CHECK(dropped_for(ping_frame(Sim::wall_base) + "x", 100));          // trailing bytes
+        CHECK(dropped_for(clock_frame(rl::Type::ping, Sim::wall_base) + "x", 100));          // trailing bytes
         Sim s(1, {}); s.start(1); s.start(2); s.run(100);
         CHECK(dropped_for(encoded(hello_of(s, 2)), 100));                   // a second hello
         rl::Msg m; m.type = rl::Type::store_hello; m.round = 1; m.name = "s"; m.code = 1;
@@ -1064,7 +1055,7 @@ void hostile_frames() {
     {   // a peer that floods and never reads cannot make the node queue more than one answer of a kind
         Sim s(1, {}); s.start(1); s.start(2); s.run(100); s.stall(1, 2, true);
         size_t pongs = s.frames(1, 2, rl::Type::pong);
-        for (int i = 0; i < 100000; ++i) inject(s, 2, 1, ping_frame(wall_of(s, 2)));
+        for (int i = 0; i < 100000; ++i) inject(s, 2, 1, clock_frame(rl::Type::ping, wall_of(s, 2)));
         s.run(10);
         auto u = s.engine(1).link_usage(0);
         CHECK(u.used == 0 && u.fixed + u.peak <= u.allowance);

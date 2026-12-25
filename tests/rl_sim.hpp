@@ -934,6 +934,16 @@ inline void fill(Sim& sim, unsigned node, int n, unsigned store = 0) {
     }
 }
 
+// A ping or pong whose sender's clock reads wall_ms, encoded.
+inline std::string clock_frame(rl::Type type, uint64_t wall_ms) {
+    rl::Msg m;
+    m.type = type;
+    m.wall_ms = wall_ms;
+    std::string out;
+    rl::encode(m, out);
+    return out;
+}
+
 // Creates records in the context until one is refused for want of room. The
 // number stored.
 inline unsigned fill_until_no_room(Sim& sim, unsigned node, const std::string& context, unsigned store = 0) {
