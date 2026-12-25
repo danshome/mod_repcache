@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "profile.hpp"
 #include <chrono>
+#include <cerrno>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
@@ -100,8 +101,8 @@ namespace {
 struct HandleClose { void operator()(HANDLE h) const { CloseHandle(h); } };
 using Handle=std::unique_ptr<void,HandleClose>;
 Handle own(HANDLE h) { return Handle(h==INVALID_HANDLE_VALUE?nullptr:h); }
-// FileRenameInfoEx and its flags (Windows 10 1809 and later); older headers
-// lack them, so they are written out here with their documented values.
+// FileRenameInfoEx and its flags (Windows 10); older headers lack them, so
+// they are written out here with their documented values.
 constexpr DWORD rename_replace_if_exists=0x1, rename_posix_semantics=0x2;
 constexpr int file_rename_info_ex=22;
 // FILE_RENAME_INFO with the Flags member of the Ex form, as the system lays
@@ -112,31 +113,48 @@ struct RenameInfoEx {
     DWORD name_bytes;
     WCHAR name[1];
 };
-Replaced move_file(const fs::path& from, const fs::path& to, DWORD flags) {
-    return MoveFileExW(from.c_str(),to.c_str(),flags|MOVEFILE_WRITE_THROUGH)!=0?Replaced::yes:Replaced::no;
+#ifdef _MSC_VER   // the SDK's FILE_RENAME_INFO; a wrong layout would only fall back
+static_assert(offsetof(RenameInfoEx,root)==offsetof(FILE_RENAME_INFO,RootDirectory) &&
+              offsetof(RenameInfoEx,name_bytes)==offsetof(FILE_RENAME_INFO,FileNameLength) &&
+              offsetof(RenameInfoEx,name)==offsetof(FILE_RENAME_INFO,FileName) &&
+              sizeof(RenameInfoEx)==sizeof(FILE_RENAME_INFO),"FILE_RENAME_INFO layout");
+#endif
+Replaced move_file(const fs::path& from, const fs::path& to, DWORD flags, unsigned long& error) {
+    if (MoveFileExW(from.c_str(),to.c_str(),flags|MOVEFILE_WRITE_THROUGH)!=0) return Replaced::yes;
+    error=GetLastError();
+    return Replaced::no;
 }
 }
-bool read_checked_file(const fs::path& path, size_t max, bool owner_only, std::vector<unsigned char>& out) {
+Read read_checked_file(const fs::path& path, size_t max, bool owner_only, std::vector<unsigned char>& out,
+                       unsigned long& error) {
     const Handle file=own(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                                       nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,
                                       nullptr));
     BY_HANDLE_FILE_INFORMATION info{};
-    if (!file || GetFileType(file.get())!=FILE_TYPE_DISK || (owner_only && !protected_file(file.get())) ||
-        !GetFileInformationByHandle(file.get(),&info) ||
+    if (!file || !GetFileInformationByHandle(file.get(),&info)) {
+        error=GetLastError();
+        return Read::unreadable;
+    }
+    if (GetFileType(file.get())!=FILE_TYPE_DISK || (owner_only && !protected_file(file.get())) ||
         (info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY)) ||
         info.nNumberOfLinks>1 || info.nFileSizeHigh!=0 || info.nFileSizeLow==0 || info.nFileSizeLow>max)
-        return false;
+        return Read::unsafe;
     out.resize(info.nFileSizeLow);
     DWORD n=0;
-    return ReadFile(file.get(),out.data(),info.nFileSizeLow,&n,nullptr) && n==info.nFileSizeLow;
+    if (!ReadFile(file.get(),out.data(),info.nFileSizeLow,&n,nullptr)) {
+        error=GetLastError();
+        return Read::unreadable;
+    }
+    return n==info.nFileSizeLow?Read::ok:Read::unsafe;   // shorter than it said: changed while read
 }
 // With POSIX semantics, a target that a reader holds open (sharing delete)
 // is replaced, which MoveFileExW cannot do; the handle, opened write-through,
-// is then flushed, as MoveFileExW does for MOVEFILE_WRITE_THROUGH. Where the
-// system or volume does not take that request, as on an older Windows or a
-// non-NTFS volume, MoveFileExW with MOVEFILE_WRITE_THROUGH is used. The name
-// and buffer are made before the handle is opened.
-Replaced replace_file(const fs::path& from, const fs::path& to) {
+// is then flushed, to give what MOVEFILE_WRITE_THROUGH is asked for. Where
+// the system or volume does not take that request, as on an older Windows
+// or a non-NTFS volume, or from cannot be opened for it, MoveFileExW with
+// MOVEFILE_WRITE_THROUGH is used. The name and buffer are made before the
+// handle is opened.
+Replaced replace_file(const fs::path& from, const fs::path& to, unsigned long& error) {
     // A null RootDirectory takes a fully qualified name.
     const std::wstring name=fs::absolute(to).wstring();
     const size_t name_bytes=name.size()*sizeof(WCHAR);
@@ -150,13 +168,16 @@ Replaced replace_file(const fs::path& from, const fs::path& to) {
                                           FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
                                           FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH,nullptr))) {
         if (SetFileInformationByHandle(file.get(),static_cast<FILE_INFO_BY_HANDLE_CLASS>(file_rename_info_ex),
-                                       info,static_cast<DWORD>(buffer.size()))!=0)
-            return FlushFileBuffers(file.get())!=0?Replaced::yes:Replaced::unflushed;
-        const DWORD error=GetLastError();
+                                       info,static_cast<DWORD>(buffer.size()))!=0) {
+            if (FlushFileBuffers(file.get())!=0) return Replaced::yes;
+            error=GetLastError();
+            return Replaced::unflushed;
+        }
+        error=GetLastError();
         if (error!=ERROR_INVALID_PARAMETER && error!=ERROR_NOT_SUPPORTED && error!=ERROR_INVALID_FUNCTION)
             return Replaced::no;
     }
-    return move_file(from,to,MOVEFILE_REPLACE_EXISTING);
+    return move_file(from,to,MOVEFILE_REPLACE_EXISTING,error);
 }
 #endif
 void prepare_directory(const std::string& dir, bool create) {
@@ -235,7 +256,10 @@ Profile Profile::load(const std::string& dir) {
     // Read through one checked handle that shares delete, so that a save can
     // replace the file while it is read (replace_file).
     std::vector<unsigned char> bytes;
-    require(read_checked_file(path,2047,false,bytes),"invalid peer settings");
+    unsigned long error=0;
+    const Read read=read_checked_file(path,2047,false,bytes,error);
+    if (read==Read::unreadable) throw SystemError("cannot read peer settings",error);
+    require(read==Read::ok,"invalid peer settings");
     std::istringstream in(std::string(bytes.begin(),bytes.end()));
 #else
     std::ifstream in(path,std::ios::binary);
@@ -274,34 +298,45 @@ void Profile::save(bool first) const {
         const fs::path& path;
         ~TempFile() { DeleteFileW(path.c_str()); }
     } cleanup{temp};
+    unsigned long error=0;
     bool ok=false;
     {
         const Handle h=own(new_private_file(temp.c_str()));
-        require(h!=nullptr,"cannot stage settings");
+        if (!h) throw SystemError("cannot stage settings",GetLastError());
         DWORD wrote=0;
         ok=WriteFile(h.get(),data.data(),static_cast<DWORD>(data.size()),&wrote,nullptr) &&
            wrote==data.size() && FlushFileBuffers(h.get());
+        if (!ok) error=GetLastError();
     }
     // The first save must not replace anything; a later one replaces the
     // record even while a reader holds it (replace_file).
-    const Replaced done=!ok?Replaced::no:first?move_file(temp,file,0):replace_file(temp,file);
+    const Replaced done=!ok?Replaced::no:first?move_file(temp,file,0,error):replace_file(temp,file,error);
     // The new record is in place but its rename may not be on the disk yet.
-    if (done==Replaced::unflushed) throw Error("settings saved but not flushed");
-    if (done!=Replaced::yes) throw Error("cannot save settings");
+    if (done==Replaced::unflushed) throw SystemError("settings saved but not flushed",error);
+    if (done!=Replaced::yes) throw SystemError("cannot save settings",error);
 #else
     int fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
-    require(fd>=0,"cannot stage settings");
+    if (fd<0) throw SystemError("cannot stage settings",static_cast<uint64_t>(errno));
     bool ok=write(fd,data.data(),data.size())==static_cast<ssize_t>(data.size()) && fsync(fd)==0;
-    ok=close(fd)==0 && ok;
-    if (!ok || ::rename(temp.c_str(),file.c_str())!=0) {
+    int error=ok?0:errno;
+    if (close(fd)!=0 && ok) {
+        ok=false;
+        error=errno;
+    }
+    if (ok && ::rename(temp.c_str(),file.c_str())!=0) {
+        ok=false;
+        error=errno;
+    }
+    if (!ok) {
         ::unlink(temp.c_str());
-        throw Error("cannot save settings");
+        throw SystemError("cannot save settings",static_cast<uint64_t>(error));
     }
     int parent=::open(directory.c_str(),O_DIRECTORY|O_RDONLY|O_CLOEXEC);
-    require(parent>=0,"settings not durable");
-    int status=fsync(parent);
+    if (parent<0) throw SystemError("settings not durable",static_cast<uint64_t>(errno));
+    const int status=fsync(parent);
+    const int sync_error=errno;
     close(parent);
-    require(status==0,"settings not durable");
+    if (status!=0) throw SystemError("settings not durable",static_cast<uint64_t>(sync_error));
 #endif
 }
 } // namespace peer

@@ -9,7 +9,9 @@
 #include <string>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -263,6 +265,25 @@ int main() {
         CHECK(!f->append(2, tombstone(2)) && !fs::exists(d.file()));
         f->drop_through(2);
         CHECK(f->failed() && f->entries() == 0);
+    }
+    {   // a rewrite replaces the file while a reader holds it open; on Windows the reader shares
+        // delete, as the module's readers do, and the rename by handle replaces it
+        Dir d;
+        auto f = with_entries(d.file(), 3);
+#ifdef _WIN32
+        HANDLE held = CreateFileW(fs::path(d.file()).c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0,
+                                  nullptr);
+        CHECK(held != INVALID_HANDLE_VALUE);
+#else
+        std::ifstream held(d.file(), std::ios::binary);
+        CHECK(held.good());
+#endif
+        CHECK(f->drop_through(2) && f->entries() == 1 && f->problem().reason == 0);
+        CHECK(fs::file_size(d.file()) == f->bytes() && !fs::exists(d.file() + ".new"));
+#ifdef _WIN32
+        CloseHandle(held);
+#endif
     }
     {   // a drop that cannot be done says so, and the file and the object stay as they were
         Dir d;

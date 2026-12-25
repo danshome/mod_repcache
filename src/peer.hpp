@@ -29,6 +29,12 @@ constexpr uint64_t clock_tolerance = 5;
 struct Error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+// An Error that carries the system's code (errno, or GetLastError on
+// Windows) for a caller that writes it; caught as any Error.
+struct SystemError : Error {
+    SystemError(const char* what, uint64_t error) : Error(what), code(error) {}
+    uint64_t code;
+};
 
 inline void require(bool condition, const char* reason) {
     if (!condition) throw Error(reason);

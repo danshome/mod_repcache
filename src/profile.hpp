@@ -31,17 +31,22 @@ void prepare_directory(const std::string& path, bool create);
 #ifdef _WIN32
 // Reads a small file this module keeps (a record or a key) through one
 // handle that shares read, write and delete, so that the file can be
-// replaced or removed while it is read. False unless it is a regular file
-// on a disk, not a reparse point, with at most one link (a handle that meets
-// a replace sees none), from 1 to max bytes, read whole; with owner_only,
-// its ACL must also be the enrollment's private one.
-bool read_checked_file(const std::filesystem::path& path, size_t max, bool owner_only,
-                       std::vector<unsigned char>& out);
+// replaced or removed while it is read. ok: it is a regular file on a
+// disk, not a reparse point, with at most one link (a handle that meets a
+// replace sees none), from 1 to max bytes, read whole, and with owner_only
+// its ACL is the enrollment's private one. unreadable: it could not be
+// opened or read, with the system's code in error. unsafe: it failed one
+// of the checks.
+enum class Read { ok, unreadable, unsafe };
+Read read_checked_file(const std::filesystem::path& path, size_t max, bool owner_only,
+                       std::vector<unsigned char>& out, unsigned long& error);
 // Puts from in place of to, written through. yes: done; no: nothing was
 // done and from is still there; unflushed: to holds the new file, but the
-// flush that makes the rename durable failed.
+// flush that makes the rename durable failed. error holds the failing
+// call's code, taken before any handle closes.
 enum class Replaced { no, yes, unflushed };
-Replaced replace_file(const std::filesystem::path& from, const std::filesystem::path& to);
+Replaced replace_file(const std::filesystem::path& from, const std::filesystem::path& to,
+                      unsigned long& error);
 #endif
 void enroll(bool primary, const std::string& dir,const std::string& local,
             const std::string& other);

@@ -198,7 +198,8 @@ peer after this server is lost or restarted.
   acknowledged, which are dropped again later. The directory is then owed
   that flush. The next delete makes it first, and while it fails every delete
   is refused `no_room`, counted and logged, so that no delete is answered
-  before the file that holds it is named on the disk.
+  before the file that holds it is named on the disk. On Windows that flush
+  is of the file itself, and a rewrite whose own flush failed owes it too.
 - **What that failure costs the other stores.** The link it closes is the
   link of every store the two servers share, so every other Serving store on
   both servers reports `peer_lost` once. In the strict setting those stores

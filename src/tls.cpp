@@ -107,7 +107,6 @@ struct Identity::Impl {
     explicit Impl(Key k):private_key(std::move(k)),cert(certificate(private_key.get())) {}
 };
 #ifdef _WIN32
-bool protected_file(HANDLE file);
 HANDLE new_private_file(const wchar_t* path);
 // Machine DPAPI allows the enrollment console and the service to share
 // sealed material. The private directory's DACL is essential because a
@@ -167,7 +166,10 @@ Key restore(const Path& file) {
     // Shares delete too, so that a read never makes the retirement of this key
     // (Identity::remove) fail; the ACL must be the enrollment's own.
     std::vector<unsigned char> encrypted;
-    require(read_checked_file(file,65536,true,encrypted),"unsafe identity file");
+    unsigned long error=0;
+    const Read read=read_checked_file(file,65536,true,encrypted,error);
+    if (read==Read::unreadable) throw SystemError("identity unavailable",error);
+    require(read==Read::ok,"unsafe identity file");
     DATA_BLOB sealed{static_cast<DWORD>(encrypted.size()),encrypted.data()};
     Blob plain;
     require(CryptUnprotectData(&sealed,nullptr,nullptr,nullptr,nullptr,

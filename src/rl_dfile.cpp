@@ -56,6 +56,9 @@ enum class Made { ok, absent, partial };
 // flushed. left: it failed, and the cut back failed too, so the bytes may
 // still be there.
 enum class Wrote { ok, back, left };
+// rename_over puts from in place of to. unflushed (Windows only): to holds the
+// new file, but the flush that makes the rename durable failed.
+enum class Renamed { no, yes, unflushed };
 #ifdef _WIN32
 HANDLE open_for_write(const std::string& path, DWORD disposition) {
     return CreateFileW(fs::path(path).c_str(), GENERIC_WRITE, 0, nullptr, disposition,
@@ -105,22 +108,39 @@ Wrote write_at(const std::string& path, uint64_t offset, const std::string& data
     CloseHandle(h);
     return ok ? Wrote::ok : cut ? Wrote::back : Wrote::left;
 }
-// As peer.conf is replaced (peer::replace_file): a reader that shares delete
-// cannot block it. A rewrite only drops entries the peer holds, so a rename
-// in place whose flush failed is taken as done: at worst those entries come
-// back after a power loss and are sent again.
-bool rename_over(const std::string& from, const std::string& to, uint64_t& error) {
-    if (peer::replace_file(fs::path(from), fs::path(to)) != peer::Replaced::no) return true;
-    error = os_error();
-    return false;
+// As peer.conf is replaced (peer::replace_file): where the system and volume
+// support the by-handle rename, a reader that shares delete cannot block it.
+// The error is the one replace_file took before its handle closed.
+Renamed rename_over(const std::string& from, const std::string& to, uint64_t& error) {
+    unsigned long code = 0;
+    const peer::Replaced done = peer::replace_file(fs::path(from), fs::path(to), code);
+    if (done == peer::Replaced::yes) return Renamed::yes;
+    error = code;
+    return done == peer::Replaced::unflushed ? Renamed::unflushed : Renamed::no;
 }
 bool unlink_file(const std::string& path, uint64_t& error) {
     if (DeleteFileW(fs::path(path).c_str())) return true;
     error = os_error();
     return false;
 }
-// MOVEFILE_WRITE_THROUGH and DeleteFileW need no directory sync after them.
-bool sync_parent(const std::string&, uint64_t&) { return true; }
+// Windows names a file in its directory through the file itself: a flush of
+// the file, if it is there, makes a rename onto it durable, which is what a
+// rewrite whose own flush failed is owed (dir_owed_). A file that is gone
+// needs nothing: DeleteFileW needs no directory sync.
+bool sync_parent(const std::string& path, uint64_t& error) {
+    HANDLE h = CreateFileW(fs::path(path).c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND) return true;
+        error = code;
+        return false;
+    }
+    const bool ok = FlushFileBuffers(h) != 0;
+    if (!ok) error = os_error();
+    CloseHandle(h);
+    return ok;
+}
 #else
 // Flushed to the disk. On Apple fsync leaves the bytes in the
 // drive's cache and F_FULLFSYNC flushes it; fsync stands in only where the
@@ -185,10 +205,10 @@ Wrote write_at(const std::string& path, uint64_t offset, const std::string& data
     ::close(fd);
     return ok ? Wrote::ok : cut ? Wrote::back : Wrote::left;
 }
-bool rename_over(const std::string& from, const std::string& to, uint64_t& error) {
-    if (::rename(from.c_str(), to.c_str()) == 0) return true;
+Renamed rename_over(const std::string& from, const std::string& to, uint64_t& error) {
+    if (::rename(from.c_str(), to.c_str()) == 0) return Renamed::yes;
     error = os_error();
-    return false;
+    return Renamed::no;
 }
 bool unlink_file(const std::string& path, uint64_t& error) {
     if (::unlink(path.c_str()) == 0) return true;
@@ -399,13 +419,22 @@ bool DeletionFile::drop_through(uint64_t id) {
         problem_ = {create_failed, error};
         return false;
     }
-    if (!rename_over(temp, path_, error)) {
+    const Renamed renamed = rename_over(temp, path_, error);
+    if (renamed == Renamed::no) {
         problem_ = {rename_failed, error};
         unlink_file(temp, unused);
         return false;
     }
     records_.erase(records_.begin(), records_.begin() + static_cast<std::ptrdiff_t>(keep));
     bytes_ = data.size();
+    // The rewrite is in place, but until its flush is made the old file may
+    // come back after a power loss, without the deletes appended since: the
+    // file is owed that flush, and the next append makes it first.
+    if (renamed == Renamed::unflushed) {
+        dir_owed_ = true;
+        problem_ = {dir_sync_failed, error};
+        return true;
+    }
     synced();
     return true;
 }
