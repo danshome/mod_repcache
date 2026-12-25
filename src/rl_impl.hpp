@@ -119,6 +119,10 @@ struct Peer {
     // The planned re-handshake, on this link: rl_upkeep.cpp.
     Upkeep upkeep = Upkeep::none;
     bool asked = false;           // this node's rehandshake on this connection has had no answer
+    // request_rehandshake asked for a start and no gap has begun since: a
+    // hello accepted meanwhile leaves that start due, since its connection
+    // may have been made before what the start was asked for.
+    bool requested = false;
     uint8_t due_reason = reason_refresh;   // the reason of the start that is due
     uint8_t reason = 0;           // the reason of the re-handshake under way
     uint64_t due_at = never;      // mono_ms this node's next start is due
@@ -468,6 +472,10 @@ struct Impl {
     bool carries(const Hosted&, const Peer&) const;
     // A start that is due may be made now.
     bool can_start(const Peer&) const;
+    // The peer's hello was accepted, or the link resumed: the lower node's
+    // next refresh is due refresh from now, the higher node has none. A start
+    // still requested stays due as it was.
+    void due_after_hello(Peer&, Now);
     void start_rehandshake(Peer&, Now);
     // No answer, or not now: the start is given up and is due again later.
     void give_up_start(Peer&, Now);

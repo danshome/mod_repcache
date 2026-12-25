@@ -573,8 +573,7 @@ void Impl::on_hello(Peer& p, const Msg& m, Now now) {
     if (p.upkeep == Upkeep::gap && resume(p, m, now)) return;
     p.generation = m.generation;
     // The lower node refreshes the link; the higher starts one only when asked.
-    p.due_at = spec.node < p.node ? now.mono_ms + spec.timing.refresh : never;
-    p.due_reason = reason_refresh;
+    due_after_hello(p, now);
     p.refusal = Cause::none;
     p.announced = m.stores;
     p.phase = Phase::stores;

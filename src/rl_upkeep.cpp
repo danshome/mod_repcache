@@ -5,7 +5,8 @@
 //
 // - When. The lower node starts a refresh `refresh` after the peer's hello
 //   was last accepted; request_rehandshake makes a start due at once at
-//   either end. Two nodes have one link, so there is nothing to stagger.
+//   either end, and it stays due across a hello accepted before it starts.
+//   Two nodes have one link, so there is nothing to stagger.
 // - Starting. A due start waits while a round with the peer is open. Then the
 //   starter seals its batches and queues rehandshake. From then on the link
 //   is quiet: local writes land in new batches, and store frames are held.
@@ -62,6 +63,12 @@ bool Impl::can_start(const Peer& p) const {
     return p.upkeep == Upkeep::none && p.phase == Phase::up && !leaving && p.due_at != never && !round_open(p);
 }
 
+void Impl::due_after_hello(Peer& p, Now now) {
+    if (p.requested) return;
+    p.due_at = spec.node < p.node ? now.mono_ms + spec.timing.refresh : never;
+    p.due_reason = reason_refresh;
+}
+
 void Impl::start_rehandshake(Peer& p, Now now) {
     Msg m;
     m.type = Type::rehandshake;
@@ -115,6 +122,7 @@ bool Impl::on_rehandshake(Peer& p, const Msg& m, Now now) {
     p.reason = m.code;
     p.gap_at = now.mono_ms;
     p.due_at = never;
+    p.requested = false;   // the connection after this gap is made after the request
     return true;
 }
 
@@ -130,6 +138,7 @@ bool Impl::on_rehandshake_ack(Peer& p, const Msg& m, Now now) {
     host.event(Event::rehandshake_begin, 0, p.node, p.reason, 0);
     p.upkeep = Upkeep::gap;
     p.gap_at = now.mono_ms;
+    p.requested = false;   // the connection after this gap is made after the request
     lose(p, false);
     p.phase = Phase::dropped;
     host.drop(p.node, Cause::planned, true);
@@ -164,8 +173,7 @@ bool Impl::resume(Peer& p, const Msg& m, Now now) {
     p.phase = Phase::up;
     p.taken_at = now.mono_ms;
     p.stream_at = now.mono_ms;
-    p.due_at = spec.node < p.node ? now.mono_ms + spec.timing.refresh : never;
-    p.due_reason = reason_refresh;
+    due_after_hello(p, now);
     host.event(Event::link_up, 0, p.node, m.stores, 0);
     host.event(Event::rehandshake_end, 0, p.node, p.reason, 0);
     release_held(p);
@@ -237,10 +245,13 @@ void Engine::request_rehandshake(uint16_t peer, uint8_t reason, Now now) {
     e.at = now;
     Peer* p = e.find(peer);
     if (!p || (reason != reason_refresh && reason != reason_rotation)) return;
-    // Due at once. A link that is not up yet is made with a new handshake
-    // anyway, and the hello that is accepted on it sets the next one.
+    // Due at once, and still due when a hello is accepted before it starts:
+    // a connection being made now may have been made before what the start
+    // was asked for, such as a rotated key. The next gap that begins ends the
+    // request; at worst one re-handshake more than needed is made.
     p->due_at = now.mono_ms;
     p->due_reason = reason;
+    p->requested = true;
     e.upkeep_tick(now);
     e.review(now);
 }

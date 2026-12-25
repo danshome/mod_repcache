@@ -115,6 +115,22 @@ void directed() {
         CHECK(s.frames(2, 1, rl::Type::rehandshake) == 1 && s.count(2, Event::rehandshake_end) == 1);
         CHECK(last_of(s, 1, Event::rehandshake_end).a == 2 && link_downs(s) == 0);
     }
+    // A start asked for while the connection is made but its hello not yet accepted, as after a key rotation
+    // that completed meanwhile, stays due once the hello is accepted, at either end: the connection may
+    // predate what the start was asked for.
+    for (unsigned asker : {1u, 2u}) {
+        if (!wanted(asker == 1 ? "asked_before_hello_lower" : "asked_before_hello_higher")) continue;
+        const unsigned other = 3 - asker;
+        Sim s(1, {}); s.hold_type(other, asker, rl::Type::hello, true); s.start(1); s.start(2); s.run(100);
+        CHECK(s.count(asker, Event::link_up) == 0);                         // connected, the peer's hello held
+        s.engine(asker).request_rehandshake(static_cast<uint16_t>(other), 2, now_of(s, asker));
+        s.hold_type(other, asker, rl::Type::hello, false);
+        CHECK(s.settle());
+        CHECK(s.count(asker, Event::rehandshake_end) == 1 && last_of(s, asker, Event::rehandshake_end).a == 2);
+        CHECK(s.count(other, Event::rehandshake_end) == 1 && link_downs(s) == 0);
+        s.run(5000);
+        CHECK(s.count(asker, Event::rehandshake_end) == 1);                 // and it was asked for once
+    }
 }
 
 }  // namespace
