@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <exception>
 
+#include "quiet_abort.hpp"
+
 #define CHECK(expr) do { if (!(expr)) {std::fprintf(stderr,"failed line %d\n",__LINE__); std::abort();} } while(false)
 
 // Some platforms end a test silently when an exception escapes; name it first.

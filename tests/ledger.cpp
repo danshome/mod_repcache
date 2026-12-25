@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "mailbox.hpp"
+#include "quiet_abort.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <utility>

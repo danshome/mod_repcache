@@ -170,6 +170,12 @@ if(BUILD_TESTING)
   rs_test(isolation)
   rs_test(damage)
   rs_test(repl)
+  # A failed check must end its test at once, never wait on a dialog (tests/quiet_abort.hpp):
+  # it runs itself as a child that fails a check, and a hang shows as a timeout. CTest's
+  # WILL_FAIL does not cover a process ended by a signal, hence the child.
+  add_executable(check_rs_aborts tests/rs_aborts.cpp)
+  add_test(NAME rs_check_aborts COMMAND check_rs_aborts)
+  set_tests_properties(rs_check_aborts PROPERTIES TIMEOUT 20)
   # Named rs_link_* so that a filter on the rs_ prefix runs them too.
   function(rl_test name)
     add_executable(check_rl_${name} tests/rl_${name}.cpp)

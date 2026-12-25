@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "map_store.hpp"
+#include "quiet_abort.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>

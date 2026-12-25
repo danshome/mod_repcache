@@ -1,4 +1,5 @@
 #include "repcache.h"
+#include "quiet_abort.hpp"
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
