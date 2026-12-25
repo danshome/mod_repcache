@@ -294,8 +294,9 @@ public:
     // predate the request. Asked while no connection exists, outside a
     // planned gap, it is met by the next connection, which is made after the
     // request and so already uses the current keys: no re-handshake follows
-    // (link_up ends the request). Asked during a gap, it is made after the
-    // resume.
+    // (link_up ends the request). Asked during a gap, or after a go, it is
+    // made after the resume, or on the new link if the resume fails. A start
+    // that is due waits until no round with the peer is open.
     // The lower node also refreshes every link on its own, Timing::refresh
     // after the peer's hello was accepted.
     void request_rehandshake(uint16_t peer, uint8_t reason, Now);

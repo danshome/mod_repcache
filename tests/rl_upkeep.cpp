@@ -145,9 +145,49 @@ void directed() {
         s.cut(1, 2); s.run(12000);
         s.hold_type(asker, other, rl::Type::rehandshake, false);
         s.heal(1, 2); CHECK(s.settle());
-        const unsigned before = s.count(1, Event::rehandshake_end);
+        const unsigned before1 = s.count(1, Event::rehandshake_end), before2 = s.count(2, Event::rehandshake_end);
         s.run(60000);
-        CHECK(s.count(1, Event::rehandshake_end) >= before + 2 && s.count(2, Event::rehandshake_end) >= before + 2);
+        CHECK(s.count(1, Event::rehandshake_end) >= before1 + 2 && s.count(2, Event::rehandshake_end) >= before2 + 2);
+    }
+    // A requested re-handshake completes; the lower node's own refresh is due again after it (refresh 20 s:
+    // two or more in 60 s), whichever node asked.
+    for (unsigned asker : {1u, 2u}) {
+        if (!wanted(asker == 1 ? "refresh_after_request_lower" : "refresh_after_request_higher")) continue;
+        const unsigned other = 3 - asker;
+        SimOptions o; o.timing.refresh = 20000; o.timing.refresh_stagger = 2000;
+        Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());
+        s.engine(asker).request_rehandshake(static_cast<uint16_t>(other), 2, now_of(s, asker));
+        CHECK(s.settle());
+        const unsigned before = s.count(1, Event::rehandshake_end);
+        CHECK(before >= 1);
+        s.run(60000);
+        CHECK(s.count(1, Event::rehandshake_end) >= before + 2);
+    }
+    if (wanted("asked_in_gap")) {   // a start asked for during a planned gap is made after the resume
+        Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle());
+        s.hold_type(2, 1, rl::Type::hello, true);
+        s.engine(1).request_rehandshake(2, 1, now_of(s, 1));
+        CHECK(s.run_until([&] { return s.count(1, Event::rehandshake_begin) == 1; }, 5000));
+        s.engine(1).request_rehandshake(2, 2, now_of(s, 1));
+        s.hold_type(2, 1, rl::Type::hello, false);
+        CHECK(s.settle());
+        s.run(5000); CHECK(s.settle());
+        CHECK(s.count(1, Event::rehandshake_end) == 2 && last_of(s, 1, Event::rehandshake_end).a == 2);
+    }
+    // A start asked for on the connection made after a planned gap, before the peer's hello, when that
+    // hello shows the peer restarted: the resume fails, but the same connection goes on as a new link and
+    // may predate the request, so the start is still made.
+    if (wanted("asked_then_resume_failed")) {
+        Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle());
+        s.hold_type(2, 1, rl::Type::hello, true);
+        s.engine(1).request_rehandshake(2, 1, now_of(s, 1)); s.restart_after_next(2, rl::Type::rehandshake_ack);
+        CHECK(s.run_until([&] { return s.count(1, Event::rehandshake_begin) == 1; }, 5000));
+        s.run(200);                                                          // the new connection is made
+        s.engine(1).request_rehandshake(2, 2, now_of(s, 1));
+        s.hold_type(2, 1, rl::Type::hello, false);
+        CHECK(s.settle() && downs(s, 1, Cause::resume_failed) == 1);
+        s.run(5000); CHECK(s.settle());
+        CHECK(s.count(1, Event::rehandshake_end) == 1 && last_of(s, 1, Event::rehandshake_end).a == 2);
     }
 }
 

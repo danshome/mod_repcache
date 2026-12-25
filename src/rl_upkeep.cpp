@@ -5,7 +5,8 @@
 //
 // - When. The lower node starts a refresh `refresh` after the peer's hello
 //   was last accepted; request_rehandshake makes a start due at once at
-//   either end, and it stays due across a hello accepted before it starts.
+//   either end, and it stays due across a hello accepted before it starts,
+//   until a go or a connection that ends or starts outside a gap.
 //   Two nodes have one link, so there is nothing to stagger.
 // - Starting. A due start waits while a round with the peer is open. Then the
 //   starter seals its batches and queues rehandshake. From then on the link
@@ -163,9 +164,12 @@ bool Impl::resume(Peer& p, const Msg& m, Now now) {
         // The peer restarted. What was kept is given up, as for a loss; the
         // hello of this node that may still wait for the far end stays. A
         // node that leaves expects its links to end: no loss then, as in
-        // resume_failed.
+        // resume_failed. The connection goes on as a new link and may
+        // predate a start requested on it, so that request stays.
         host.event(Event::link_down, 0, p.node, static_cast<uint64_t>(Cause::resume_failed), !leaving);
+        const bool requested = p.requested;
         lose(p, true);
+        p.requested = requested;
         if (!leaving) peer_lost(p, now);
         return false;
     }
@@ -247,9 +251,9 @@ void Engine::request_rehandshake(uint16_t peer, uint8_t reason, Now now) {
     if (!p || (reason != reason_refresh && reason != reason_rotation)) return;
     // Due at once, and still due when a hello is accepted before it starts:
     // a connection being made now may have been made before what the start
-    // was asked for, such as a rotated key. The next gap, or any lose() outside
-    // a gap (a connection that ends or starts), ends the request; at worst one
-    // re-handshake more than needed is made.
+    // was asked for, such as a rotated key. A go sent or received, or a
+    // connection that ends or starts outside a gap, ends the request
+    // (Peer::requested); at worst one re-handshake more than needed is made.
     p->due_at = now.mono_ms;
     p->due_reason = reason;
     p->requested = true;

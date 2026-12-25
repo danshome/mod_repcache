@@ -123,9 +123,12 @@ struct Peer {
     // The planned re-handshake, on this link: rl_upkeep.cpp.
     Upkeep upkeep = Upkeep::none;
     bool asked = false;           // this node's rehandshake on this connection has had no answer
-    // request_rehandshake asked for a start, and no gap has begun and no
-    // connection ended or started since: a hello accepted meanwhile leaves that start
-    // due, since its connection may have been made before the request.
+    // request_rehandshake asked for a start, and since then no go was sent or
+    // received and no connection ended or started outside a gap (lose): a
+    // hello accepted meanwhile leaves that start due, since its connection
+    // may have been made before the request. A resume that fails keeps it,
+    // for its connection goes on. A request made after a go, or during a
+    // gap, outlives that gap and is made after the resume.
     bool requested = false;
     uint8_t due_reason = reason_refresh;   // the reason of the start that is due
     uint8_t reason = 0;           // the reason of the re-handshake under way
