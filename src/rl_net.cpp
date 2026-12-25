@@ -857,7 +857,10 @@ Net::~Net() {
         // of a destructor. The thread was told to stop and may still run:
         // it is detached, since destroying it joinable would end the
         // process, and its state is left allocated so that it ends on
-        // memory that stays valid.
+        // memory that stays valid. This is a last resort for a breach of the
+        // Sink contract: in practice the join fails only with EDEADLK, when
+        // stop or destruction is called on the transport thread itself, from
+        // a Sink callback (rl_net.hpp, Sink).
         Impl& n = *impl_;
         n.sink.line("net_error", 0, 0, nullptr, 0);
         if (n.thread.joinable()) {

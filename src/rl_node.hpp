@@ -99,7 +99,9 @@ struct Report { std::vector<StoreReport> stores; std::vector<PeerReport> peers; 
 // must outlive the node; it is first called during the constructor. It is
 // called from any thread that calls into the node and from the transport
 // thread, often with the engine mutex held, so it must not call into the
-// node, and must not wait on anything that waits for the node.
+// node, and must not wait on anything that waits for the node. In
+// particular it must not call stop() or destroy the node: on the transport
+// thread that join cannot succeed.
 //
 // What the node writes to its Sink, besides the transport's own lines:
 //   state   store: state, cause, records; at every state change

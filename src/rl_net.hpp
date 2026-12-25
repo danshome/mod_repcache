@@ -40,7 +40,9 @@ uint64_t wall_now(int64_t offset_ms);
 // called from any thread, sometimes with the engine mutex held (rl_node.hpp).
 // line must not throw: it is called inside engine calls and from
 // destructors, and an exception that leaves it ends the process
-// (std::terminate). It must outlive every Net and Node it is given to.
+// (std::terminate). It must outlive every Net and Node it is given to, and
+// must not call Net::stop or Node::stop or destroy either from line: on the
+// transport thread the join cannot succeed (EDEADLK).
 struct Sink {
     virtual ~Sink() = default;
     virtual void line(const char* label, uint16_t peer, unsigned store, const Counter* fields,
