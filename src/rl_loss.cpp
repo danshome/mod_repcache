@@ -99,8 +99,10 @@ void Impl::leave(Now now) {
 
 bool Impl::on_bye(Peer& p, const Msg& m, Now now) {
     if (p.bye_got) return false;   // one per link
-    // A protocol error: the peer closes, and its loss is unexplained.
-    if (m.code != bye_planned) return true;
+    // A protocol error: the peer closes, and its loss is unexplained. This
+    // node takes it as it takes any frame it does not act on, as a bad frame:
+    // dropped_frame names it, and the link drops now with cause bad_frame.
+    if (m.code != bye_planned) return false;
     p.bye_got = true;
     // After everything queued already. The bye came after every frame the
     // peer sent before it, so this also says each of its writes was merged.

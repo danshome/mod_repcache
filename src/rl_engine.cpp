@@ -90,6 +90,7 @@ const char* name(Event e) {
     case Event::rehandshake_begin: return "rehandshake_begin";
     case Event::rehandshake_end: return "rehandshake_end";
     case Event::dropped_frame: return "dropped_frame";
+    case Event::kept_refused: return "kept_refused";
     }
     return "unknown";
 }
@@ -102,6 +103,7 @@ const char* name(Cause c) {
     case Cause::too_many_members: return "too_many_members";
     case Cause::link_allowance: return "link_allowance";
     case Cause::deletion_file: return "deletion_file";
+    case Cause::deletion_setting: return "deletion_setting";
     case Cause::merged: return "merged";
     case Cause::both_joining: return "both_joining";
     case Cause::alone: return "alone";
@@ -279,9 +281,12 @@ Impl::Impl(NodeSpec given, Host& h, Now now)
         }
         s.store = std::make_shared<rs::Store>(c);
         // A kept delete that cannot be put back is as bad as one that cannot
-        // be read: the store stays Failed and no entry is dropped.
-        if (!load_deletes(i, now)) {
-            unhost(i, Cause::deletion_file);
+        // be read: the store stays Failed and no entry is dropped. The cause
+        // says why, so that the operator mends the clock or the setting
+        // rather than remove a sound file.
+        const Cause kept = load_deletes(i, now);
+        if (kept != Cause::none) {
+            unhost(i, kept);
             continue;
         }
         s.state = State::joining;

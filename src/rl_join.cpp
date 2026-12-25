@@ -394,10 +394,15 @@ bool Impl::merge_items(size_t store, Peer& p, const std::vector<std::string>& it
             host.event(Event::item_refused, static_cast<unsigned>(store), p.node, 2, where);
             continue;
         }
-        if (read != rs::Status::ok || used != bytes.size() ||
-            !clock.observe(item.stamp, now.wall_ms, tolerance) ||
-            !clock.observe(item.incarnation, now.wall_ms, tolerance)) {
+        if (read != rs::Status::ok || used != bytes.size()) {
             drop(p, Cause::bad_item, now);
+            return false;
+        }
+        // Stamped further ahead than the tolerance: the clocks are apart, as
+        // a ping that reads ahead says.
+        if (!clock.observe(item.stamp, now.wall_ms, tolerance) ||
+            !clock.observe(item.incarnation, now.wall_ms, tolerance)) {
+            drop(p, Cause::clock, now);
             return false;
         }
         if (touches_only && item.kind != rs::Item::touch) {

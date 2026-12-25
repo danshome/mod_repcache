@@ -83,7 +83,7 @@ struct Report { std::vector<StoreReport> stores; std::vector<PeerReport> peers; 
 //   state   store: state, cause, records; at every state change
 //   <event> the fixed label of each engine event (name(Event)), with its
 //           numbers under fixed names (cause, round, mode, items, records,
-//           why, stream, reason, stores, type, length), except swept and
+//           why, stream, reason, stores, type, length, entry), except swept and
 //           deletes_acked, which are only counted, and left, which stop writes
 //   left    acked, sent: once, when stop has ended the leave
 //   deletion_file  store: reason, error; each time the store's deletion file

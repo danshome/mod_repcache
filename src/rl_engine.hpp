@@ -26,8 +26,8 @@ struct Now { uint64_t wall_ms = 0, mono_ms = 0; };
 enum class State : uint8_t { failed = 0, joining = 1, serving = 2, frozen = 3 };
 enum class Result : uint8_t { ok, missing, exists, conflict, no_room, too_large, invalid, unavailable };
 enum class Cause : uint8_t {
-    none, start, config, too_many_members, link_allowance, deletion_file, merged, both_joining, alone, by_operator,
-    peer_lost, relinked, stale_copy,                                             // state changes
+    none, start, config, too_many_members, link_allowance, deletion_file, deletion_setting, merged, both_joining,
+    alone, by_operator, peer_lost, relinked, stale_copy,                         // state changes
     lost, closed, planned, version, node, members, clock, setting, pin, hello_timeout, exchange_stalled,
     keepalive, bad_frame, bad_item, resume_failed, rotation_conflict, queue_full,   // link down or refused
     absent, shape_binding, shape_budget, shape_value, shape_limits, shape_retention, shape_lifetime,
@@ -35,7 +35,7 @@ enum class Cause : uint8_t {
 enum class Event : uint8_t {
     link_up, link_down, link_refused, store_refused, exchange_begin, exchange_end, copy_discarded,
     started_empty, recovered, swept, item_refused, delete_unsaved, deletes_acked, peer_lost, peer_left,
-    left, by_operator, rehandshake_begin, rehandshake_end, dropped_frame };
+    left, by_operator, rehandshake_begin, rehandshake_end, dropped_frame, kept_refused };
 // Every bound is in milliseconds and none may be 0. send_interval is the
 // longest a write or a touch waits before it goes to the peer; leave the
 // longest a planned leave waits for the peer's bye_ack. The last three are
@@ -55,11 +55,16 @@ struct Timing {
 // kept_deletes are the deletion entries the host read back at start, with
 // their ids, ascending. Each is merged into the new store before the store
 // first reports its state, and the ids given to new entries continue after
-// the largest. A store is Failed with cause deletion_file, and serves and
-// links nothing, in three ways: deletes_damaged says the host could not read
-// the entries back; a kept entry is refused when it is merged (a stamp the
-// clock does not take, or a merge that is not ok); or the host calls
-// Engine::fail while the store runs.
+// the largest. A store whose deletes cannot all be in force is Failed, and
+// serves and links nothing, with a cause that tells the operator what to
+// mend (docs/store-link.md, "The deletion file"): deletion_file when
+// deletes_damaged says the host could not read the entries back, or when the
+// host calls Engine::fail while the store runs; clock when a kept entry's
+// stamp is further ahead of this node's clock than the store's
+// clock_tolerance, as after the clock stepped back; deletion_setting when the
+// store refuses a kept entry under its settings (a smaller budget,
+// tombstone_seconds, max_context, max_key or max_lifetime). The last two
+// report Event::kept_refused with the entry's id; no entry is dropped.
 struct StoreSpec {
     std::string name;
     rs::Config config;
@@ -105,6 +110,9 @@ struct Written { Result result = Result::unavailable; int32_t version = 0; };
 //   recovered        a: how many records the store serves
 //   swept            a: 1 when every other member was linked and in step, else 0
 //   delete_unsaved   a delete was refused no_room because keep_delete returned false
+//   kept_refused     a: the id of the kept deletion entry the new store did not
+//                    take at start; b: the Cause, clock or deletion_setting, the
+//                    store is Failed with
 //   deletes_acked    a: the id through which the peer holds every deletion entry
 //   peer_lost        a store that was Serving lost its link to the peer, named, without a bye
 //   peer_left        the peer, named, said bye: the loss of its link that follows changes nothing

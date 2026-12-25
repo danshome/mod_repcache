@@ -161,14 +161,21 @@ void crashes() {
             Sim s(1, small); kept(s, 10, 0); s.start(1); s.start(2); CHECK(s.settle());
             CHECK(s.state(1) == State::serving && s.read(1, "c", "k3").result == rl::Result::missing);
         }
-        {   // more than the store has room for
-            Sim s(1, small); kept(s, 1000, 0); s.start(1); s.start(2); s.run(2000);
-            CHECK(s.state(1) == State::failed && s.engine(1).reason(0) == Cause::deletion_file && !dropped(s));
-            CHECK(s.read(1, "c", "k3").result == rl::Result::unavailable);
-        }
-        {   // stamped further ahead than the clocks may differ: the clock refuses it
+        {   // the clock is behind the stamp of a kept entry, as after a step
+            // back: cause clock, not a damaged file, with the entry's id
             Sim s(1, {}); kept(s, 1, 3600 * 1000); s.start(1); s.start(2); s.run(2000);
-            CHECK(s.state(1) == State::failed && s.engine(1).reason(0) == Cause::deletion_file && !dropped(s));
+            CHECK(s.state(1) == State::failed && s.engine(1).reason(0) == Cause::clock && !dropped(s));
+            CHECK(s.count(1, Event::kept_refused) == 1 && last_of(s, 1, Event::kept_refused).a == 1);
+            CHECK(last_of(s, 1, Event::kept_refused).b == static_cast<uint64_t>(Cause::clock));
+        }
+        {   // more than the store has room for: the entries no longer fit
+            // these settings, which is its own cause too
+            Sim s(1, small); kept(s, 1000, 0); s.start(1); s.start(2); s.run(2000);
+            CHECK(s.state(1) == State::failed && s.engine(1).reason(0) == Cause::deletion_setting && !dropped(s));
+            CHECK(s.read(1, "c", "k3").result == rl::Result::unavailable);
+            const Sim::Seen refused = last_of(s, 1, Event::kept_refused);
+            CHECK(s.count(1, Event::kept_refused) == 1 && refused.a > 10 && refused.a <= 1000);
+            CHECK(refused.b == static_cast<uint64_t>(Cause::deletion_setting));
         }
     }
 }

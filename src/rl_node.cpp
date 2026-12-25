@@ -29,6 +29,7 @@ std::pair<const char*, const char*> fields_of(Event e) {
     case Event::rehandshake_begin:
     case Event::rehandshake_end: return {"reason", nullptr};
     case Event::dropped_frame: return {"type", "length"};
+    case Event::kept_refused: return {"entry", "cause"};
     case Event::started_empty:
     case Event::swept:
     case Event::delete_unsaved:

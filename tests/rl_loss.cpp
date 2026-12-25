@@ -26,6 +26,15 @@ std::string bye_ack_frame() {
     return out;
 }
 
+std::string bye_frame(uint8_t code) {
+    rl::Msg m;
+    m.type = rl::Type::bye;
+    m.code = code;
+    std::string out;
+    rl::encode(m, out);
+    return out;
+}
+
 unsigned drops_of(const Sim& s, unsigned node) {
     unsigned total = 0;
     for (const std::string& call : s.calls(node))
@@ -200,6 +209,15 @@ void leaving() {
         s.inject(2, 1, bye_ack_frame()); s.run(10);
         CHECK(last_down(s, 1) == Cause::bad_frame && s.count(1, Event::dropped_frame) == 1);
         CHECK(s.kept(1, 0) == 1 && drops_of(s, 1) == 0 && s.count(1, Event::deletes_acked) == 0);
+    }
+    if (wanted("bye_error")) {   // a bye that says protocol error is dropped as a bad frame: written, and an unexplained loss
+        for (uint8_t code : {uint8_t{2}, uint8_t{3}}) {
+            Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle());
+            s.inject(2, 1, bye_frame(code)); s.run(10);
+            CHECK(last_down(s, 1) == Cause::bad_frame && s.count(1, Event::dropped_frame) == 1);
+            CHECK(last_of(s, 1, Event::dropped_frame).a == static_cast<uint64_t>(rl::Type::bye));
+            CHECK(last_of(s, 1, Event::link_down).b == 1 && s.count(1, Event::peer_lost) == 1 && s.count(1, Event::peer_left) == 0);
+        }
     }
     if (wanted("bye_ack_acks")) {   // the bye_ack acknowledges every kept entry, with no ack for them
         Sim s(1, {}); s.start(1); s.start(2); CHECK(s.settle()); s.create(1, "c", "k", "v"); CHECK(s.settle());

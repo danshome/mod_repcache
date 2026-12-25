@@ -640,8 +640,8 @@ void frames() {
     {   // items the store does not take
         Solo ahead; ahead.link(); ahead.hand(Solo::msg(Type::xbegin, 1, 1));
         rl::Msg chunk = Solo::msg(Type::xchunk, 1); chunk.items = {ahead.record("a", "1", 6000)};   // stamped past the tolerance
-        ahead.hand(chunk);
-        CHECK(ahead.dropped_for(Cause::bad_item) && ahead.s.store(1).records() == 0 && ahead.s.state(1) == State::joining);
+        ahead.hand(chunk);   // the clock refuses it: cause clock, not a bad item
+        CHECK(ahead.dropped_for(Cause::clock) && ahead.s.store(1).records() == 0 && ahead.s.state(1) == State::joining);
         Solo near; near.link(); near.hand(Solo::msg(Type::xbegin, 1, 1));
         chunk.items = {near.record("a", "1", 5000)};
         near.hand(chunk);
@@ -669,7 +669,7 @@ void frames() {
         CHECK(last_of(write.s, 1, Event::item_refused).a == 2 && last_of(write.s, 1, Event::item_refused).b == 0);
         w.items = {write.record("b", "2", 6000)}; w.seq = 3;
         write.hand(w);
-        CHECK(write.dropped_for(Cause::bad_item) && write.s.store(1).records() == 1);
+        CHECK(write.dropped_for(Cause::clock) && write.s.store(1).records() == 1);
     }
     {   // copy rounds: who keeps, and what each side may send
         Solo keep; keep.link(); keep.empty_stream(1); keep.drain();        // the engine is Serving; the peer is not held
