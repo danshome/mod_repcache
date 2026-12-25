@@ -108,32 +108,48 @@ struct RenameInfoEx {
     DWORD name_bytes;
     WCHAR name[1];
 };
+// Closes a handle when it goes out of scope.
+struct HandleCloser {
+    HANDLE h;
+    ~HandleCloser() { if (h!=INVALID_HANDLE_VALUE) CloseHandle(h); }
+};
+// What replace_file did: nothing (temp is still there), the replace, or the
+// replace without the flush that makes it durable (temp is gone, the new
+// record is in place).
+enum class Replaced { no, yes, unflushed };
 }
-// Puts temp in place of target. With POSIX semantics, a target that a reader
-// holds open (sharing delete) is replaced, which MoveFileExW cannot do.
-// Where the system or volume does not take that request, as on an older
-// Windows or a non-NTFS volume, MoveFileExW is used.
-static bool replace_file(const fs::path& temp, const fs::path& target) {
-    HANDLE h=CreateFileW(temp.c_str(),DELETE|SYNCHRONIZE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
-                         nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
-    if (h!=INVALID_HANDLE_VALUE) {
-        const std::wstring name=target.wstring();
-        const size_t name_bytes=name.size()*sizeof(WCHAR);
-        std::vector<unsigned char> buffer(offsetof(RenameInfoEx,name)+name_bytes+sizeof(WCHAR));
-        auto* info=reinterpret_cast<RenameInfoEx*>(buffer.data());
-        info->flags=rename_replace_if_exists|rename_posix_semantics;
-        info->root=nullptr;
-        info->name_bytes=static_cast<DWORD>(name_bytes);
-        std::memcpy(info->name,name.c_str(),name_bytes+sizeof(WCHAR));
-        const bool done=SetFileInformationByHandle(h,static_cast<FILE_INFO_BY_HANDLE_CLASS>(file_rename_info_ex),
-                                                   info,static_cast<DWORD>(buffer.size()))!=0;
-        const DWORD error=done?0:GetLastError();
-        CloseHandle(h);
-        if (done) return true;
-        if (error!=ERROR_INVALID_PARAMETER && error!=ERROR_NOT_SUPPORTED && error!=ERROR_INVALID_FUNCTION)
-            return false;
+// Puts temp in place of target, written through as MOVEFILE_WRITE_THROUGH
+// would. With POSIX semantics, a target that a reader holds open (sharing
+// delete) is replaced, which MoveFileExW cannot do; the handle is then
+// flushed, which makes the rename durable. Where the system or volume does
+// not take that request, as on an older Windows or a non-NTFS volume,
+// MoveFileExW with MOVEFILE_WRITE_THROUGH is used. The name and buffer are
+// made before any handle is opened, and the handle is closed on every path.
+static Replaced replace_file(const fs::path& temp, const fs::path& target) {
+    // A null RootDirectory takes a fully qualified name.
+    const std::wstring name=fs::absolute(target).wstring();
+    const size_t name_bytes=name.size()*sizeof(WCHAR);
+    std::vector<unsigned char> buffer(offsetof(RenameInfoEx,name)+name_bytes+sizeof(WCHAR));
+    auto* info=reinterpret_cast<RenameInfoEx*>(buffer.data());
+    info->flags=rename_replace_if_exists|rename_posix_semantics;
+    info->root=nullptr;
+    info->name_bytes=static_cast<DWORD>(name_bytes);
+    std::memcpy(info->name,name.c_str(),name_bytes+sizeof(WCHAR));
+    {
+        HandleCloser file{CreateFileW(temp.c_str(),DELETE|GENERIC_WRITE|SYNCHRONIZE,
+                                      FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+                                      FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH,nullptr)};
+        if (file.h!=INVALID_HANDLE_VALUE) {
+            if (SetFileInformationByHandle(file.h,static_cast<FILE_INFO_BY_HANDLE_CLASS>(file_rename_info_ex),
+                                           info,static_cast<DWORD>(buffer.size()))!=0)
+                return FlushFileBuffers(file.h)!=0?Replaced::yes:Replaced::unflushed;
+            const DWORD error=GetLastError();
+            if (error!=ERROR_INVALID_PARAMETER && error!=ERROR_NOT_SUPPORTED && error!=ERROR_INVALID_FUNCTION)
+                return Replaced::no;
+        }
     }
-    return MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH|MOVEFILE_REPLACE_EXISTING)!=0;
+    return MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH|MOVEFILE_REPLACE_EXISTING)!=0
+        ?Replaced::yes:Replaced::no;
 }
 #endif
 void prepare_directory(const std::string& dir, bool create) {
@@ -266,9 +282,22 @@ void Profile::save(bool first) const {
             wrote==data.size() && FlushFileBuffers(h);
     CloseHandle(h);
     // The first save must not replace anything; a later one replaces the
-    // record even while a reader holds it (replace_file).
-    if (!ok || !(first?MoveFileExW(temp.c_str(),file.c_str(),MOVEFILE_WRITE_THROUGH)!=0:
-                       replace_file(temp,file))) {
+    // record even while a reader holds it (replace_file). On any failure
+    // before the record is in place, the temp file goes, thrown or not.
+    Replaced done=Replaced::no;
+    if (ok) {
+        try {
+            done=first?(MoveFileExW(temp.c_str(),file.c_str(),MOVEFILE_WRITE_THROUGH)!=0?Replaced::yes:Replaced::no):
+                       replace_file(temp,file);
+        } catch (...) {
+            DeleteFileW(temp.c_str());
+            throw;
+        }
+    }
+    // The new record is in place but its rename may not be on the disk yet:
+    // nothing is deleted, and the caller hears of it.
+    if (done==Replaced::unflushed) throw Error("settings saved but not flushed");
+    if (done!=Replaced::yes) {
         DeleteFileW(temp.c_str());
         throw Error("cannot save settings");
     }
