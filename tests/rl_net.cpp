@@ -209,6 +209,7 @@ struct Recorder : rl::Host, rl::Sink {
     std::vector<uint64_t> dials;
     std::vector<uint64_t> disconnects;   // the lost field of each disconnected line
     std::vector<uint64_t> disconnect_reasons;   // and its reason
+    std::vector<uint64_t> rotation_steps;       // the step of each rotation_failed line
     std::vector<uint64_t> disconnect_times;
     std::map<std::string, unsigned> labels;
 
@@ -248,6 +249,7 @@ struct Recorder : rl::Host, rl::Sink {
             disconnect_reasons.push_back(count >= 2 ? fields[1].value : 0);
             disconnect_times.push_back(steady_ms());
         }
+        if (std::string(label) == "rotation_failed" && count >= 1) rotation_steps.push_back(fields[0].value);
     }
 };
 
@@ -482,6 +484,12 @@ public:
         Recorder& r = *nodes_.at(node).recorder;
         std::lock_guard<std::mutex> lock(r.lines_mutex);
         return r.disconnect_reasons;
+    }
+    // The step of each rotation_failed line of the node.
+    std::vector<uint64_t> rotation_steps(unsigned node) {
+        Recorder& r = *nodes_.at(node).recorder;
+        std::lock_guard<std::mutex> lock(r.lines_mutex);
+        return r.rotation_steps;
     }
     // The node's rotation saves that returned.
     unsigned saves(unsigned node) { return rl::TestAccess::rotation_saves(*nodes_.at(node).net); }
@@ -1170,6 +1178,25 @@ int main() {
         const auto after1 = c.profile(1, 2);
         CHECK(after1.remote_pin == two.local_pin && after1.remote_next == peer::Pin{});
         CHECK(c.labels(1, "rotation_failed") == 1 && c.count(1, rl::Event::link_down) == 0);
+    }
+    {   // a retire save that fails twice: the save it owes is made first on the retry, and when that
+        // fails too it is reported as the retire step's, not the promote's
+        Options o;
+        o.timing.rotation_retry = 50;
+        o.save_faults[2] = {2, false};
+        Cluster c(2, o);
+        const peer::Pin old_name = c.profile(2, 1).key_name;
+        c.replace_enrollment_with_stranger(2, 1);
+        auto two = c.profile(2, 1);
+        two.retired = old_name;
+        two.save();
+        auto one = c.profile(1, 2);
+        one.remote_next = two.local_pin;
+        one.save();
+        c.start_all();
+        CHECK(wait_for([&] { return c.labels(2, "key_retired") == 1 && c.linked(1, 2); }, 20));
+        CHECK(c.rotation_steps(2) == std::vector<uint64_t>({2, 2}));
+        CHECK(c.profile(2, 1).retired == peer::Pin{} && !opens(c.profile(2, 1), old_name));
     }
     {   // an offer save (step 4) that fails is tried again on the same connection: node 2 holds a
         // staged key from before, so the save before its offer is its first

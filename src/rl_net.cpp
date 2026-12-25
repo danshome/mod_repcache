@@ -150,9 +150,10 @@ struct Net::Impl {
         // A key a failed stage made and could not remove: removed before the
         // next attempt makes another, so retries leave at most one behind.
         peer::Pin leftover_key{};
-        // A promote or retire save threw: the record read back may already
-        // hold its change, but not durably. The retry saves it first.
-        bool save_owed = false;
+        // The step (promote or retire) whose save threw, 0 for none: the
+        // record read back may already hold its change, but not durably. The
+        // retry saves it first, and a failure of that save is that step's.
+        uint64_t save_owed = 0;
         Control control;               // under control_mutex
         // Waiter slots of this turn.
         size_t listen_slot = SIZE_MAX, conn_slot = SIZE_MAX;
@@ -495,24 +496,32 @@ struct Net::Impl {
         if (p.rotation_stopped) return;
         peer::Profile& pr = p.profile;
         uint64_t step = step_promote;
+        bool saving = false;   // the throw, if any, came from a save
+        const auto save_step = [&] {
+            saving = true;
+            save(p);
+            saving = false;
+        };
         try {
             // A promote or retire whose save threw: what the record read back
-            // holds is saved again first, durably.
-            if (p.save_owed) {
-                save(p);
-                p.save_owed = false;
+            // holds is saved again first, durably, as that step.
+            if (p.save_owed != 0) {
+                step = p.save_owed;
+                save_step();
+                p.save_owed = 0;
+                step = step_promote;
             }
             if (pr.remote_next != peer::Pin{} && c.stream->remote() == pr.remote_next) {
                 pr.remote_pin = pr.remote_next;
                 pr.remote_next = {};
-                save(p);
+                save_step();
                 line("peer_key_current", p);
             }
             step = step_retire;
             if (pr.retired != peer::Pin{}) {
                 peer::Identity::remove(pr.directory, peer::hex(pr.retired));
                 pr.retired = {};
-                save(p);
+                save_step();
                 line("key_retired", p);
             }
             bool staged_now = false;
@@ -529,7 +538,7 @@ struct Net::Impl {
                 line("key_offered", p);
             }
         } catch (const std::exception& e) {
-            if (step == step_promote || step == step_retire) p.save_owed = true;
+            if (saving && (step == step_promote || step == step_retire)) p.save_owed = step;
             rotation_failed(p, step, error_code(e));
             retry_rotation(c, p);
         }
