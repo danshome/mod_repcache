@@ -426,17 +426,25 @@ void Impl::lose(Peer& p, bool farewell) {
     // wait starts again from now; with no answer by its end it serves alone
     // with what it has taken, every cover first, so nothing deleted comes
     // back (docs/store-link.md, "States and causes", alone). A refusal the
-    // peer sent is an answer, not a loss: it keeps the store Joining, and so
-    // does this node's own drop for a clock that reads ahead (drop_clock),
-    // or for a stall while the peer is still heard (join_tick). Strict stays
-    // Joining.
-    if (!gap && !spec.strict && p.refusal == Cause::none && (p.phase == Phase::stores || p.phase == Phase::up)) {
+    // peer sent is an answer, not a loss: it keeps the store Joining. This
+    // node's own drop for a clock that reads ahead (drop_clock), or for a
+    // stall while the peer's pings or pongs still came (join_tick), shows the
+    // peer was there but not that it stays: the wait is answered_wait(), so
+    // that a live peer redials first, and the store then serves alone as
+    // after a plain loss. Strict stays Joining.
+    const bool answer = p.drop_answer;
+    p.drop_answer = false;
+    p.pinged_at = never;
+    if (!gap && !spec.strict && (p.refusal == Cause::none || answer) &&
+        (p.phase == Phase::stores || p.phase == Phase::up)) {
+        const uint64_t wait = answer ? answered_wait() : spec.timing.startup_wait;
         for (int i : by_wire) {
             Hosted& s = stores[static_cast<size_t>(i)];
             // A store the peer refused on this link (binding, budgets) had its answer too.
             if (s.state != State::joining || s.served_once || s.links[slot(p)].refused != Cause::none) continue;
             s.lost_at = at.mono_ms;
-            s.wait_until = at.mono_ms + spec.timing.startup_wait;
+            s.lost_wait = wait;
+            s.wait_until = at.mono_ms + wait;
         }
     }
     if (!gap) {
@@ -522,7 +530,12 @@ void Impl::refuse_link(Peer& p, Cause cause, Now now) {
 
 void Impl::drop_clock(Peer& p, Now now) {
     p.refusal = Cause::clock;
+    p.drop_answer = true;
     drop(p, Cause::clock, now);
+}
+
+uint64_t Impl::answered_wait() const {
+    return std::max<uint64_t>(spec.timing.startup_wait, spec.timing.backoff_max);
 }
 
 void Impl::refuse_store(size_t store, Peer& p, Cause cause, bool tell, Now) {
@@ -755,6 +768,7 @@ void Engine::received(uint16_t peer, const unsigned char* frame, size_t length, 
                 if (!e.clock_ok(*p, m.wall_ms, now, false)) {
                     e.drop_clock(*p, now);
                 } else {
+                    p->pinged_at = now.mono_ms;   // the peer is heard, for a stall (join_tick)
                     Msg pong;
                     pong.type = Type::pong;
                     pong.wall_ms = now.wall_ms;
@@ -764,6 +778,7 @@ void Engine::received(uint16_t peer, const unsigned char* frame, size_t length, 
             case Type::pong:
                 allowed = true;
                 if (!e.clock_ok(*p, m.wall_ms, now, false)) e.drop_clock(*p, now);
+                else p->pinged_at = now.mono_ms;
                 break;
             case Type::refuse:
                 allowed = true;

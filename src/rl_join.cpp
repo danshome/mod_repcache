@@ -571,8 +571,8 @@ bool Impl::promote(size_t store, Now now) {
         cause = peer_serving ? Cause::merged : Cause::both_joining;
     else if (!spec.strict && !linked_once && since(now, started) >= spec.timing.startup_wait)
         cause = Cause::alone;   // (b) a node that never linked
-    else if (!spec.strict && s.lost_at != never && since(now, s.lost_at) >= spec.timing.startup_wait)
-        cause = Cause::alone;   // (c) a store whose begun merge lost its peer, and no answer since
+    else if (!spec.strict && s.lost_at != never && since(now, s.lost_at) >= s.lost_wait)
+        cause = Cause::alone;   // (c) a store whose begun merge lost its peer, and no first contact since
     else
         return false;
     const uint64_t records = s.store->records();
@@ -659,12 +659,16 @@ void Impl::join_tick(Now now) {
                 if (!r.end_sent && since(now, std::max(r.out_at, p.pulled_at)) >= stall) stalled = true;
             }
             if (!stalled) continue;
-            // A peer heard since its round went quiet, by a ping or a pong,
-            // is there: the stall is an answer, remembered as a refusal is,
-            // so a store that never served stays Joining. A link silent
-            // since its last round frame is a plain loss: the peer may have
-            // vanished without closing (spec 4.6).
-            if (p.taken_at > heard_at) p.refusal = Cause::exchange_stalled;
+            // A peer that sent a ping or a pong within the last keepalive
+            // interval was there: reason() says exchange_stalled, and a store
+            // that never served waits answered_wait() from the drop (lose).
+            // Any other frame is no such evidence, and a stall with no recent
+            // ping or pong is a plain loss: the peer may have vanished
+            // without closing (spec 4.6).
+            if (p.pinged_at != never && since(now, p.pinged_at) <= spec.timing.keepalive) {
+                p.refusal = Cause::exchange_stalled;
+                p.drop_answer = true;
+            }
             drop(p, Cause::exchange_stalled, now);
         }
         if (s.state == State::serving && !any_open(s) && since(now, s.swept_at) >= spec.timing.sweep)
