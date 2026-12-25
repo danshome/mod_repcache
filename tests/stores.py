@@ -27,6 +27,10 @@ STORE_LINE = "store s b1 1048576 4096 120 3600 5 10 0"
 # the store above still holds (500 * 120 > 10000 + 3000 + 2 * 1000 + 100).
 FAST = {"keepalive": 1000, "backoff_min": 100, "backoff_max": 1000}
 SEND_INTERVAL_MS = 100   # rl::Timing::send_interval, the default
+# long_split: how long its split lasts, in s, from the cut being noticed. More
+# than half its tombstone retention (8 s), and short enough that its removes
+# (16 s) are still in force when the copy is taken after the heal.
+LONG_SPLIT_S = 10
 
 
 def ensure(check, message):
@@ -733,8 +737,11 @@ def two_servers(exe, base):
 
 
 def long_split(exe, base):
-    timing = {"exchange_stall": 4000, "keepalive": 4000, "resume_wait": 2000}
-    p = Pair(exe, base, timing=timing, stores=["store s b1 1048576 4096 40 3600 5 1 0"])
+    # A split longer than half the 16 s tombstone retention, with the removes
+    # still in force when the copy is taken (LONG_SPLIT_S). The timing
+    # relation holds: 500 * 16 > 1000 + 500 + 2 * 1000 + 100.
+    timing = {"exchange_stall": 1000, "keepalive": 1000, "resume_wait": 500}
+    p = Pair(exe, base, timing=timing, stores=["store s b1 1048576 4096 16 3600 5 1 0"])
     try:
         p.start_both()
         for key in ("a", "b"):
@@ -746,7 +753,7 @@ def long_split(exe, base):
         wait_for(lambda: p.downs(2) > downs, 10, "cut noticed")
         ensure(p.remove(1, "c", "a") == "ok", "remove on node 1")
         ensure(p.remove(2, "c", "b") == "ok", "remove on node 2")
-        time.sleep(25)
+        time.sleep(LONG_SPLIT_S)
         p.link.heal()
         p.wait_linked(ups, 30)
         wait_for(lambda: missing_on_both(p, "c", "a") and missing_on_both(p, "c", "b"), 15, "both removes kept")
