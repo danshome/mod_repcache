@@ -402,7 +402,7 @@ bool Impl::merge_items(size_t store, Peer& p, const std::vector<std::string>& it
         // a ping that reads ahead says.
         if (!clock.observe(item.stamp, now.wall_ms, tolerance) ||
             !clock.observe(item.incarnation, now.wall_ms, tolerance)) {
-            drop_clock(p, now);
+            drop_answered(p, Cause::clock, now);
             return false;
         }
         if (touches_only && item.kind != rs::Item::touch) {
@@ -539,7 +539,7 @@ void Impl::set_state(size_t store, State state, Cause cause, Now now) {
     s.cause = cause;
     if (state == State::serving) {
         s.served_once = true;
-        s.lost_at = never;
+        s.alone_at = never;
     }
     if (thawed) s.wait_until = now.mono_ms + spec.timing.startup_wait;
     host.state(static_cast<unsigned>(store), state, cause, s.store->records());
@@ -571,7 +571,7 @@ bool Impl::promote(size_t store, Now now) {
         cause = peer_serving ? Cause::merged : Cause::both_joining;
     else if (!spec.strict && !linked_once && since(now, started) >= spec.timing.startup_wait)
         cause = Cause::alone;   // (b) a node that never linked
-    else if (!spec.strict && s.lost_at != never && since(now, s.lost_at) >= s.lost_wait)
+    else if (!spec.strict && now.mono_ms >= s.alone_at)
         cause = Cause::alone;   // (c) a store whose begun merge lost its peer, and no first contact since
     else
         return false;
@@ -665,11 +665,10 @@ void Impl::join_tick(Now now) {
             // Any other frame is no such evidence, and a stall with no recent
             // ping or pong is a plain loss: the peer may have vanished
             // without closing (spec 4.6).
-            if (p.pinged_at != never && since(now, p.pinged_at) <= spec.timing.keepalive) {
-                p.refusal = Cause::exchange_stalled;
-                p.drop_answer = true;
-            }
-            drop(p, Cause::exchange_stalled, now);
+            if (p.pinged_at != never && since(now, p.pinged_at) <= spec.timing.keepalive)
+                drop_answered(p, Cause::exchange_stalled, now);
+            else
+                drop(p, Cause::exchange_stalled, now);
         }
         if (s.state == State::serving && !any_open(s) && since(now, s.swept_at) >= spec.timing.sweep)
             s.sweep_now = true;

@@ -106,12 +106,9 @@ struct Peer {
     uint64_t pulled_at = 0;       // mono_ms the carrier last took a frame for the peer
     uint64_t stream_at = 0;       // mono_ms the peer last sent a frame of a round of any store, or the link came up
     // The link-level refusal remembered for this peer, or the cause of a drop
-    // of this node's that shows the peer was there (drop_clock, or a stall
-    // while the peer's pings or pongs still came): reason() gives it.
+    // of this node's that shows the peer was there (drop_answered): reason()
+    // gives it.
     Cause refusal = Cause::none;
-    // Set by such a drop until lose() has read it: a store that never served
-    // and was merging waits answered_wait() from the drop, not startup_wait.
-    bool drop_answer = false;
     uint64_t pinged_at = never;   // mono_ms a ping or pong of the peer was last taken on this link
     uint32_t tolerance_s = 0;     // from the peer's hello
     size_t announced = 0;         // store hellos the peer's hello promised
@@ -224,14 +221,13 @@ struct Hosted {
     uint64_t reset_at = 0;              // mono_ms the rs::Store was made
     uint64_t wait_until = never;        // mono_ms the startup wait ends, while that is still ahead
     bool served_once = false;           // it has been Serving
-    // mono_ms of a loss of the peer before this store, never served,
-    // finished a begun merge; it serves alone lost_wait after it unless an
-    // answer comes first. never when there was none since the last answer
-    // (docs/store-link.md, "States and causes", alone). lost_wait is
-    // startup_wait after a plain loss, and answered_wait() after a drop of
-    // this node's that shows the peer was there.
-    uint64_t lost_at = never;
-    uint64_t lost_wait = 0;
+    // mono_ms at which this store, never served, serves alone after losing
+    // its peer before it finished a begun merge, unless an answer comes
+    // first: startup_wait after a plain loss, answered_wait() after a drop
+    // of this node's that shows the peer was there. never when there was
+    // no such loss since the last answer (docs/store-link.md, "States and
+    // causes", alone).
+    uint64_t alone_at = never;
     // For each peer: while the link's `synced` is set, the two stores are in
     // step (the link is up, neither is Frozen and the current round has both
     // xend through); otherwise the mono_ms that last held, or the engine's
@@ -260,8 +256,8 @@ struct Impl {
     rs::Clock clock;                    // stamps every local write and follows every merged item
     Now at;                             // the time of the engine call being served
     // mono_ms the engine was made: the startup wait for first contact counts
-    // from it. A store's wait after a lost begun merge counts from its own
-    // lost_at instead.
+    // from it. A store's wait after a lost begun merge ends at its own
+    // alone_at instead.
     uint64_t started = 0;
     bool linked_once = false;           // a peer has answered: its hello accepted, or a refusal
     void answered();                    // sets linked_once, and ends every store's wait after a loss
@@ -297,8 +293,8 @@ struct Impl {
 
     // Takes the link down from this side: reports it, forgets what the link
     // held, keeps only what the far end should still read, and asks the
-    // carrier to close.
-    void drop(Peer&, Cause, Now, bool reconnect_now = false);
+    // carrier to close. `answered`: see drop_answered.
+    void drop(Peer&, Cause, Now, bool reconnect_now = false, bool answered = false);
     // Counts a frame that cannot be taken and drops the link for it.
     void bad_frame(Peer&, const unsigned char* frame, size_t length, Now);
     // Forgets everything that lasted only as long as the link, and gives back
@@ -307,17 +303,20 @@ struct Impl {
     // (bye_frame builds it when taken). In a planned gap only
     // the connection is forgotten: what the link holds of its stores is
     // kept, its queued store frames are held, and its link frames go.
-    void lose(Peer&, bool farewell);
+    // `answered`: the end is this node's drop_answered.
+    void lose(Peer&, bool farewell, bool answered = false);
     // Remembers a refusal of the link, made or met, which is an answer, and
     // reports it.
     void note_refusal(Peer&, Cause);
     // Refuses the peer's hello: tells it why, remembers the cause and drops.
     void refuse_link(Peer&, Cause, Now);
-    // Drops a link whose hello was accepted because the peer's clock reads
-    // ahead, in a ping, a pong or an item. The peer was there: reason() says
-    // clock until a hello is accepted, and a store whose begun merge it ends
-    // waits answered_wait() from the drop, not startup_wait (lose).
-    void drop_clock(Peer&, Now);
+    // Drops a link whose hello was accepted, for a cause that shows the peer
+    // was there: clock (a ping, a pong or an item reads ahead) or
+    // exchange_stalled with a ping or pong within the last keepalive
+    // (join_tick). reason() gives the cause until a hello is accepted, and a
+    // store whose begun merge it ends waits answered_wait() from the drop,
+    // not startup_wait (lose).
+    void drop_answered(Peer&, Cause, Now);
     // The wait after such a drop: the longer of startup_wait and backoff_max,
     // long enough for a live peer to redial at its longest back-off.
     uint64_t answered_wait() const;
