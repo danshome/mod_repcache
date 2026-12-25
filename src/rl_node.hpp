@@ -42,7 +42,8 @@ struct NodeConfig {
 // linked: the link is up now. left: the peer's last link ended with its bye.
 // last_down: the cause of the last link_down. links: how many links came up;
 // losses: how many ended as unexplained losses (Event::link_down with b set),
-// whatever state the stores were in.
+// whatever state the stores were in and whatever the cause: a drop of this
+// node's for a clock that reads ahead, or for a stalled merge, counts too.
 struct PeerReport {
     uint16_t node = 0;
     bool linked = false, left = false;
@@ -101,7 +102,8 @@ struct Report { std::vector<StoreReport> stores; std::vector<PeerReport> peers; 
 // thread, often with the engine mutex held, so it must not call into the
 // node, and must not wait on anything that waits for the node. In
 // particular it must not call stop() or destroy the node: on the transport
-// thread that join cannot succeed.
+// thread that join cannot succeed, so the process ends there (net_error
+// error_on_thread, then std::abort).
 //
 // What the node writes to its Sink, besides the transport's own lines:
 //   state   store: state, cause, records; at every state change
@@ -111,9 +113,11 @@ struct Report { std::vector<StoreReport> stores; std::vector<PeerReport> peers; 
 //           which is not written or counted, deletes_acked, which is only
 //           counted (StoreReport::deletes_acked), and left, which stop writes
 //   left    acked, sent: once, when stop has ended the leave
-//   net_error  (none): a wake of the transport that failed; the transport
-//           takes the work within Timing::poll_max anyway. Also a join of
-//           the transport thread that failed when the node was destroyed
+//   net_error  reason, error: as the transport writes it (rl_net.hpp,
+//           Net::error_*). The node writes error_wake for a wake of the
+//           transport that failed (the transport takes the work within
+//           Timing::poll_max anyway), and error_stop when stop threw in
+//           ~Node
 //   deletion_file  store: reason, error; each time the store's deletion file
 //           fails (DeletionFile::Problem: a code of DeletionFile, and the errno or
 //           GetLastError of the call that failed, 0 when none did), at the

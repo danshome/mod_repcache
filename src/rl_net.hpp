@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -42,12 +43,17 @@ uint64_t wall_now(int64_t offset_ms);
 // destructors, and an exception that leaves it ends the process
 // (std::terminate). It must outlive every Net and Node it is given to, and
 // must not call Net::stop or Node::stop or destroy either from line: on the
-// transport thread the join cannot succeed (EDEADLK).
+// transport thread the join cannot succeed, so the process ends there
+// (net_error error_on_thread, then std::abort).
 struct Sink {
     virtual ~Sink() = default;
     virtual void line(const char* label, uint16_t peer, unsigned store, const Counter* fields,
                       size_t count) noexcept = 0;
 };
+
+// The system error code an exception carries (a std::system_error), for the
+// error field of net_error; 0 when it carries none.
+uint64_t error_code(const std::exception&) noexcept;
 
 // The labels Net writes, and the numbers each carries:
 //   dial               attempt: the back-off step the attempt was made at
@@ -78,9 +84,13 @@ struct Sink {
 //                      failure of steps 5 and 6 also ends the connection
 //   key_remove_failed  (none): a staged key that no saved record names could not
 //                      be removed after its save failed; it stays on the disk
-//   net_error          (none): an error of this process, such as a listener that
-//                      failed, against the peer whose work it was (0 for none),
-//                      or a join of the thread that failed in ~Net
+//   net_error          reason, error: an error of this process, against the peer
+//                      whose work it was (0 for none). reason is one of the
+//                      Net::error_* codes; error the system error code when one is
+//                      known (a std::system_error), else 0. error_wake, error_turn
+//                      and error_accept are passing: the thread takes the work
+//                      within poll_max, or rests for accept_rest. error_join and
+//                      error_on_thread are the last line before the process ends
 class Net {
 public:
     // Reasons a connection ended before it was up, for handshake_failed.
@@ -95,22 +105,36 @@ public:
     // read; other: any other error of this process, such as one of memory.
     enum : uint64_t { end_none = 0, end_tls = 1, end_framing = 2, end_socket = 3, end_rotation_save = 4,
                       end_identity = 5, end_other = 6 };
+    // Reasons for net_error. wake: a wake signal could not be sent. turn: a
+    // turn of the transport loop failed, such as a poll. accept: accepting a
+    // connection failed for a shortage of this process. join: the transport
+    // thread could not be joined; std::terminate follows. on_thread: stop or
+    // destruction was called on the transport thread itself, from a Sink
+    // callback, which the Sink contract forbids; std::abort follows. stop:
+    // Node::stop threw in ~Node (rl_node.hpp).
+    enum : uint64_t { error_wake = 1, error_turn = 2, error_accept = 3, error_join = 4, error_on_thread = 5,
+                      error_stop = 6 };
 
     // Loads each enrollment and takes its instance lock. Throws peer::Error
     // when two entries name one node or one directory, or when an enrollment
     // cannot be loaded or a listener cannot be opened.
     Net(std::vector<PeerSpec>, const Timing&, size_t frame_limit, uint64_t rotate_after_s, Sink&);
-    // Stops if still running. Never throws: a join that fails is written as
-    // net_error, and the thread, told to stop, is detached and left its state.
-    ~Net();
+    ~Net();                            // stop()
     Net(const Net&) = delete;
     Net& operator=(const Net&) = delete;
 
     // Calls into the engine are made with engine_mutex held. Call start once.
     void start(Engine&, std::mutex& engine_mutex);
-    // Joins the thread; returns within 2 * peer_wait. Throws std::system_error
-    // when the join fails.
+    // Joins the thread; returns within 2 * peer_wait. Never throws. Called on
+    // the transport thread (from a Sink callback, against the Sink
+    // contract) it writes net_error error_on_thread and calls std::abort: the
+    // join could never succeed, and going on would use what the caller is
+    // about to free. A join that fails otherwise writes net_error error_join
+    // with its error code and calls std::terminate.
     void stop();
+    // The same check, for rl::Node before it takes the engine mutex: on the
+    // transport thread it writes net_error error_on_thread and aborts.
+    void require_off_thread() const;
     // From Host::ready and Host::drop, any thread. Neither throws: a wake
     // signal that cannot be sent is written as net_error, and the thread
     // takes the work within poll_max.

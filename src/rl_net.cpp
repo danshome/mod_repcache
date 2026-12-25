@@ -5,10 +5,12 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -79,6 +81,12 @@ std::string key_message(Type type, const peer::Pin& pin) {
 }
 
 }  // namespace
+
+// The system error code an exception carries, for net_error; 0 when none.
+uint64_t error_code(const std::exception& e) noexcept {
+    if (const auto* s = dynamic_cast<const std::system_error*>(&e)) return static_cast<uint64_t>(s->code().value());
+    return 0;
+}
 
 uint64_t wall_now(int64_t offset_ms) {
     const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -178,6 +186,11 @@ struct Net::Impl {
         const Counter c{name, value};
         sink.line(label, p.spec.node, 0, &c, 1);
     }
+    // A net_error line: one of Net::error_*, and the system error code or 0.
+    void error_line(uint64_t reason, uint64_t error, uint16_t peer = 0) const noexcept {
+        const Counter fields[] = {{"reason", reason}, {"error", error}};
+        sink.line("net_error", peer, 0, fields, 2);
+    }
 
     Peer* find(uint16_t node) {
         for (Peer& p : peers)
@@ -202,8 +215,8 @@ struct Net::Impl {
         if (std::this_thread::get_id() == loop_id.load()) return;
         try {
             raise();
-        } catch (const std::exception&) {
-            sink.line("net_error", 0, 0, nullptr, 0);
+        } catch (const std::exception& e) {
+            error_line(error_wake, error_code(e));
         }
     }
 
@@ -342,9 +355,9 @@ struct Net::Impl {
             bool got = false;
             try {
                 got = peer::accept_now(p.listener, s, &ip);
-            } catch (const peer::Error&) {
+            } catch (const peer::Error& e) {
                 // A shortage of this process: the listener stays readable, so rest.
-                line("net_error", p);
+                error_line(error_accept, error_code(e), p.spec.node);
                 p.listener_rest_until = steady_ms() + timing.accept_rest;
                 return;
             }
@@ -805,12 +818,11 @@ struct Net::Impl {
         while (!stopping) {
             try {
                 turn();
-            } catch (const std::exception&) {
+            } catch (const std::exception& e) {
                 // An error of this process rather than of one connection, such
                 // as a failed poll: say so, against the peer whose work it
                 // was doing (peer 0 when none), and go on after a pause.
-                if (current) line("net_error", *current);
-                else sink.line("net_error", 0, 0, nullptr, 0);
+                error_line(error_turn, error_code(e), current ? current->spec.node : 0);
                 current = nullptr;
                 std::this_thread::sleep_for(std::chrono::milliseconds(timing.error_pause));
             }
@@ -849,26 +861,7 @@ Net::Net(std::vector<PeerSpec> specs, const Timing& timing, size_t frame_limit, 
     }
 }
 
-Net::~Net() {
-    try {
-        stop();
-    } catch (const std::exception&) {
-        // A join that failed (std::system_error) is written, not thrown out
-        // of a destructor. The thread was told to stop and may still run:
-        // it is detached, since destroying it joinable would end the
-        // process, and its state is left allocated so that it ends on
-        // memory that stays valid. This is a last resort for a breach of the
-        // Sink contract: in practice the join fails only with EDEADLK, when
-        // stop or destruction is called on the transport thread itself, from
-        // a Sink callback (rl_net.hpp, Sink).
-        Impl& n = *impl_;
-        n.sink.line("net_error", 0, 0, nullptr, 0);
-        if (n.thread.joinable()) {
-            n.thread.detach();
-            static_cast<void>(impl_.release());
-        }
-    }
-}
+Net::~Net() { stop(); }
 
 void Net::start(Engine& engine, std::mutex& engine_mutex) {
     Impl& n = *impl_;
@@ -881,17 +874,36 @@ void Net::start(Engine& engine, std::mutex& engine_mutex) {
     n.thread = std::thread([&n] { n.loop(); });
 }
 
+void Net::require_off_thread() const {
+    const Impl& n = *impl_;
+    if (!n.thread.joinable() || std::this_thread::get_id() != n.loop_id.load()) return;
+    // A Sink callback stopped or destroyed the transport, against the Sink
+    // contract: the join can never succeed, and the rest of this turn would
+    // use the engine, its mutex and the Sink, which the caller frees next.
+    n.error_line(error_on_thread, 0);
+    std::abort();
+}
+
 void Net::stop() {
     Impl& n = *impl_;
     if (!n.thread.joinable()) return;
+    require_off_thread();
     n.stopping = true;
     try {
         n.wake.signal();
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
         // The loop sees stopping after its wait, within poll_max.
-        n.sink.line("net_error", 0, 0, nullptr, 0);
+        n.error_line(error_wake, error_code(e));
     }
-    n.thread.join();
+    try {
+        n.thread.join();
+    } catch (const std::system_error& e) {
+        // Not the transport thread (checked above), so the system refused
+        // the join. The thread may still run and use the engine and the
+        // Sink, so no caller can safely go on: say why, and end the process.
+        n.error_line(error_join, static_cast<uint64_t>(e.code().value()));
+        std::terminate();
+    }
 }
 
 void Net::ready(uint16_t peer) {

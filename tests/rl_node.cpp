@@ -44,9 +44,19 @@ struct Dir {
 struct Lines : rl::Sink {
     std::mutex mutex;
     std::vector<std::string> labels;
-    void line(const char* label, uint16_t, unsigned, const rl::Counter*, size_t) noexcept override {
+    std::vector<uint64_t> net_errors;   // the reason of each net_error line, 0 when it has none
+    void line(const char* label, uint16_t, unsigned, const rl::Counter* fields, size_t count) noexcept override {
         std::lock_guard<std::mutex> lock(mutex);
         labels.emplace_back(label);
+        if (labels.back() == "net_error")
+            net_errors.push_back(count >= 2 && std::string(fields[0].name) == "reason" ? fields[0].value : 0);
+    }
+    // Every net_error line so far says it was a failed wake.
+    bool wakes_only() {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (uint64_t r : net_errors)
+            if (r != rl::Net::error_wake) return false;
+        return !net_errors.empty();
     }
     unsigned count(const std::string& label) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -182,7 +192,7 @@ void wake() {
         CHECK(lines.count("net_error") == 1);
         rl::TestAccess::fail_wakes(5);
         node.reset();   // stop, from the destructor: the failed wake is written
-        CHECK(lines.count("net_error") == 2);
+        CHECK(lines.count("net_error") == 2 && lines.wakes_only());   // each says what failed
         rl::TestAccess::fail_wakes(0);
     }
 }
@@ -240,7 +250,7 @@ void pair_wake() {
     rl::Written w;
     CHECK(!throws([&] { w = one.write(0, remove); }));
     CHECK(w.result == rl::Result::ok && one.report().stores[0].deletes_kept == 1);
-    CHECK(lines1.count("net_error") >= 1);
+    CHECK(lines1.count("net_error") >= 1 && lines1.wakes_only());
     CHECK(wait_for([&] { return two.read(0, "c", "k").result == rl::Result::missing; }, 5));
     CHECK(!throws([&] { one.stop(); }));   // its leave signals the transport too
     rl::TestAccess::fail_wakes(0);

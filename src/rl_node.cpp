@@ -128,9 +128,16 @@ struct Node::Impl : Host {
     void wake() noexcept {
         try {
             net->wake();
-        } catch (const std::exception&) {
-            sink.line("net_error", 0, 0, nullptr, 0);
+        } catch (const std::exception& e) {
+            error_line(Net::error_wake, error_code(e));
         }
+    }
+
+    // A net_error line, as Net writes them: one of Net::error_*, and the
+    // system error code or 0.
+    void error_line(uint64_t reason, uint64_t error) noexcept {
+        const Counter fields[] = {{"reason", reason}, {"error", error}};
+        sink.line("net_error", 0, 0, fields, 2);
     }
 
     PeerCount* peer_of(uint16_t node) {
@@ -335,9 +342,10 @@ Node::~Node() {
     Impl& n = *impl_;
     try {
         stop();
-    } catch (const std::exception&) {
-        // Such as a failed join: the transport is stopped below in any case.
-        n.sink.line("net_error", 0, 0, nullptr, 0);
+    } catch (const std::exception& e) {
+        // Not the transport's join, which never throws: something of the
+        // leave itself, such as memory. The transport still stops below.
+        n.error_line(Net::error_stop, error_code(e));
     }
     n.net.reset();
     std::lock_guard<std::mutex> lock(n.mutex);
@@ -354,6 +362,9 @@ void Node::start() {
 void Node::stop() {
     Impl& n = *impl_;
     if (!n.engine || n.stopped) return;
+    // On the transport thread (a Sink callback, against its contract) the
+    // locks below could deadlock and the join could never succeed.
+    if (n.net) n.net->require_off_thread();
     n.stopped = true;
     {
         std::lock_guard<std::mutex> lock(n.mutex);

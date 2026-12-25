@@ -26,19 +26,6 @@
 
 namespace {
 
-// ThreadSanitizer's runtime fails a check of its own when a thread detaches
-// itself (sanitizer_thread_registry.cpp, ConsumeThreadUserId), as the
-// failed-join case below makes the transport thread do; that case is left
-// out under it.
-#ifndef __has_feature
-#define __has_feature(x) 0
-#endif
-#if defined(__SANITIZE_THREAD__) || __has_feature(thread_sanitizer)
-constexpr bool under_tsan = true;
-#else
-constexpr bool under_tsan = false;
-#endif
-
 uint64_t steady_ms() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -1061,31 +1048,6 @@ int main() {
         CHECK(throws_with("instance already active", [&] {
             rl::Net({{2, c.dir(1, 2)}}, t, 65600, 3600, sink);
         }));
-    }
-    if (!under_tsan) {
-        // A join that fails is written as net_error, not thrown out of ~Net, which would end the process.
-        // The one way to make std::thread::join throw here is to destroy the Net on its own thread, from
-        // its sink, which the Sink contract forbids; node 2 dials node 1, which never runs, and does so
-        // at its first dial line. The engine, its mutex and the host outlive the test: the thread, told
-        // to stop, is detached and may still run.
-        Cluster c(2, {});
-        struct Killer : rl::Sink {
-            std::unique_ptr<rl::Net> net;
-            std::atomic<bool> fired{false};
-            std::atomic<unsigned> errors{0};
-            void line(const char* label, uint16_t, unsigned, const rl::Counter*, size_t) noexcept override {
-                if (std::string(label) == "net_error") ++errors;
-                if (std::string(label) == "dial" && !fired.exchange(true)) net.reset();
-            }
-        };
-        auto* host = new NullHost;
-        auto* sink = new Killer;
-        auto* engine_mutex = new std::mutex;
-        auto* engine = new rl::Engine(c.spec(2), *host, rl::Now{1, 1});
-        sink->net = std::make_unique<rl::Net>(std::vector<rl::PeerSpec>{{1, c.dir(2, 1)}}, rl::Timing{},
-                                              engine->frame_limit(), 3600, *sink);
-        sink->net->start(*engine, *engine_mutex);
-        CHECK(wait_for([&] { return sink->errors.load() == 1; }, 5) && sink->fired.load());
     }
     return 0;
 }
