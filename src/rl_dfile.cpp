@@ -64,7 +64,13 @@ bool write_all(HANDLE h, const std::string& data) {
     while (done < data.size()) {
         DWORD wrote = 0;
         const DWORD chunk = static_cast<DWORD>(std::min<size_t>(data.size() - done, 1u << 30));
-        if (!WriteFile(h, data.data() + done, chunk, &wrote, nullptr) || wrote == 0) return false;
+        if (!WriteFile(h, data.data() + done, chunk, &wrote, nullptr)) return false;
+        if (wrote == 0) {
+            // A write that succeeds with nothing written sets no error; this
+            // one is the error os_error() reads, as EIO is on POSIX.
+            SetLastError(ERROR_WRITE_FAULT);
+            return false;
+        }
         done += wrote;
     }
     return true;
