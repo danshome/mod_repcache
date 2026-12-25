@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "profile.hpp"
 #include <chrono>
+#include <cstddef>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <thread>
+#include <vector>
 #ifdef _WIN32
 # include <windows.h>
 # include <sddl.h>
@@ -92,6 +95,46 @@ HANDLE new_private_file(const wchar_t* path) {
     return CreateFileW(path,GENERIC_WRITE,0,&access.attributes,CREATE_NEW,
                        FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,nullptr);
 }
+namespace {
+// FileRenameInfoEx and its flags (Windows 10 1809 and later); older headers
+// lack them, so they are written out here with their documented values.
+constexpr DWORD rename_replace_if_exists=0x1, rename_posix_semantics=0x2;
+constexpr int file_rename_info_ex=22;
+// FILE_RENAME_INFO with the Flags member of the Ex form, as the system lays
+// it out: a DWORD where older headers have a BOOLEAN.
+struct RenameInfoEx {
+    DWORD flags;
+    HANDLE root;
+    DWORD name_bytes;
+    WCHAR name[1];
+};
+}
+// Puts temp in place of target. With POSIX semantics, a target that a reader
+// holds open (sharing delete) is replaced, which MoveFileExW cannot do.
+// Where the system or volume does not take that request, as on an older
+// Windows or a non-NTFS volume, MoveFileExW is used.
+static bool replace_file(const fs::path& temp, const fs::path& target) {
+    HANDLE h=CreateFileW(temp.c_str(),DELETE|SYNCHRONIZE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                         nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if (h!=INVALID_HANDLE_VALUE) {
+        const std::wstring name=target.wstring();
+        const size_t name_bytes=name.size()*sizeof(WCHAR);
+        std::vector<unsigned char> buffer(offsetof(RenameInfoEx,name)+name_bytes+sizeof(WCHAR));
+        auto* info=reinterpret_cast<RenameInfoEx*>(buffer.data());
+        info->flags=rename_replace_if_exists|rename_posix_semantics;
+        info->root=nullptr;
+        info->name_bytes=static_cast<DWORD>(name_bytes);
+        std::memcpy(info->name,name.c_str(),name_bytes+sizeof(WCHAR));
+        const bool done=SetFileInformationByHandle(h,static_cast<FILE_INFO_BY_HANDLE_CLASS>(file_rename_info_ex),
+                                                   info,static_cast<DWORD>(buffer.size()))!=0;
+        const DWORD error=done?0:GetLastError();
+        CloseHandle(h);
+        if (done) return true;
+        if (error!=ERROR_INVALID_PARAMETER && error!=ERROR_NOT_SUPPORTED && error!=ERROR_INVALID_FUNCTION)
+            return false;
+    }
+    return MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH|MOVEFILE_REPLACE_EXISTING)!=0;
+}
 #endif
 void prepare_directory(const std::string& dir, bool create) {
     fs::path path(dir);
@@ -164,17 +207,22 @@ Profile Profile::load(const std::string& dir) {
             (mode.st_mode&077)==0 && mode.st_nlink==1,"unsafe enrollment permissions");
 #endif
 #ifdef _WIN32
-    // Read with delete shared, and closed before parsing: a std::ifstream
-    // handle does not share delete, and while one is open the MoveFileExW
-    // that replaces this file (save) fails.
+    // Read with delete shared, and closed before parsing, so that a save can
+    // replace the file while it is read (replace_file). The handle is checked
+    // as the key's is (tls.cpp restore): a regular file on a disk, no reparse
+    // point, one link.
     std::string text;
     {
         HANDLE h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                              nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
         require(h!=INVALID_HANDLE_VALUE,"invalid peer settings");
         char buffer[2048];
+        BY_HANDLE_FILE_INFORMATION info{};
         DWORD n=0;
-        const bool ok=ReadFile(h,buffer,sizeof buffer,&n,nullptr)!=0;
+        const bool ok=GetFileType(h)==FILE_TYPE_DISK && GetFileInformationByHandle(h,&info) &&
+            !(info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY)) &&
+            info.nNumberOfLinks==1 && info.nFileSizeHigh==0 && info.nFileSizeLow<sizeof buffer &&
+            ReadFile(h,buffer,info.nFileSizeLow,&n,nullptr) && n==info.nFileSizeLow;
         CloseHandle(h);
         require(ok,"invalid peer settings");
         text.assign(buffer,n);
@@ -217,8 +265,10 @@ void Profile::save(bool first) const {
     bool ok=WriteFile(h,data.data(),static_cast<DWORD>(data.size()),&wrote,nullptr) &&
             wrote==data.size() && FlushFileBuffers(h);
     CloseHandle(h);
-    if (!ok || !MoveFileExW(temp.c_str(),file.c_str(),MOVEFILE_WRITE_THROUGH|
-                            (first?0:MOVEFILE_REPLACE_EXISTING))) {
+    // The first save must not replace anything; a later one replaces the
+    // record even while a reader holds it (replace_file).
+    if (!ok || !(first?MoveFileExW(temp.c_str(),file.c_str(),MOVEFILE_WRITE_THROUGH)!=0:
+                       replace_file(temp,file))) {
         DeleteFileW(temp.c_str());
         throw Error("cannot save settings");
     }
