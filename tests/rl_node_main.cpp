@@ -73,9 +73,12 @@ const char* result_name(rl::Result r) {
     return "unknown";
 }
 
+// A line that cannot be built, for want of memory, ends the process, as the
+// Sink contract says.
 struct ErrSink : rl::Sink {
     std::mutex mutex;
-    void line(const char* label, uint16_t peer, unsigned store, const rl::Counter* fields, size_t count) override {
+    void line(const char* label, uint16_t peer, unsigned store, const rl::Counter* fields,
+              size_t count) noexcept override {
         std::ostringstream out;
         out << "event=" << label << " peer=" << peer << " store=" << store;
         for (size_t i = 0; i < count; ++i) {
@@ -327,11 +330,7 @@ std::string run_command(rl::Node& node, const std::vector<std::string>& w, int64
 int run(const std::string& file, int64_t offset_ms) {
     rl::NodeConfig c;
     if (!load(file, c)) return 2;
-    const peer::Id random = peer::random_id();
-    uint64_t generation = 0;
-    for (int i = 0; i < 8; ++i) generation = (generation << 8) | random[static_cast<size_t>(i)];
-    c.spec.generation = generation | 1;   // never 0
-    ErrSink sink;
+    ErrSink sink;   // the node draws its own generation
     std::unique_ptr<rl::Node> node;
     try {
         node = rl::TestAccess::node(c, sink, offset_ms);

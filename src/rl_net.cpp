@@ -881,7 +881,17 @@ void Net::drop(uint16_t peer, Cause cause, bool reconnect_now) {
     n.signal();
 }
 
-void Net::wake() { impl_->wake.signal(); }
+std::atomic<unsigned> Net::wake_faults_{0};
+
+void Net::wake() {
+    unsigned left = wake_faults_.load();
+    while (left > 0 && !wake_faults_.compare_exchange_weak(left, left - 1)) {
+    }
+    if (left > 0) throw peer::Error("wake failed");   // the test seam
+    impl_->wake.signal();
+}
+
+bool Net::running() const { return impl_->thread.joinable(); }
 
 Now Net::now() const { return impl_->now(); }
 

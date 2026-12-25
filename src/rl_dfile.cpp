@@ -206,6 +206,8 @@ bool DeleteFile::take_away(const std::string& path, uint64_t& error) {
     return unlink_file(path, error) && sync_dir(path, error);
 }
 
+uint64_t DeleteFile::least_bytes() { return header_size + record_head + rs::item_head + rs::item_tag_size; }
+
 bool DeleteFile::probe(const std::string& path, uint64_t& error) {
     const std::string name = path + ".probe";
     std::error_code ignored;

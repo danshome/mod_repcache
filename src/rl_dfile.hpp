@@ -88,6 +88,9 @@ public:
     // for an error (the new file, the rename or the removal); true otherwise,
     // also when there was nothing to drop or the file has failed.
     bool drop_through(uint64_t id);
+    // The least max_bytes that takes any entry: the header and one record
+    // whose item has an empty context and key. Below it every append fails.
+    static uint64_t least_bytes();
     uint64_t bytes() const { return bytes_; }      // the file's size; 0 when there is no file
     uint64_t entries() const { return records_.size(); }
     uint64_t torn() const { return torn_; }        // 1 when open cut off a torn last record

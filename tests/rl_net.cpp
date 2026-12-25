@@ -1034,7 +1034,7 @@ int main() {
     {   // two entries for one node, or for one directory, are refused
         Cluster c(3, {});
         struct Quiet : rl::Sink {
-            void line(const char*, uint16_t, unsigned, const rl::Counter*, size_t) override {}
+            void line(const char*, uint16_t, unsigned, const rl::Counter*, size_t) noexcept override {}
         } sink;
         rl::Timing t;
         CHECK(throws_with("two peers name one node", [&] {

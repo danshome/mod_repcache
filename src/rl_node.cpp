@@ -8,6 +8,7 @@
 #include <mutex>
 #include <utility>
 
+#include "bytes.hpp"
 #include "peer.hpp"
 
 namespace rl {
@@ -40,6 +41,45 @@ std::pair<const char*, const char*> fields_of(Event e) {
     case Event::by_operator: break;
     }
     return {nullptr, nullptr};
+}
+
+// The specification as the node gives it to its engine: the generation the
+// node chose, and no deletion entries but those it reads itself.
+NodeSpec as_built(NodeSpec spec, uint64_t generation) {
+    spec.generation = generation;
+    for (StoreSpec& s : spec.stores) {
+        s.kept_deletes.clear();
+        s.deletes_damaged = false;
+    }
+    return spec;
+}
+
+// A fresh random generation, never 0.
+uint64_t fresh_generation() {
+    uint64_t g = 0;
+    while (g == 0) g = rs::get_be(peer::random_id().data(), 8);
+    return g;
+}
+
+// What is wrong with the configuration as a whole, for which every store is
+// Failed.
+Cause whole_problem(const NodeConfig& c) {
+    const Cause engine = Engine::validate(as_built(c.spec, 1));
+    if (engine != Cause::none) return engine;
+    std::vector<uint16_t> others;
+    for (uint16_t m : c.spec.members)
+        if (m != c.spec.node) others.push_back(m);
+    if (c.peers.size() != others.size()) return Cause::config;
+    for (uint16_t m : others) {
+        if (std::count_if(c.peers.begin(), c.peers.end(), [m](const PeerSpec& p) { return p.node == m; }) != 1)
+            return Cause::config;
+    }
+    // Rotation would be due all the time.
+    if (c.rotate_after_s == 0) return Cause::config;
+    // A bound below one entry of any size refuses every delete.
+    if (!others.empty() && (c.deletion_dir.empty() || c.deletion_max_bytes < DeleteFile::least_bytes()))
+        return Cause::config;
+    return Cause::none;
 }
 
 }  // namespace
@@ -82,6 +122,16 @@ struct Node::Impl : Host {
 
     // Net::now when there is a transport; the same clocks otherwise.
     Now now() const { return net ? net->now() : clock_now(wall_offset_ms); }
+
+    // Net::wake, whose failure is written rather than thrown: what was asked
+    // is done already, and the transport takes it within poll_max anyway.
+    void wake() noexcept {
+        try {
+            net->wake();
+        } catch (const std::exception&) {
+            sink.line("net_error", 0, 0, nullptr, 0);
+        }
+    }
 
     PeerCount* peer_of(uint16_t node) {
         for (PeerCount& p : peers)
@@ -192,17 +242,23 @@ struct Node::Impl : Host {
 };
 
 Cause Node::validate(const NodeConfig& c) {
-    const Cause engine = Engine::validate(c.spec);
-    if (engine != Cause::none) return engine;
-    std::vector<uint16_t> others;
-    for (uint16_t m : c.spec.members)
-        if (m != c.spec.node) others.push_back(m);
-    if (c.peers.size() != others.size()) return Cause::config;
-    for (uint16_t m : others) {
-        if (std::count_if(c.peers.begin(), c.peers.end(), [m](const PeerSpec& p) { return p.node == m; }) != 1)
-            return Cause::config;
-    }
-    if (!others.empty() && c.deletion_dir.empty()) return Cause::config;
+    const Cause whole = whole_problem(c);
+    if (whole != Cause::none) return whole;
+    // The store-level checks are the engine's own, which an engine made from
+    // the specification answers: what it leaves Failed, the constructor's
+    // engine leaves Failed too. Nothing is opened for it.
+    struct Quiet : Host {
+        void ready(uint16_t) override {}
+        void drop(uint16_t, Cause, bool) override {}
+        void state(unsigned, State, Cause, uint64_t) override {}
+        void store(unsigned, std::shared_ptr<rs::Store>) override {}
+        void event(Event, unsigned, uint16_t, uint64_t, uint64_t) override {}
+        bool keep_delete(unsigned, uint64_t, const rs::Item&) override { return false; }
+        void drop_deletes(unsigned, uint64_t) override {}
+    } quiet;
+    const Engine engine(as_built(c.spec, 1), quiet, clock_now(0));
+    for (unsigned i = 0; i < c.spec.stores.size(); ++i)
+        if (engine.state(i) == State::failed) return engine.reason(i);
     return Cause::none;
 }
 
@@ -211,13 +267,14 @@ Node::Node(NodeConfig given, Sink& sink) : Node(std::move(given), sink, 0) {}
 Node::Node(NodeConfig given, Sink& sink, int64_t wall_offset_ms)
     : impl_(std::make_unique<Impl>(std::move(given), sink, wall_offset_ms)) {
     Impl& n = *impl_;
+    n.config.spec = as_built(std::move(n.config.spec), fresh_generation());
     NodeSpec spec = n.config.spec;
     for (const StoreSpec& s : spec.stores) {
         auto h = std::make_unique<Impl::Hosted>();
         h->name = s.name;
         n.hosted.push_back(std::move(h));
     }
-    n.invalid = validate(n.config);
+    n.invalid = whole_problem(n.config);
     if (n.invalid != Cause::none) {
         std::lock_guard<std::mutex> lock(n.mutex);
         for (unsigned i = 0; i < n.hosted.size(); ++i) n.state(i, State::failed, n.invalid, 0);
@@ -275,8 +332,13 @@ Node::Node(NodeConfig given, Sink& sink, int64_t wall_offset_ms)
 }
 
 Node::~Node() {
-    stop();
     Impl& n = *impl_;
+    try {
+        stop();
+    } catch (const std::exception&) {
+        // Such as a failed join: the transport is stopped below in any case.
+        n.sink.line("net_error", 0, 0, nullptr, 0);
+    }
     n.net.reset();
     std::lock_guard<std::mutex> lock(n.mutex);
     n.engine.reset();
@@ -284,7 +346,7 @@ Node::~Node() {
 
 void Node::start() {
     Impl& n = *impl_;
-    if (!n.engine || n.started) return;
+    if (!n.engine || n.started || n.stopped) return;
     n.started = true;
     n.net->start(*n.engine, n.mutex);
 }
@@ -297,7 +359,7 @@ void Node::stop() {
         std::lock_guard<std::mutex> lock(n.mutex);
         n.engine->leave(n.now());
     }
-    n.net->wake();
+    n.wake();
     // The engine ends the leave, by Timing::leave at the latest, and reports
     // Event::left when it does. If the transport has not ticked it by then,
     // the tick here does.
@@ -357,7 +419,7 @@ Written Node::write(unsigned store, rs::Op op) {
         // from inside it, so the store is failed here, once submit is over.
         if (n.hosted[store]->file_failed) n.engine->fail(store, Cause::deletion_file, n.now());
     }
-    n.net->wake();
+    n.wake();   // never throws: the write is answered as it was made
     return w;
 }
 
@@ -370,7 +432,7 @@ Result Node::touch(unsigned store, std::string_view context, int64_t expires) {
         if (n.hosted[store]->file_failed) return r;
         r = n.engine->touch(store, context, expires, n.now());
     }
-    n.net->wake();
+    n.wake();
     return r;
 }
 
@@ -381,7 +443,7 @@ void Node::serve_alone() {
         std::lock_guard<std::mutex> lock(n.mutex);
         n.engine->serve_alone(n.now());
     }
-    n.net->wake();
+    n.wake();
 }
 
 Report Node::report() const {
@@ -413,5 +475,9 @@ Report Node::report() const {
     for (const Impl::PeerCount& p : n.peers) r.peers.push_back(p.report);
     return r;
 }
+
+bool Node::running() const { return impl_->net && impl_->net->running(); }
+
+uint64_t Node::generation() const { return impl_->config.spec.generation; }
 
 }  // namespace rl

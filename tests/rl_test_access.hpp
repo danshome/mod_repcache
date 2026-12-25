@@ -32,6 +32,11 @@ struct TestAccess {
     // the record is written or, with after, once it is; and how many returned.
     static void fail_rotation_saves(Net& net, unsigned n, bool after) { net.set_save_faults(n, after); }
     static unsigned rotation_saves(const Net& net) { return net.saves(); }
+    // The next n calls of any Net's wake() throw.
+    static void fail_wakes(unsigned n) { Net::wake_faults_ = n; }
+    // The node's transport thread runs, and the generation it drew.
+    static bool running(const Node& node) { return node.running(); }
+    static uint64_t generation(const Node& node) { return node.generation(); }
     // The next n directory syncs of any deletion file fail.
     static void fail_syncs(unsigned n) { DeleteFile::sync_faults_ = n; }
     static unsigned faults_left() { return DeleteFile::sync_faults_; }

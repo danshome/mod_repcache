@@ -3,6 +3,7 @@
 // and the lock of its deletion directory. Each case uses a node that is its
 // own only member, so no enrollment is needed; tests/stores.py runs pairs.
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -141,9 +142,154 @@ void dir_lock() {
     }
 }
 
+void lifetime() {
+    {   // start after stop does nothing, whether or not it started before
+        Lines lines;
+        rl::Node node(alone(), lines);
+        node.stop();
+        node.start();
+        CHECK(!rl::TestAccess::running(node));
+        rl::Node started(alone(), lines);
+        started.start();
+        CHECK(rl::TestAccess::running(started));
+        started.stop();
+        CHECK(!rl::TestAccess::running(started));
+        started.start();
+        CHECK(!rl::TestAccess::running(started));
+    }
+}
+
+void wake() {
+    {   // a wake that fails after a write is written, not thrown: the write
+        // is answered as it was made; nor does the destructor's stop throw
+        Lines lines;
+        auto node = std::make_unique<rl::Node>(alone(), lines);
+        node->start();
+        rs::Op op;
+        op.kind = rs::Op::create;
+        op.context = "c";
+        op.key = "k";
+        op.value = "v";
+        op.expires = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count() + 600;
+        rl::TestAccess::fail_wakes(1);
+        rl::Written w;
+        CHECK(!throws([&] { w = node->write(0, op); }));
+        CHECK(w.result == rl::Result::ok && node->read(0, "c", "k").value == "v");
+        CHECK(lines.count("net_error") == 1);
+        rl::TestAccess::fail_wakes(5);
+        node.reset();   // stop, from the destructor: the failed wake is written
+        CHECK(lines.count("net_error") == 2);
+        rl::TestAccess::fail_wakes(0);
+    }
+}
+
+void generation() {
+    {   // the node draws its generation: one the caller left 0 is no
+        // problem, one the caller set is not used, and two nodes differ
+        rl::NodeConfig c = alone();
+        c.spec.generation = 0;
+        CHECK(rl::Node::validate(c) == rl::Cause::none);
+        Lines lines;
+        uint64_t drawn = 0;
+        {
+            rl::Node node(c, lines);
+            CHECK(node.state(0) == rl::State::serving);
+            drawn = rl::TestAccess::generation(node);
+            CHECK(drawn != 0);
+        }
+        c.spec.generation = 77;
+        rl::Node again(c, lines);
+        CHECK(rl::TestAccess::generation(again) != 77 && rl::TestAccess::generation(again) != drawn);
+    }
+    {   // what the caller puts in kept_deletes and deletes_damaged is
+        // ignored: only the node's deletion file gives them
+        rl::NodeConfig c = alone();
+        c.spec.stores[0].deletes_damaged = true;
+        rs::Item t = spent(1);
+        t.keep_until = INT64_MAX;
+        t.stamp.ms += 3600 * 1000;   // the clock would refuse it
+        c.spec.stores[0].kept_deletes.emplace_back(1, t);
+        CHECK(rl::Node::validate(c) == rl::Cause::none);
+        Lines lines;
+        rl::Node node(c, lines);
+        CHECK(node.state(0) == rl::State::serving && node.report().stores[0].reason == rl::Cause::alone);
+    }
+}
+
+void validation() {
+    // A pair: node 1 of members 1 and 2. Nothing is opened to validate it.
+    const auto pair = [] {
+        rl::NodeConfig c = alone("/nowhere/deletions");
+        c.spec.members = {1, 2};
+        c.peers = {{2, "/nowhere/enrollment"}};
+        return c;
+    };
+    CHECK(rl::Node::validate(pair()) == rl::Cause::none);
+    {   // rotation always due
+        rl::NodeConfig c = pair();
+        c.rotate_after_s = 0;
+        CHECK(rl::Node::validate(c) == rl::Cause::config);
+        Lines lines;
+        rl::NodeConfig one = alone();
+        one.rotate_after_s = 0;
+        rl::Node node(one, lines);   // and the constructor fails every store for it
+        CHECK(node.state(0) == rl::State::failed && node.report().stores[0].reason == rl::Cause::config);
+    }
+    {   // a deletion bound that takes no entry at all; one that takes the least does
+        rl::NodeConfig c = pair();
+        c.deletion_max_bytes = rl::DeleteFile::least_bytes() - 1;
+        CHECK(rl::Node::validate(c) == rl::Cause::config);
+        c.deletion_max_bytes = rl::DeleteFile::least_bytes();
+        CHECK(rl::Node::validate(c) == rl::Cause::none);
+    }
+    {   // a store whose own configuration does not hold
+        rl::NodeConfig c = pair();
+        c.spec.stores.push_back(plain("t"));
+        c.spec.stores[1].config.max_value = 0;
+        CHECK(rl::Node::validate(c) == rl::Cause::config);
+    }
+    {   // a tombstone retention the store takes, too short for the timing
+        rl::NodeConfig c = pair();
+        c.spec.stores[0].config.tombstone_seconds = 10;
+        c.spec.stores[0].config.sweep_grace = 1;
+        CHECK(rs::Store::validate(c.spec.stores[0].config) == rs::Status::ok);
+        CHECK(rl::Node::validate(c) == rl::Cause::config);
+    }
+    {   // a clock tolerance of 0 with a peer; alone it is no problem
+        rl::NodeConfig c = pair();
+        c.spec.stores[0].config.clock_tolerance = 0;
+        CHECK(rl::Node::validate(c) == rl::Cause::config);
+        rl::NodeConfig one = alone();
+        one.spec.stores[0].config.clock_tolerance = 0;
+        CHECK(rl::Node::validate(one) == rl::Cause::none);
+    }
+    {   // a link allowance too small for the links
+        rl::NodeConfig c = pair();
+        c.spec.stores[0].link_allowance = 4096;
+        CHECK(rl::Node::validate(c) == rl::Cause::link_allowance);
+    }
+    {   // the store-level verdicts fail that store only in the constructor
+        rl::NodeConfig c = alone();
+        c.spec.stores.push_back(plain("t"));
+        c.spec.stores[1].config.max_value = 0;
+        CHECK(rl::Node::validate(c) == rl::Cause::config);
+        Lines lines;
+        rl::Node node(c, lines);
+        CHECK(node.state(0) == rl::State::serving && node.state(1) == rl::State::failed);
+        CHECK(node.report().stores[1].reason == rl::Cause::config && node.report().stores[1].name == "t");
+    }
+}
+
 }  // namespace
 
-int main() {
-    dir_lock();
+int main(int argc, char** argv) {
+    // One part by its name, or all of them.
+    const std::string only = argc > 1 ? argv[1] : "";
+    if (only.empty() || only == "dir_lock") dir_lock();
+    if (only.empty() || only == "lifetime") lifetime();
+    if (only.empty() || only == "wake") wake();
+    if (only.empty() || only == "generation") generation();
+    if (only.empty() || only == "validation") validation();
     return 0;
 }

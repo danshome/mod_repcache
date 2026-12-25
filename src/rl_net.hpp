@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -37,9 +38,13 @@ uint64_t wall_now(int64_t offset_ms);
 // mutex. A Sink shared with other writers, such as the one rl::Node passes
 // on, must keep the contract of that writer too: under rl::Node it is
 // called from any thread, sometimes with the engine mutex held (rl_node.hpp).
+// line must not throw: it is called inside engine calls and from
+// destructors, and an exception that leaves it ends the process
+// (std::terminate). It must outlive every Net and Node it is given to.
 struct Sink {
     virtual ~Sink() = default;
-    virtual void line(const char* label, uint16_t peer, unsigned store, const Counter* fields, size_t count) = 0;
+    virtual void line(const char* label, uint16_t peer, unsigned store, const Counter* fields,
+                      size_t count) noexcept = 0;
 };
 
 // The labels Net writes, and the numbers each carries:
@@ -101,7 +106,9 @@ public:
     void stop();                                            // joins the thread; returns within 2 * peer_wait
     void ready(uint16_t peer);                              // from Host::ready, any thread
     void drop(uint16_t peer, Cause, bool reconnect_now);    // from Host::drop, any thread
-    void wake();                                            // the engine has a new deadline, or work
+    // The engine has a new deadline, or work. Throws peer::Error when the
+    // signal cannot be sent; the thread then takes the work within poll_max.
+    void wake();
     Now now() const;                                        // system_clock in ms, and steady_clock in ms
 
 private:
@@ -119,6 +126,10 @@ private:
     // the record is written or, with after, once it is.
     void set_save_faults(unsigned n, bool after);
     unsigned saves() const;   // the rotation saves that returned, from any thread
+    bool running() const;     // the transport thread was started and not joined
+    // The test seam: the next this many calls of wake() throw, as a failed
+    // signal would. Always 0 outside the tests.
+    static std::atomic<unsigned> wake_faults_;
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
