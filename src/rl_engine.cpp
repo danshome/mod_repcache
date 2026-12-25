@@ -427,8 +427,9 @@ void Impl::lose(Peer& p, bool farewell) {
     // with what it has taken, every cover first, so nothing deleted comes
     // back (docs/store-link.md, "States and causes", alone). A refusal the
     // peer sent is an answer, not a loss: it keeps the store Joining, and so
-    // does this node's own drop for a clock that reads ahead (drop_clock).
-    // Strict stays Joining.
+    // does this node's own drop for a clock that reads ahead (drop_clock),
+    // or for a stall while the peer is still heard (join_tick). Strict stays
+    // Joining.
     if (!gap && !spec.strict && p.refusal == Cause::none && (p.phase == Phase::stores || p.phase == Phase::up)) {
         for (int i : by_wire) {
             Hosted& s = stores[static_cast<size_t>(i)];

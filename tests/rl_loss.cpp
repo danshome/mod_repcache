@@ -158,6 +158,42 @@ void leaving() {
         CHECK(s.run_until([&] { return s.state(1) == State::serving; }, 60000));
         CHECK(last_cause(s, 1) != Cause::alone && s.count(1, Event::link_up) == 2 && same(s, 1, 2));
     }
+    // A never-served node mid-merge whose peer stops sending its round. Node 1's exchange_stall (4 s) is
+    // shorter than its keepalive bound (10 s), so the stall ends the link; node 2's stall bound is long, so
+    // node 2 does not end it first, and the back-off (35 s or more) keeps the next link away past
+    // startup_wait. heard: node 2's pings still arrive, so the stall is an answer and node 1 stays Joining.
+    // silent: nothing at all arrives after the last round frame, as from a peer that vanished without
+    // closing, so the stall is a plain loss and node 1 serves alone after startup_wait.
+    for (const bool heard : {true, false}) {
+        if (!wanted(heard ? "stall_heard" : "stall_silent")) continue;
+        SimOptions o; o.chunk_bytes = 1024; o.timing.backoff_min = 70000; o.timing.backoff_max = 80000;
+        Sim s(1, o);
+        s.edit(1, [](rl::NodeSpec& n) { n.timing.exchange_stall = 4000; });
+        s.edit(2, [](rl::NodeSpec& n) { n.timing.exchange_stall = 60000; });
+        s.start(1); s.start(2); CHECK(s.settle());
+        s.kill(1); s.run(100); s.engine(2).serve_alone(s.now_of(2));
+        fill(s, 2, 300);
+        s.delay(1, 2, 20, 20);
+        s.start(1);
+        CHECK(s.run_until([&] { return s.frames(2, 1, rl::Type::xchunk) >= 3; }) && s.state(1) == State::joining);
+        s.stall(2, 1, true);
+        if (!heard) s.stall(1, 2, true);
+        for (int i = 0; i < 100 && downs(s, 1, Cause::exchange_stalled) == 0; ++i) {
+            if (heard) s.inject(2, 1, clock_frame(rl::Type::ping, s.wall(2)));
+            s.run(100);
+        }
+        CHECK(downs(s, 1, Cause::exchange_stalled) == 1 && downs(s, 1, Cause::keepalive) == 0);
+        s.stall(2, 1, false); s.stall(1, 2, false);
+        s.run(31000);
+        CHECK(s.count(1, Event::link_up) == 1 && s.state(2) == State::serving);
+        if (heard) {
+            CHECK(s.state(1) == State::joining && s.engine(1).reason(0) == Cause::exchange_stalled);
+            CHECK(s.run_until([&] { return s.state(1) == State::serving; }, 60000));   // the next link merges
+            CHECK(last_cause(s, 1) != Cause::alone && s.count(1, Event::link_up) == 2 && same(s, 1, 2));
+        } else {
+            CHECK(s.state(1) == State::serving && last_cause(s, 1) == Cause::alone);
+        }
+    }
     if (wanted("merge_lost_per_store")) {   // a store that already serves does not hold back one whose merge was lost
         SimOptions o; o.chunk_bytes = 1024; o.stores = {plain("s"), plain("t")};
         Sim s(1, o); s.start(1); s.start(2); CHECK(s.settle());

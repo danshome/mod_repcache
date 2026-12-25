@@ -58,7 +58,7 @@ All in milliseconds. None may be 0.
 | Setting | Default | What it bounds |
 | --- | --- | --- |
 | `peer_wait` | 800 | How long a hello is waited for, and how long a closing connection may take to send what was queued for it |
-| `startup_wait` | 30000 | How long an Available server that has never had an answer from its peer (its hello accepted, or a refusal) waits before it serves alone. A store that has never served and whose peer is lost, without a refusal or a clock drop (below), before its merge completes waits this long again from the loss, then serves with what it has taken. A store that has served before does not start a new wait |
+| `startup_wait` | 30000 | How long an Available server that has never had an answer from its peer (its hello accepted, or a refusal) waits before it serves alone. A store that has never served and whose peer is lost, without a refusal or an answering drop (below), before its merge completes waits this long again from the loss, then serves with what it has taken. A store that has served before does not start a new wait |
 | `backoff_min` | 200 | The base of the wait before a new connection attempt: each wait is a random point between half the base and the base, and the base doubles after each attempt that fails, up to `backoff_max` |
 | `backoff_max` | 5000 | The longest wait between attempts |
 | `send_interval` | 100 | The longest a write or a touch waits before it goes to the peer |
@@ -233,7 +233,10 @@ peer's address that presents a certificate other than the enrolled one keeps an 
 never served Joining, with reason `pin`, until a hello from the real peer is accepted. If the peer cannot
 come back, the operator's `serve_alone` is the way out. A link this server drops, after the peer's hello,
 because the peer's clock reads ahead in a ping, a pong or an item is an answer too: the peer is there.
-The reason is `clock` from that drop on, and the store stays Joining as after a refused hello.
+The reason is `clock` from that drop on, and the store stays Joining as after a refused hello. So is a
+merge that stalls (`exchange_stall`) while the peer is still heard, by its pings or pongs: the reason is
+then `exchange_stalled`. A merge that stalls on a link silent since its last round frame is a plain loss,
+since the peer may have vanished without closing.
 
 Why a store is in its state:
 

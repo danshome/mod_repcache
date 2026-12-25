@@ -105,7 +105,9 @@ struct Peer {
     uint64_t sent_at = 0;         // mono_ms a frame was last queued for the peer or taken by the carrier
     uint64_t pulled_at = 0;       // mono_ms the carrier last took a frame for the peer
     uint64_t stream_at = 0;       // mono_ms the peer last sent a frame of a round of any store, or the link came up
-    Cause refusal = Cause::none;  // the link-level refusal remembered for this peer, or a clock drop (drop_clock)
+    // The link-level refusal remembered for this peer, or a drop of this
+    // node's that is an answer: drop_clock, or a stall while the peer is heard.
+    Cause refusal = Cause::none;
     uint32_t tolerance_s = 0;     // from the peer's hello
     size_t announced = 0;         // store hellos the peer's hello promised
     // For each store hello the peer has sent, by its position: this node's

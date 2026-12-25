@@ -658,7 +658,14 @@ void Impl::join_tick(Now now) {
                 if (!r.end_got && since(now, heard_at) >= stall) stalled = true;
                 if (!r.end_sent && since(now, std::max(r.out_at, p.pulled_at)) >= stall) stalled = true;
             }
-            if (stalled) drop(p, Cause::exchange_stalled, now);
+            if (!stalled) continue;
+            // A peer heard since its round went quiet, by a ping or a pong,
+            // is there: the stall is an answer, remembered as a refusal is,
+            // so a store that never served stays Joining. A link silent
+            // since its last round frame is a plain loss: the peer may have
+            // vanished without closing (spec 4.6).
+            if (p.taken_at > heard_at) p.refusal = Cause::exchange_stalled;
+            drop(p, Cause::exchange_stalled, now);
         }
         if (s.state == State::serving && !any_open(s) && since(now, s.swept_at) >= spec.timing.sweep)
             s.sweep_now = true;
