@@ -30,14 +30,11 @@ namespace {
 // itself (sanitizer_thread_registry.cpp, ConsumeThreadUserId), as the
 // failed-join case below makes the transport thread do; that case is left
 // out under it.
-#if defined(__SANITIZE_THREAD__)
-constexpr bool under_tsan = true;
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-constexpr bool under_tsan = true;
-#else
-constexpr bool under_tsan = false;
+#ifndef __has_feature
+#define __has_feature(x) 0
 #endif
+#if defined(__SANITIZE_THREAD__) || __has_feature(thread_sanitizer)
+constexpr bool under_tsan = true;
 #else
 constexpr bool under_tsan = false;
 #endif

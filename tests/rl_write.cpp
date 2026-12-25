@@ -176,9 +176,9 @@ void crashes() {
                 if (call == "drop") return true;
             return false;
         };
-        SimOptions small; small.stores[0].config.budget = 16384;
+        SimOptions tight; tight.stores[0].config.budget = 16384;
         {   // a few fit
-            Sim s(1, small); kept(s, 10, 0); s.start(1); s.start(2); CHECK(s.settle());
+            Sim s(1, tight); kept(s, 10, 0); s.start(1); s.start(2); CHECK(s.settle());
             CHECK(s.state(1) == State::serving && s.read(1, "c", "k3").result == rl::Result::missing);
         }
         {   // the clock is behind the stamp of a kept entry, as after a step
@@ -190,7 +190,7 @@ void crashes() {
         }
         {   // more than the store has room for: the entries no longer fit
             // these settings, which is its own cause too
-            Sim s(1, small); kept(s, 1000, 0); s.start(1); s.start(2); s.run(2000);
+            Sim s(1, tight); kept(s, 1000, 0); s.start(1); s.start(2); s.run(2000);
             CHECK(s.state(1) == State::failed && s.engine(1).reason(0) == Cause::deletion_setting && !dropped(s));
             CHECK(s.read(1, "c", "k3").result == rl::Result::unavailable);
             const Sim::Seen refused = last_of(s, 1, Event::kept_refused);

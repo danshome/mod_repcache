@@ -22,7 +22,7 @@ rs::Config cfg() {
 }
 
 // A budget a few records fill.
-rs::Config small() {
+rs::Config tight() {
     rs::Config c = cfg();
     c.budget = 600;
     c.max_value = 64;
@@ -189,7 +189,7 @@ void budget() {
         CHECK(s.apply(op(C, "c", "big", std::string(101, 'v'), 500, 300), 10) == rs::Status::too_large);
         for (int i = 0; i < ok; ++i) CHECK(s.read("c", "k" + std::to_string(i), 10).status == rs::Status::ok);
     }
-    rs::Store s(small());
+    rs::Store s(tight());
     CHECK(s.apply(op(C, "B", "k", std::string(65, 'v'), 500, 8), 10) == rs::Status::too_large);
     CHECK(s.usage().refused == 0);  // too_large is not no_room
     int made = 0;
@@ -282,7 +282,7 @@ void past_expiry() {
 
 void cost_and_updates() {
     CHECK(rs::record_cost(2, 3, 5) == 128 + 2 + 3 + 5 + 64 + 2 + 3);
-    rs::Store s(small());
+    rs::Store s(tight());
     CHECK(s.apply(op(C, "B", "k", "small", 500, 1), 10) == rs::Status::ok);
     const auto before = s.usage().used;
     CHECK(before == rs::record_cost(1, 1, 5));
@@ -303,7 +303,7 @@ void cost_and_updates() {
     CHECK(s.usage().used == before + rs::record_cost(1, 2, 1));
     CHECK(s.usage().refused == refused);  // too_large and ok results are not refusals
     // Growing past the budget leaves the record unchanged and counts a refusal.
-    rs::Store t(small());
+    rs::Store t(tight());
     CHECK(t.apply(op(C, "B", "a", "1", 500, 1), 10) == rs::Status::ok);
     CHECK(t.apply(op(C, "B", "b", "1", 500, 2), 10) == rs::Status::ok);
     CHECK(t.apply(op(C, "B", "c", "1", 500, 3), 10) == rs::Status::ok);  // 3 x 197 = 591 of 600

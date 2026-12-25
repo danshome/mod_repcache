@@ -718,8 +718,8 @@ void frames() {
         CHECK(given.s.read(1, "c", "before").result == rl::Result::missing);
         given.hand(Solo::msg(Type::xend, 2));
         CHECK(given.s.count(1, Event::link_down) == 0 && given.s.count(1, Event::exchange_end) == 2 && types(given.drain()) == std::vector<Type>({Type::ack, Type::xdone}) && given.engine().idle());
-        SimOptions small; small.chunk_bytes = 1024;
-        Solo rule(small); rule.link(); rule.empty_stream(1); rule.drain(); // a frame that is passed over is held to the chunk rule
+        SimOptions tight; tight.chunk_bytes = 1024;
+        Solo rule(tight); rule.link(); rule.empty_stream(1); rule.drain(); // a frame that is passed over is held to the chunk rule
         written.seq = 1; written.items = {rule.record("a", std::string(500, 'x')), rule.record("b", std::string(500, 'y'))};
         rule.hand(rule.store_hello(2, 2, 0x01)); rule.hand(written);
         CHECK(rule.dropped_for(Cause::bad_frame));
