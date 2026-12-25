@@ -7,6 +7,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <exception>
 #include <utility>
@@ -152,14 +153,22 @@ void persist(const Path& file, EVP_PKEY* key) {
             CRYPTPROTECT_LOCAL_MACHINE|CRYPTPROTECT_UI_FORBIDDEN,&sealed.blob)!=0,
             "machine key protection unavailable");
     HANDLE handle=new_private_file(file.c_str());
-    require(handle!=INVALID_HANDLE_VALUE,"identity creation failed");
+    if (handle==INVALID_HANDLE_VALUE) throw SystemError("identity creation failed",GetLastError());
     DWORD wrote=0;
-    bool ok=WriteFile(handle,sealed.blob.pbData,sealed.blob.cbData,&wrote,nullptr) &&
-            wrote==sealed.blob.cbData && FlushFileBuffers(handle);
+    bool ok=WriteFile(handle,sealed.blob.pbData,sealed.blob.cbData,&wrote,nullptr)!=0;
+    DWORD error=ok?0:GetLastError();
+    if (ok && wrote!=sealed.blob.cbData) {
+        ok=false;
+        error=ERROR_WRITE_FAULT;   // a short write sets no error of its own
+    }
+    if (ok && !FlushFileBuffers(handle)) {
+        ok=false;
+        error=GetLastError();
+    }
     CloseHandle(handle);
     if (!ok) {
         DeleteFileW(file.c_str());
-        throw Error("cannot persist protected identity");
+        throw SystemError("cannot persist protected identity",error);
     }
 }
 Key restore(const Path& file) {
@@ -191,7 +200,7 @@ Path path(const std::string& dir,const std::string& name) {
 }
 void persist(const Path& file,EVP_PKEY* key) {
     int fd=::open(file.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-    require(fd>=0,"identity creation failed");
+    if (fd<0) throw SystemError("identity creation failed",static_cast<uint64_t>(errno));
     File out(fdopen(fd,"wb"));
     if (!out) ::close(fd);
     if (!out || PEM_write_PrivateKey(out.get(),key,nullptr,nullptr,0,nullptr,nullptr)!=1 ||
@@ -234,9 +243,12 @@ Identity Identity::open(const std::string& dir,const std::string& name) {
 void Identity::remove(const std::string& dir,const std::string& name) {
     auto file=path(dir,name);
 #ifdef _WIN32
-    require(DeleteFileW(file.c_str()) || GetLastError()==ERROR_FILE_NOT_FOUND,"identity retirement failed");
+    if (DeleteFileW(file.c_str())) return;
+    const DWORD error=GetLastError();
+    if (error!=ERROR_FILE_NOT_FOUND) throw SystemError("identity retirement failed",error);
 #else
-    require(!::unlink(file.c_str()) || errno==ENOENT,"identity retirement failed");
+    if (::unlink(file.c_str())==0 || errno==ENOENT) return;
+    throw SystemError("identity retirement failed",static_cast<uint64_t>(errno));
 #endif
 }
 
